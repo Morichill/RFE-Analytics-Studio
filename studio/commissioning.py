@@ -77,11 +77,12 @@ def build_registry(evidence, devices=None, operating_system=None):
                                       address, check.get("detail") or check.get("status") or "identify",
                                       (kind, identity, address) in recent if devices is not None else None))
     confirmed = {item.kind for item in rows if item.status == "read"}
+    measurable = [kind for kind in DEVICE_KINDS if kind != "scpi"]
     return {"schema": 2, "captured_at": data.get("captured_at"), "studio_version": data.get("studio_version"),
             "operating_system": system, "architecture": data.get("architecture", ""),
             "evidence_sha256": sha256(raw).hexdigest(),
-            "coverage": "complete" if confirmed == set(DEVICE_KINDS) else "partial" if confirmed else "unqualified",
-            "unqualified_models": [NAMES[kind] for kind in DEVICE_KINDS if kind not in confirmed],
+            "coverage": "complete" if set(measurable) <= confirmed else "partial" if confirmed else "unqualified",
+            "unqualified_models": [NAMES[kind] for kind in measurable if kind not in confirmed],
             "devices": [asdict(item) for item in rows]}
 
 

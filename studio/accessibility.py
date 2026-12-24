@@ -11,12 +11,14 @@ from .localized_widgets import (
 )
 from .localization import set_language, tr
 from .model import NAMES
+from .scpi_profiles import KINDS
 
 
 PAGE_COMMANDS = {"bench": ("Рабочий стол", "Ctrl+1"), "devices": ("Подключения", "Ctrl+2"),
                  "recipe": ("Эксперимент", "Ctrl+3"), "results": ("Результаты", "Ctrl+4"),
                  **{kind: (NAMES[kind], f"Ctrl+{index}") for index, kind in
-                    enumerate(("e7", "s100", "owon", "gw", "rigol"), 5)}}
+                    enumerate(("e7", "s100", "owon", "gw", "rigol"), 5)},
+                 **{kind: (NAMES[kind], f"Ctrl+Alt+{index}") for index, kind in enumerate(KINDS, 1)}}
 COMMANDS = PAGE_COMMANDS | {"commands": ("Показать команды…", "Ctrl+Shift+P")}
 PORTABLE = QKeySequence.SequenceFormat.PortableText
 FOCUS_GROUPS = ("Навигация", "Рабочая область", "Строка состояния")

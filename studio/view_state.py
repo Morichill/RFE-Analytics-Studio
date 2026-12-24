@@ -6,9 +6,11 @@ from time import perf_counter
 from .datasets import atomic_json
 from .formulas import compile_formula, evaluate
 from .quantities import Quantity
+from .scpi_profiles import KINDS
 
 
-CARDS = ("s100", "rigol", "e7", "gw", "owon")
+ORIGINAL_CARDS = ("s100", "rigol", "e7", "gw", "owon")
+CARDS = ORIGINAL_CARDS + KINDS
 
 
 @dataclass(frozen=True)

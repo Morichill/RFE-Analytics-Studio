@@ -114,6 +114,12 @@ For a supply transient, choose a Rigol DS1202Z-E channel, trigger threshold and 
 
 For a sample series, enter the measurement order and operator. Confirm repeated sample codes. Archived results retain the position in the series and the repeat number per sample. To compare methods, choose frequency traces in Results, select the cycles, specify a frequency tolerance and choose a metric. The saved JSON includes both steps' settings, their revisions and the matching results.
 
+## Additional instruments and analysis
+
+Scan Connections first. If an instrument stays undiscovered, enter its resource address in connection settings. Studio selects a profile using the `*IDN?` reply. For an unrecognized model, use Other SCPI instruments and enter one query from the instrument manual. Actions from each panel can be added to a recipe. The additional supplies expose output readings. Switch off the generator output before setting its waveform and level.
+
+Open Analysis → Analyze an example or choose an archived series and open the Analysis workbench. Assign the result to `out` and an optional independent axis to `axis`. Names with the `metric_` prefix display scalar metrics. Save reusable project functions and call them from other expressions. CSV export includes a JSON companion with the source code and data provenance.
+
 ## Command line
 
 Use `validate` to check a recipe and `run` to execute it. Add `--demo` for the simulator or use `--stand` to select an instrument bench. Live operations that can change instrument state require `--allow-changes`. You can pass commands to `Start Portable.cmd`, for example `Start Portable.cmd validate examples/demo-1000.json --demo`.

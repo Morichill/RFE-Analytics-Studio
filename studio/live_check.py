@@ -7,6 +7,7 @@ from threading import Event
 from .experiment import timestamp
 from .instruments import gw_action, owon_measurements, reading, rigol_action
 from .model import ACTIONS, Cancelled, NAMES, pause
+from .scpi_profiles import KINDS as SCPI_KINDS
 
 
 TARGETS = {"owon": "OWON ODP3063", "gw": "GW Instek LCR", "rigol": "Rigol DS1202"}
@@ -56,7 +57,8 @@ def gw_readings(scpi):
 def verify_live(instruments, inventory, *, cancel=None, include_sensors=False):
     cancel = cancel if cancel is not None else Event()
     checks = []
-    targets = {**TARGETS, **{kind: NAMES[kind] for kind in ("e7", "s100")}} if include_sensors else TARGETS
+    extended = ("e7", "s100", *SCPI_KINDS)
+    targets = {**TARGETS, **{kind: NAMES[kind] for kind in extended}} if include_sensors else TARGETS
     for kind, name in targets.items():
         pause(cancel)
         devices = [item for item in inventory.ready if item.kind == kind and item.transport != "demo"]
@@ -67,21 +69,23 @@ def verify_live(instruments, inventory, *, cancel=None, include_sensors=False):
         for device in devices:
             pause(cancel)
             try:
-                if kind in {"e7", "s100"}:
-                    action, options = ("capture", {"x_axis": "канал"}) if kind == "s100" else (
-                        "measure", {"frequency": 0}
-                    )
+                if kind in extended:
+                    action, options = {"s100": ("capture", {"x_axis": "канал"}), "e7": ("measure", {"frequency": 0}),
+                                       "dmm": ("fetch", {}), "scpi": ("profile", {})}.get(kind, ("measure", {}))
                     args = ACTIONS[kind][action].parse(options)
                     results = instruments.execute(device, action, args, cancel)
                     try:
                         result = next(results)
                     finally:
                         results.close()
-                    sensor_ok = (bool(result.x) if kind == "s100" else
-                                 type(result.values.get("|Z|")) in (float, int))
+                    reading_key = {"e7": "|Z|", "dmm": "Отсчёт", "scope": "Vpp", "supply": "U", "generator": "f"}
+                    sensor_ok = bool(result.x) if kind == "s100" else type(result.values.get(reading_key.get(kind))) in (
+                        float, int
+                    )
+                    status = "identified" if kind == "scpi" else "read" if sensor_ok else "invalid_measurement"
                     checks.append(Check(name, device.address, device.identity,
-                                        "read" if sensor_ok else "invalid_measurement", result.values, result.units,
-                                        "" if sensor_ok else "Кадр или отсчёт отсутствует",
+                                        status, result.values, result.units,
+                                        "Кадр или отсчёт отсутствует" if status == "invalid_measurement" else "",
                                         scenario="capture" if kind == "s100" else "read"))
                     continue
                 with instruments.scpi(device) as scpi:

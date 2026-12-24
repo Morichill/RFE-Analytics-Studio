@@ -4,6 +4,7 @@ import re
 from .gw_lcr import GW_PROFILE, profile_for
 from .model import NAMES
 from .scope_tools import scope_model
+from .scpi_profiles import scpi_profile
 from .support import timestamp
 
 
@@ -60,6 +61,9 @@ def identify_model(kind, identity, parts):
         return GW_PROFILE if GW_PROFILE in parts else None
     if kind == "owon":
         return MODELS[kind] if {"ODP3063", "OPD3063"}.intersection(parts) else None
+    if kind not in MODELS:
+        profile = scpi_profile(identity)
+        return profile.model if profile and kind != "scpi" else None
     return MODELS.get(kind)
 
 

@@ -7,6 +7,7 @@ from .e7_status import E7Frame, E7_STATUS_UNITS, segment_frequencies
 from .gw_lcr import decoded_reading
 from .gw_load import LoadConditions, UNITS as LOAD_UNITS, parse_pair, process_load
 from .scope_tools import waveform_metrics
+from .scpi_profiles import DEMO_IDENTITIES, DMM_MODES, WAVEFORMS, scpi_profile
 from .services import record_exchange
 from .model import Device, NAMES, Result, pause
 from .power import active_limits, check_setpoint
@@ -39,11 +40,12 @@ class Simulator:
         self.armed = False
         self.trigger = {}
         self.supply_edges = {}
+        self.generator_settings = {}
         self.backgrounds = {}
 
     def discover(self, manual):
         return [
-            Device(kind, f"DEMO::{kind.upper()}", NAMES[kind] + ("Z-E" if kind == "rigol" else ""), "demo")
+            Device(kind, f"DEMO::{kind.upper()}", DEMO_IDENTITIES.get(kind, NAMES[kind] + ("Z-E" if kind == "rigol" else "")), "demo")
             for kind in NAMES if kind != "wait"
         ], []
 
@@ -105,6 +107,9 @@ class Simulator:
     def generate(self, device, action, args, cancel, register_output=None):
         pause(cancel, 0.12 * self.delay_scale)
         kind = device.kind
+        if kind in DEMO_IDENTITIES:
+            yield self.extra_scpi(device, action, args)
+            return
         if kind == "e7":
             if action == "bias":
                 before, self.bias = self.bias, args["bias"]
@@ -307,6 +312,47 @@ class Simulator:
             yield Result({"В/дел": self.scope_volts, "с/дел": self.scope_time})
         else:
             yield Result({"Команда": action})
+
+    def extra_scpi(self, device, action, args):
+        profile = scpi_profile(device.identity)
+        if action == "profile":
+            return Result({"Модель": profile.model, "Каналов": profile.channels, "Идентификатор": device.identity})
+        if action == "query":
+            if args["request"].upper() != "*IDN?":
+                raise ValueError("У виртуального прибора SCPI доступен запрос *IDN?")
+            return Result({"Ответ": device.identity})
+        channel = args.get("channel", 1)
+        if channel > profile.channels:
+            raise ValueError(f"{profile.model} · доступно каналов: {profile.channels}")
+        if device.kind == "dmm":
+            mode = args.get("mode", "VDC")
+            _, label, unit = DMM_MODES[mode]
+            dc, amps, _ = self.profile.dc_reading(self.volts[0], self.amps[0], self.output[0])
+            peak = self.profile.signal_peak_v
+            resistance = self.profile.impedance(self.profile.signal_hz).real
+            value = {"VDC": dc, "VAC": peak / 2**0.5, "IDC": amps, "IAC": peak / 2**0.5 / resistance,
+                     "RES": resistance, "FRES": resistance, "FREQ": self.profile.signal_hz}[mode]
+            if action == "fetch":
+                return Result({"Отсчёт": value})
+            return Result({label: value, "Режим": mode}, {label: unit})
+        if device.kind == "scope":
+            times = [(i - 600) * self.scope_time / 100 for i in range(1200)]
+            signal = self.scope_signal(times, min(channel, 2))
+            values = {"Канал": channel, "Vpp": max(signal) - min(signal), "f": self.profile.signal_hz}
+            units = {"Vpp": "В", "f": "Гц"}
+            return (Result(values, units, times, signal, "Время, с", "Напряжение, В")
+                    if action == "capture" else Result(values, units))
+        if device.kind == "supply":
+            dc, amps, _ = self.profile.dc_reading(3.3, 0.1, True)
+            return Result({"U": dc, "I": amps, "P": dc * amps, "Канал": channel, "Выход": "ВКЛ"},
+                          {"U": "В", "I": "А", "P": "Вт"})
+        if action == "configure":
+            self.generator_settings[channel] = {"f": args["frequency"], "Амплитуда": args["vpp"],
+                                                "Смещение": args["offset"], "Форма сигнала": WAVEFORMS[args["waveform"]][1]}
+        readings = self.generator_settings.get(channel, {"f": self.profile.signal_hz, "Амплитуда": self.profile.signal_peak_v * 2,
+                                                         "Смещение": 0.0, "Форма сигнала": "SINE"})
+        return Result({**readings, "Канал": channel, "Выход": "ВЫКЛ"},
+                      {"f": "Гц", "Амплитуда": "Вpp", "Смещение": "В"})
 
     def disable_output(self, device, channel):
         self.output[channel - 1] = False

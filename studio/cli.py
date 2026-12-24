@@ -42,6 +42,11 @@ READ_OPERATIONS = {
     "owon": {"measure", "channels", "power", "modes"},
     "gw": {"measure", "profile", "typed", "load_measure"},
     "rigol": {"measure", "profile"},
+    "dmm": {"fetch", "profile"},
+    "scope": {"measure", "profile"},
+    "supply": {"measure", "profile"},
+    "generator": {"measure", "profile"},
+    "scpi": {"profile"},
     "wait": {"wait", "operator"},
 }
 

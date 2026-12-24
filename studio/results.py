@@ -347,6 +347,7 @@ class ResultsPage(QWidget):
     catalog_requested = Signal()
     full_table_requested = Signal(object, object, int)
     analysis_requested = Signal(object, object, int, object)
+    lab_requested = Signal()
     statistics_requested = Signal(object, object, int)
     repeat_requested = Signal(object)
     layers_requested = Signal(object, object, int, object)
@@ -461,6 +462,7 @@ class ResultsPage(QWidget):
                                  ("Повторить анализ", self.replay),
                                  ("Сравнить синтетику и опыт", self.fit_simulation),
                                  ("Свести два способа измерения", self.compare_methods),
+                                 ("Вычислительная лаборатория…", self.lab_requested.emit),
                                  ("Повторить конфигурацию", self.repeat_run),
                                  ("Открыть исходный прогон", self.open_repeat_source),
                                  ("Собрать обзор", self.bundle), ("Сохранить векторный график", self.save_vector),

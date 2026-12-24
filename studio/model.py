@@ -5,6 +5,7 @@ from .transport import SerialProfile
 from .quantities import parse_setting
 from .e7_status import E728_BIAS_MAX, bias_code, segment_frequencies
 from .gw_lcr import GW_PROFILE, PAIRS, TRIGGERS
+from .scpi_profiles import DMM_MODES, WAVEFORMS
 
 
 NAMES = {
@@ -13,11 +14,16 @@ NAMES = {
     "owon": "OWON ODP3063",
     "gw": "GW Instek LCR-76100",
     "rigol": "Rigol DS1202",
+    "dmm": "Мультиметры SCPI",
+    "scope": "Осциллографы SCPI",
+    "supply": "Источники питания SCPI",
+    "generator": "Генераторы SCPI",
+    "scpi": "Другие приборы SCPI",
     "wait": "Пауза",
 }
 PARAMETER_UNITS = {"frequency": "Гц", "start": "Гц", "stop": "Гц", "settle": "с", "seconds": "с",
                    "exposure_ms": "мс", "volts": "В", "amps": "А", "volt_div": "В", "time_div": "с", "bias": "В",
-                   "test_level": "В", "trigger_timeout": "с", "trigger_level": "В"}
+                   "test_level": "В", "trigger_timeout": "с", "trigger_level": "В", "vpp": "В", "offset": "В"}
 
 
 @dataclass(frozen=True)
@@ -94,6 +100,13 @@ class Action:
                     or any(ord(char) < 32 or char in ";?" for char in command)):
                 raise ValueError("Введите одну ASCII-команду SCPI без запроса")
             result["command"] = command
+        if "request" in result:
+            request = result["request"].strip()
+            if (not request or len(request) > 160 or request.count("?") != 1
+                    or not request.isascii() or any(not 32 <= ord(char) <= 126 or char == ";" for char in request)
+                    or "?" not in request.split(" ", 1)[0]):
+                raise ValueError("Введите один ASCII-запрос SCPI, например MEAS:VOLT? CH1")
+            result["request"] = request
         return result
 
 
@@ -114,6 +127,8 @@ def lcr_parameters(low, high):
 e7_point, e7_sweep = lcr_parameters(25, 10_000_000)
 channel = Parameter("channel", "Канал", 1, choices=(1, 2, 3))
 scope_channel = Parameter("channel", "Канал", 1, choices=(1, 2))
+generic_scope_channel = Parameter("channel", "Канал", 1, choices=(1, 2, 3, 4))
+single_scpi_query = Action("Выполнить запрос SCPI", (Parameter("request", "Запрос ASCII", "*IDN?"),))
 gw_profile = Parameter("profile", "Профиль SCPI", GW_PROFILE, choices=(GW_PROFILE,))
 gw_trigger = Parameter("trigger_source", "Источник запуска", "INT", choices=TRIGGERS)
 gw_load_file = Parameter("load_file", "Файл поправки LOAD (JSON)", "")
@@ -234,6 +249,37 @@ ACTIONS = {
         "trigger_capture": Action("Считать кадр по триггеру", (scope_channel,
             Parameter("supply_channel", "Связанный канал OWON (0 — нет)", 0, choices=(0, 1, 2, 3)),
             Parameter("trigger_timeout", "Ожидание кадра, с", 3.0, (0.2, 60)))),
+    },
+    "dmm": {
+        "measure": Action("Измерить мультиметром", (Parameter("mode", "Режим мультиметра", "VDC", choices=tuple(DMM_MODES)),)),
+        "fetch": Action("Считать готовый отсчёт"),
+        "profile": Action("Сведения о профиле SCPI"),
+        "query": single_scpi_query,
+    },
+    "scope": {
+        "measure": Action("Прочитать Vpp и частоту", (generic_scope_channel,)),
+        "capture": Action("Считать осциллограмму SCPI", (generic_scope_channel,)),
+        "profile": Action("Сведения о профиле SCPI"),
+        "query": single_scpi_query,
+    },
+    "supply": {
+        "measure": Action("Показания выхода SCPI", (channel,)),
+        "profile": Action("Сведения о профиле SCPI"),
+        "query": single_scpi_query,
+    },
+    "generator": {
+        "measure": Action("Считать настройки генератора", (scope_channel,)),
+        "configure": Action("Настроить генератор при выключенном выходе", (scope_channel,
+                            Parameter("waveform", "Форма сигнала", "sine", choices=tuple(WAVEFORMS)),
+                            Parameter("frequency", "Частота, Гц", 1000.0, (1, 1_000_000)),
+                            Parameter("vpp", "Амплитуда, Вpp", 1.0, (0.02, 5)),
+                            Parameter("offset", "Смещение, В", 0.0, (-2, 2)))),
+        "profile": Action("Сведения о профиле SCPI"),
+        "query": single_scpi_query,
+    },
+    "scpi": {
+        "profile": Action("Сведения о профиле SCPI"),
+        "query": single_scpi_query,
     },
     "wait": {
         "wait": Action("Выждать", (Parameter("seconds", "Задержка, с", 1.0, (0, 3600)),)),

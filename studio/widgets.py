@@ -31,10 +31,17 @@ SUBTITLES = {
     "owon": "Источник питания · USB / RS-232 / LAN",
     "gw": "Измеритель импеданса · RS-232",
     "rigol": "Осциллограф · USB / LAN",
+    "dmm": "Измерение напряжения, тока, сопротивления и частоты",
+    "scope": "Каналы, скалярные измерения и осциллограммы по профилю",
+    "supply": "Напряжение, ток, мощность и состояние выхода",
+    "generator": "Форма, частота, амплитуда, смещение и состояние выхода",
+    "scpi": "Идентификация и одиночный запрос SCPI",
 }
 
-GLYPHS = {"e7": "Ω", "s100": "λ", "owon": "⎓", "gw": "L", "rigol": "∿"}
-ACCENTS = {"e7": "#44d7b6", "s100": "#8fda73", "owon": "#ffbd73", "gw": "#73afff", "rigol": "#ffdc79"}
+GLYPHS = {"e7": "Ω", "s100": "λ", "owon": "⎓", "gw": "L", "rigol": "∿",
+          "dmm": "V", "scope": "∿", "supply": "⎓", "generator": "f", "scpi": "↔"}
+ACCENTS = {"e7": "#44d7b6", "s100": "#8fda73", "owon": "#ffbd73", "gw": "#73afff", "rigol": "#ffdc79",
+           "dmm": "#8cd7ff", "scope": "#ffdc79", "supply": "#ffbd73", "generator": "#b2a7ff", "scpi": "#9ccad3"}
 
 
 def label(text, style=""):
@@ -655,7 +662,7 @@ class InstrumentPanel(QWidget):
         self.parameters = Parameters()
         control_layout.addWidget(self.parameters)
         self.live = QCheckBox("Непрерывная регистрация")
-        if kind in ("s100", "rigol"):
+        if kind in ("s100", "rigol", "scope"):
             control_layout.addWidget(self.live)
         else:
             self.live.hide()
@@ -692,7 +699,7 @@ class InstrumentPanel(QWidget):
         if kind == "s100":
             right.addWidget(self.plot_card(), 1)
             right.addWidget(self.readout)
-        elif kind in ("e7", "rigol"):
+        elif kind in ("e7", "rigol", "scope"):
             right.addWidget(self.readout)
             right.addWidget(self.plot_card(), 1)
         else:
@@ -712,7 +719,8 @@ class InstrumentPanel(QWidget):
         layout = QVBoxLayout(widget)
         layout.setContentsMargins(12, 9, 12, 10)
         actions = QHBoxLayout()
-        heading = {"s100": "Спектр", "rigol": "Осциллограмма", "e7": "Частотная характеристика"}[self.kind]
+        plot_kind = "rigol" if self.kind == "scope" else self.kind
+        heading = {"s100": "Спектр", "rigol": "Осциллограмма", "e7": "Частотная характеристика"}[plot_kind]
         actions.addWidget(label(heading, "sectionTitle"))
         actions.addStretch()
         fit = button("Автомасштаб")
@@ -730,8 +738,8 @@ class InstrumentPanel(QWidget):
         if self.kind == "rigol":
             self.secondary_trace = self.plot.plot(pen=pg.mkPen("#ffb482", width=1.5))
             self.secondary_values = []
-        self.plot.setLabel("bottom", {"e7": "Частота, Гц", "rigol": "Время, с", "s100": "λ, нм"}[self.kind])
-        self.plot.setLabel("left", {"e7": "|Z|, Ом", "rigol": "Напряжение, В", "s100": "Интенсивность, отсч."}[self.kind])
+        self.plot.setLabel("bottom", {"e7": "Частота, Гц", "rigol": "Время, с", "s100": "λ, нм"}[plot_kind])
+        self.plot.setLabel("left", {"e7": "|Z|, Ом", "rigol": "Напряжение, В", "s100": "Интенсивность, отсч."}[plot_kind])
         fit.clicked.connect(lambda: self.plot.enableAutoRange())
         if self.kind == "s100":
             self.marker_text = label("Маркер: —", "secondary")
@@ -818,7 +826,7 @@ class InstrumentPanel(QWidget):
         self.parameters.show_action(self.kind, action, self.action_values.get(action, previous))
         self.previous_action = action
         self.run_button.setText(ACTIONS[self.kind][action].label)
-        self.live.setVisible(self.kind in ("s100", "rigol") and action == "capture")
+        self.live.setVisible(self.kind in ("s100", "rigol", "scope") and action == "capture")
         if action != "capture":
             self.live.setChecked(False)
 

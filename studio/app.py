@@ -339,6 +339,7 @@ class Studio(QMainWindow):
                 page.catalog_requested.connect(self.open_catalog)
                 page.full_table_requested.connect(self.open_full_table)
                 page.analysis_requested.connect(self.open_analysis)
+                page.lab_requested.connect(self.open_lab)
                 page.simulation_requested.connect(self.prepare_simulation_comparison)
                 page.statistics_requested.connect(self.open_statistics)
                 page.layers_requested.connect(self.load_layers)
@@ -743,6 +744,9 @@ class Studio(QMainWindow):
             methods.addAction(title + "…").triggered.connect(lambda checked=False, method=key: self.make_method(method))
         methods.addAction("Запустить серию образцов…").triggered.connect(self.enqueue_samples)
         methods.addAction("Результаты серий образцов…").triggered.connect(self.show_sample_groups)
+        analysis = self.menuBar().addMenu("Анализ")
+        analysis.addAction("Вычислительная лаборатория…").triggered.connect(self.open_lab)
+        analysis.addAction("Анализ на примере…").triggered.connect(lambda: self.open_lab(example=True))
         release = self.menuBar().addMenu("Выпуск")
         for title, action in (("Посмотреть поддержку…", self.open_compatibility),
                               ("Проверить сборку…", self.check_release),
@@ -1004,11 +1008,12 @@ class Studio(QMainWindow):
                        check_cancel=lambda: pause(self.cancel)), "Проверка переноса…")
 
     def commission_release(self):
-        from .commissioning import CRITICAL, readiness, save_readiness
+        from .commissioning import CRITICAL, DEVICE_KINDS, readiness, save_readiness
         if self.busy:
             return
+        codes = ", ".join(kind for kind in DEVICE_KINDS if kind != "scpi")
         selection, accepted = QInputDialog.getText(self, "Готовность к вводу",
-                                                   "Коды критичных приборов: owon, gw, rigol, s100, e7",
+                                                   f"{tr('Коды критичных приборов')} · {codes}",
                                                    text=", ".join(CRITICAL))
         if not accepted:
             return
@@ -2727,6 +2732,46 @@ class Studio(QMainWindow):
             self.start_job("archive_analysis", lambda: (prepare_analysis(run, series, cycle, comparison), series),
                            "Подготовка ряда для анализа…")
 
+    def open_lab(self, *, example=False):
+        from .file_io import file_digest
+        from .lab_dialog import LabDialog
+        from .lab_math import MAX_POINTS
+        from .results import read_series
+
+        if self.busy:
+            return
+        library = self.state_path / "lab-functions.json"
+        if example:
+            import numpy as np
+
+            x = np.arange(2048) / 2048
+            y = np.sin(2 * np.pi * 48 * x) + 0.25 * np.sin(2 * np.pi * 160 * x) + x
+            try:
+                LabDialog(library, (x, y, {"title": tr("Учебный сигнал · 48 и 160 Гц"),
+                                          "x_label": tr("Время, с"), "example": "two_tones_v1"}), self).exec()
+            except (OSError, ValueError, TypeError) as error:
+                QMessageBox.warning(self, "Вычислительная лаборатория", str(error))
+            return
+        try:
+            run, series, cycle = self.results.chosen_series()
+        except ValueError as error:
+            QMessageBox.warning(self, "Вычислительная лаборатория", str(error))
+            return
+
+        region = self.results.scope_region if series.trace else None
+
+        def work():
+            data = read_series(run.directory, series, cycle, region=region, exact_limit=MAX_POINTS,
+                               check_cancel=lambda: pause(self.cancel))
+            if not data.numeric:
+                raise ValueError("Выбранный ряд не содержит числовых значений")
+            return (data.x, data.y, {"title": f"{run.caption} · {series.caption}", "run": run.directory.name,
+                    "results_sha256": file_digest(run.directory / "results.csv"),
+                    "series": asdict(series), "cycle": cycle, "region": region,
+                    "x_label": series.axis_x, "y_label": series.axis_y})
+
+        self.start_job("archive_lab", work, "Подготовка ряда для анализа…")
+
     def open_statistics(self, run, series, cycle):
         if self.busy:
             return
@@ -2982,11 +3027,12 @@ class Studio(QMainWindow):
             if device is None:
                 continue
             action = "capture" if kind in ("s100", "rigol") else "measure"
+            action = {"dmm": "fetch", "scpi": "profile"}.get(kind, action)
             values = panel.parameters.values() if panel.action.currentData() == action else panel.action_values.get(action, {})
             snapshot_args = {}
             if kind == "e7":
                 snapshot_args = {"frequency": 0, "pair": values.get("pair", "Z–θ"), "circuit": values.get("circuit", "S")}
-            elif kind in ("owon", "rigol"):
+            elif kind in ("owon", "rigol", "scope", "supply", "generator"):
                 snapshot_args = {"channel": values.get("channel", 1)}
             elif kind == "s100":
                 calibrated = self.demo or bool(values.get("calibration")) or device.address.upper() in {"CCD::SS1-181", "CCD::181"}
@@ -3037,7 +3083,13 @@ class Studio(QMainWindow):
         if any(step.kind == "e7" and step.action == "bias" for step in steps):
             messages.append("Е7-28 · изменение постоянного смещения")
         for step in steps:
-            if step.kind == "gw" and step.action == "configure":
+            if step.kind == "dmm" and step.action == "measure":
+                messages.append(f"{tr('Мультиметр · переключение режима')} {step.args['mode']}")
+            elif "request" in step.args and step.args["request"].upper() != "*IDN?":
+                messages.append(f"SCPI · {step.args['request']}")
+            elif step.kind == "generator" and step.action == "configure":
+                messages.append(tr("Генератор · изменение уставок при выключенном выходе"))
+            elif step.kind == "gw" and step.action == "configure":
                 messages.append("GW Instek · изменение частоты, уровня сигнала и схемы замещения")
             elif step.kind == "gw" and step.action == "correction":
                 if step.args["correction"] == "load":
@@ -3797,6 +3849,13 @@ class Studio(QMainWindow):
         elif job == "archive_analysis":
             if not self.closed_requested:
                 AnalysisDialog(*result, self).exec()
+        elif job == "archive_lab":
+            if not self.closed_requested:
+                from .lab_dialog import LabDialog
+                try:
+                    LabDialog(self.state_path / "lab-functions.json", result, self).exec()
+                except (OSError, ValueError, TypeError) as error:
+                    QMessageBox.warning(self, "Вычислительная лаборатория", str(error))
         elif job == "archive_simulation_choices":
             if not self.closed_requested:
                 from .simulation_comparison_dialog import SimulationOptionsDialog

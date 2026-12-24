@@ -22,10 +22,13 @@ from .resource_lock import ResourceBusy, resource_lease
 from .spectrum import SpectrumBridge
 from .services import ObservedConnection, observe, settings as service_settings
 from .scope_tools import require_frozen, scope_model, trigger_setup, waveform_metrics
+from .scpi_profiles import (
+    KINDS as SCPI_KINDS, generator_commands, measurements as scpi_measurements, number as scpi_number, scpi_profile,
+)
 from .transport import TERMINATORS, is_serial_address, parse_address, validate_visa
 
 
-def identify_scpi(reply):
+def identify_scpi(reply, allow_generic=True):
     name = reply.upper()
     if "OWON" in name and re.search(r"\b(?:ODP|OPD)3063\b", name):
         return "owon"
@@ -33,7 +36,8 @@ def identify_scpi(reply):
         return "gw"
     if "RIGOL" in name and re.search(r"\bDS1202(?:Z-E|CA)?\b", name):
         return "rigol"
-    return None
+    profile = scpi_profile(reply)
+    return profile.kind if profile and (profile.kind != "scpi" or allow_generic) else None
 
 
 def open_serial(address, rate, timeout, profile=None):
@@ -96,15 +100,15 @@ def read_e7_name(port):
     return None
 
 
-def probe_serial(address, rates, profile=None):
+def probe_serial(address, rates, profile=None, allow_generic=False):
     try:
         with resource_lease(address, "Опрос COM"):
-            return _probe_serial(address, rates, profile)
+            return _probe_serial(address, rates, profile, allow_generic)
     except (OSError, ResourceBusy) as error:
         return None, str(error)
 
 
-def _probe_serial(address, rates, profile):
+def _probe_serial(address, rates, profile, allow_generic=False):
     issues = []
     if profile is None or (profile.baud, profile.data_bits, profile.parity, profile.stop_bits) == (9600, 8, "N", 1):
         try:
@@ -123,7 +127,7 @@ def _probe_serial(address, rates, profile):
                         reply = scpi.query(command)
                     except TimeoutError:
                         continue
-                    if kind := identify_scpi(reply):
+                    if kind := identify_scpi(reply, allow_generic):
                         return Device(
                             kind, address, reply, "serial", rate, command, serial_profile=profile,
                             id_milliseconds=round(1000 * (monotonic() - started), 1),
@@ -716,6 +720,37 @@ def rigol_memory(scpi, identity, args, cancel):
         yield result
 
 
+def scpi_action(scpi, device, action, args):
+    profile = scpi_profile(device.identity)
+    if not profile or profile.kind != device.kind:
+        raise ValueError("Идентификатор не соответствует профилю SCPI")
+    if action == "profile":
+        return Result({"Модель": profile.model, "Профиль SCPI": profile.dialect,
+                       "Каналов": profile.channels if profile.kind != "scpi" else None,
+                       "Идентификатор": device.identity, "Адрес": device.address})
+    if action == "query":
+        reply = scpi.query(args["request"]).strip()
+        try:
+            numeric = scpi_number(reply)
+        except ValueError:
+            numeric = None
+        values = {"Ответ": reply}
+        if numeric is not None:
+            values["Отсчёт"] = numeric
+        return Result(values)
+    if action == "capture":
+        if profile.dialect != "rigol" or device.transport not in {"visa", "demo"}:
+            raise ValueError("Кадр доступен для Rigol DS1000Z по VISA; для этого подключения используйте показания")
+        if args["channel"] > profile.channels:
+            raise ValueError(f"{profile.model} · доступно каналов: {profile.channels}")
+        return rigol_z_trace(scpi, args["channel"])
+    if action == "configure":
+        values, units = generator_commands(profile, args, scpi.query, scpi.write)
+        return Result(values, units)
+    values, units = scpi_measurements(profile, action, args, scpi.query)
+    return Result(values, units)
+
+
 class Instruments:
     def __init__(self, backend="auto"):
         self.spectrum = SpectrumBridge()
@@ -741,6 +776,7 @@ class Instruments:
     def discover(self, manual):
         tasks = []
         notes = []
+        explicit_serial = set()
         rates = (9600, 115200, 38400, 57600, 1200, 19200)
         with ThreadPoolExecutor(max_workers=8) as pool:
             ports = {(entry.device.upper() if os.name == "nt" else entry.device): rates for entry in list_ports.comports()
@@ -765,14 +801,16 @@ class Instruments:
                     notes.append(f"Адрес {entry} · {error}")
                     continue
                 if is_serial_address(address):
+                    explicit_serial.add(address)
                     ports[address] = (profile.baud,) if profile else rates
                     if profile:
                         self.serial_profiles[address] = profile
                         notes.append(f"{address} · профиль {profile.label}")
                 else:
-                    visa_addresses.add(entry)
+                    visa_addresses.add(address)
             for address, baudrates in sorted(ports.items()):
-                tasks.append(pool.submit(probe_serial, address, baudrates, self.serial_profiles.get(address)))
+                tasks.append(pool.submit(probe_serial, address, baudrates, self.serial_profiles.get(address),
+                                         address in explicit_serial))
             if manager is not None:
                 for address in sorted(visa_addresses):
                     tasks.append(pool.submit(probe_visa, manager, address))
@@ -855,6 +893,11 @@ class Instruments:
                         yield from rigol_memory(scpi, device.identity, args, cancel)
                     else:
                         yield rigol_action(scpi, device.identity, action, args, cancel)
+                elif device.kind in SCPI_KINDS:
+                    reply = scpi.query(device.id_query).strip()
+                    if reply != device.identity:
+                        raise RuntimeError(f"SCPI · изменился идентификатор прибора · {reply}")
+                    yield scpi_action(scpi, device, action, args)
 
     def disable_output(self, device, channel):
         with self.scpi(device, timeout=service_settings().cleanup_seconds) as scpi:

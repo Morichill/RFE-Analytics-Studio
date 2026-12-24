@@ -13,7 +13,7 @@ from .localized_widgets import (
 )
 
 from .model import NAMES
-from .view_state import CARDS, PinnedMetric, ViewSettings
+from .view_state import CARDS, ORIGINAL_CARDS, PinnedMetric, ViewSettings
 from .widgets import ACCENTS, InstrumentPanel, button, frame, header, label
 
 
@@ -175,7 +175,7 @@ class Workbench(QWidget):
         self.grid = QGridLayout()
         self.grid.setSpacing(12)
         for kind in CARDS:
-            self.add_card(kind, trace=kind in ("s100", "rigol"))
+            self.add_card(kind, trace=kind in ("s100", "rigol", "scope"))
         layout.addLayout(self.grid, 1)
         self.rearrange()
         self.metric_timer = QTimer(self)
@@ -184,10 +184,11 @@ class Workbench(QWidget):
 
     def rearrange(self):
         columns = min(self.view.columns, 1 if 0 < self.width() < 660 else self.view.columns)
+        visible = [kind for kind in self.view.order if kind in ORIGINAL_CARDS or self.cards[kind].addresses]
         for kind, card in self.cards.items():
             self.grid.removeWidget(card)
-            card.setVisible(kind in self.view.order)
-        for index, kind in enumerate(self.view.order):
+            card.setVisible(kind in visible)
+        for index, kind in enumerate(visible):
             self.grid.addWidget(self.cards[kind], index // columns, index % columns)
             self.grid.setColumnStretch(index % columns, 1)
         self.refresh_metrics()
@@ -200,7 +201,7 @@ class Workbench(QWidget):
     def configure(self):
         settings = json.dumps(asdict(self.view), ensure_ascii=False, indent=2)
         text, accepted = QInputDialog.getMultiLineText(self, "Настроить рабочий стол",
-            "Порядок карточек: s100, rigol, e7, gw, owon. Колонок: 1–3.", settings)
+            "Порядок карточек: s100, rigol, e7, gw, owon, dmm, scope, supply, generator, scpi. Колонок: 1–3.", settings)
         if accepted:
             self.apply_view(lambda: ViewSettings(**json.loads(text)))
 
@@ -256,6 +257,7 @@ class Workbench(QWidget):
         for kind, card in self.cards.items():
             card.connected([device for device in devices if device.kind == kind],
                            [item for item in usb if item.kind == kind])
+        self.rearrange()
         text = f"Готовы: {len(devices)}  ·  Видны по USB: {len(usb)}" if usb else (
             f"Приборов в работе: {len(devices)}" if devices else "Опросите приборы или включите демо-режим")
         self.activity.setText(text)

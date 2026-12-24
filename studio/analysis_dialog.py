@@ -91,7 +91,7 @@ def prepare_analysis(run, series, cycle, comparison, statistics=False):
                 primary.append((candidate_run, quality_rows(candidate_run, candidate, cycle)))
         return "stat", primary, [], 0
     kind = ("spectrum" if series.instrument == "S-100" and series.trace else
-            "scope" if series.instrument.startswith("Rigol") and series.trace else
+            "scope" if series.trace and series.axis_x == "Время, с" else
             "lcr" if series.instrument.startswith(("Е7-28", "GW Instek")) else "")
     if not kind:
         return "stat", [(run, quality_rows(run, series, cycle))], [], 0

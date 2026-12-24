@@ -7,7 +7,8 @@ from .reading_sources import ReadingSource
 
 COMPARISONS = {"<": operator.lt, "<=": operator.le, "==": operator.eq, "!=": operator.ne,
                ">=": operator.ge, ">": operator.gt}
-READ_ONLY = {("owon", "measure"), ("gw", "measure"), ("rigol", "measure")}
+READ_ONLY = {("owon", "measure"), ("gw", "measure"), ("rigol", "measure"),
+             ("dmm", "fetch"), ("scope", "measure"), ("supply", "measure"), ("generator", "measure")}
 
 
 @dataclass(frozen=True)
