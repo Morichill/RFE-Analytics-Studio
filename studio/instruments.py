@@ -2,6 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, closing
 from dataclasses import replace
 from math import atan2, cos, degrees, exp, isfinite, log, sin, tau
+import os
 import platform
 import re
 import struct
@@ -21,7 +22,7 @@ from .resource_lock import ResourceBusy, resource_lease
 from .spectrum import SpectrumBridge
 from .services import ObservedConnection, observe, settings as service_settings
 from .scope_tools import require_frozen, scope_model, trigger_setup, waveform_metrics
-from .transport import TERMINATORS, parse_address, validate_visa
+from .transport import TERMINATORS, is_serial_address, parse_address, validate_visa
 
 
 def identify_scpi(reply):
@@ -727,7 +728,7 @@ class Instruments:
         notes = []
         rates = (9600, 115200, 38400, 57600, 1200, 19200)
         with ThreadPoolExecutor(max_workers=8) as pool:
-            ports = {entry.device.upper(): rates for entry in list_ports.comports()
+            ports = {(entry.device.upper() if os.name == "nt" else entry.device): rates for entry in list_ports.comports()
                      if not re.search(r"BLUETOOTH|BTHENUM", f"{entry.hwid} {entry.description}", re.I)}
             visa_addresses = set()
             try:
@@ -737,7 +738,7 @@ class Instruments:
                 engine = type(manager.visalib).__module__
                 notes.append(f"VISA · PyVISA {pyvisa.__version__} · {platform.architecture()[0]} · {manager.visalib.library_path}")
                 if engine.startswith("pyvisa_py"):
-                    notes.append("VISA · используется PyVISA-py. Для USB на Windows можно установить NI-VISA или Keysight VISA.")
+                    notes.append("VISA · используется PyVISA-py. Для USB нужны совместимый драйвер и доступ к устройству.")
             except Exception as error:
                 manager = None
                 notes.append(f"VISA · {error}")
@@ -748,7 +749,7 @@ class Instruments:
                 except ValueError as error:
                     notes.append(f"Адрес {entry} · {error}")
                     continue
-                if re.fullmatch(r"COM\d+", address):
+                if is_serial_address(address):
                     ports[address] = (profile.baud,) if profile else rates
                     if profile:
                         self.serial_profiles[address] = profile

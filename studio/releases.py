@@ -7,6 +7,7 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -19,7 +20,8 @@ from .resource_lock import resource_lease
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD_MANIFEST = "release.json"
-VERSION = "1.7.0"
+VERSION = "1.8.0"
+WINDOWS_TARGETS = {"win-amd64": "x86_64-pc-windows-msvc", "win-arm64": "aarch64-pc-windows-msvc"}
 BUILD_PATTERN = r"[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9.]+)?"
 
 
@@ -29,17 +31,35 @@ def file_inventory(root, skip=()):
             and "__pycache__" not in path.parts}
 
 
-def verify_build(path, copy_safe=False):
+def pe_platform(path):
+    with Path(path).open("rb") as stream:
+        if stream.read(2) != b"MZ":
+            raise ValueError(f"{path} · ожидается Windows PE")
+        stream.seek(60)
+        offset = stream.read(4)
+        if len(offset) == 4:
+            stream.seek(struct.unpack("<I", offset)[0])
+            if stream.read(4) == b"PE\0\0":
+                machine = stream.read(2)
+                if machine == b"d\x86":
+                    return "win-amd64"
+                if machine == b"d\xaa":
+                    return "win-arm64"
+    raise ValueError(f"{path} · требуется Windows x64 или ARM64")
+
+
+def verify_build(path, copy_safe=False, check_host=True):
     root = Path(path).resolve()
     data = json.loads((root / BUILD_MANIFEST).read_text(encoding="utf-8"))
     if data.get("schema") != 1 or not re.fullmatch(BUILD_PATTERN, data.get("version", "")):
         raise ValueError("Некорректная версия комплекта")
     if data.get("build_id") != build_id(data):
         raise ValueError("Манифест сборки изменён")
-    if data.get("platform") != "win-amd64" or platform.system() != "Windows" or platform.machine().lower() not in {
-        "amd64", "x86_64"
-    }:
-        raise ValueError("Комплект предназначен для Windows x64")
+    target_platform = data.get("platform")
+    if target_platform not in WINDOWS_TARGETS or pe_platform(root / "runtime/python.exe") != target_platform:
+        raise ValueError("Архитектура встроенного Python отличается от манифеста")
+    if check_host and (platform.system() != "Windows" or pe_platform(sys.executable) != target_platform):
+        raise ValueError(f"Комплект предназначен для {target_platform}")
     listed = data["files"]
     if not isinstance(listed, dict):
         raise ValueError("Состав комплекта отличается от манифеста")
@@ -64,10 +84,10 @@ def build_id(data):
     return sha256(json.dumps(fields, sort_keys=True, ensure_ascii=True).encode("ascii")).hexdigest()
 
 
-def build(output, runtime_archive, wheelhouse, build_version=VERSION, channel="preview"):
+def build(output, runtime_archive, wheelhouse=None, build_version=VERSION, channel="preview"):
     output = Path(output).resolve()
     runtime_archive = Path(runtime_archive).resolve()
-    wheelhouse = Path(wheelhouse).resolve()
+    wheelhouse = Path(wheelhouse).resolve() if wheelhouse else None
     if output.exists():
         raise ValueError("Папка нового комплекта уже существует")
     if not re.fullmatch(BUILD_PATTERN, build_version):
@@ -85,7 +105,10 @@ def build(output, runtime_archive, wheelhouse, build_version=VERSION, channel="p
             source.extractall(runtime)
         site = runtime / "python312._pth"
         if not site.is_file():
-            raise ValueError("Требуется встраиваемая сборка Python 3.12 x64")
+            raise ValueError("Требуется встраиваемая сборка Python 3.12")
+        target_platform = pe_platform(runtime / "python.exe")
+        if pe_platform(runtime / "pythonw.exe") != target_platform:
+            raise ValueError("Архитектура графического запуска отличается от среды Python")
         site.write_text("python312.zip\n.\n..\n../packages\nimport site\n", encoding="ascii")
         shutil.copytree(ROOT / "studio", target / "studio", ignore=shutil.ignore_patterns("__pycache__"))
         shutil.copytree(ROOT / "examples", target / "examples", ignore=shutil.ignore_patterns("__pycache__"))
@@ -96,19 +119,28 @@ def build(output, runtime_archive, wheelhouse, build_version=VERSION, channel="p
         uv = shutil.which("uv")
         if not uv:
             raise OSError("Для подготовки комплекта требуется uv на компьютере сборки")
-        subprocess.run([uv, "pip", "install", "--no-index", "--only-binary", ":all:",
-                        "--find-links", str(wheelhouse), "--target", str(target / "packages"),
-                        "--python", sys.executable, "-r", str(ROOT / "requirements.txt")], check=True)
-        subprocess.run([str(runtime / "python.exe"), "-B", "-m", "studio", "validate",
-                        str(target / "examples" / "demo-1000.json"), "--demo"], cwd=target, check=True)
-        data = {"schema": 1, "version": build_version, "channel": channel, "platform": "win-amd64",
+        dependencies = [uv, "pip", "install", "--only-binary", ":all:", "--target", str(target / "packages"),
+                        "--python-platform", WINDOWS_TARGETS[target_platform], "--python-version", "3.12",
+                        "-r", str(ROOT / "requirements.txt")]
+        if wheelhouse:
+            dependencies.extend(("--no-index", "--find-links", str(wheelhouse)))
+        subprocess.run(dependencies, check=True)
+        qt_core = target / "packages/PySide6/Qt6Core.dll"
+        if pe_platform(qt_core) != target_platform:
+            raise ValueError("Архитектура Qt отличается от среды Python")
+        native = platform.system() == "Windows" and pe_platform(sys.executable) == target_platform
+        if native:
+            subprocess.run([str(runtime / "python.exe"), "-B", "-m", "studio", "validate",
+                            str(target / "examples/demo-1000.json"), "--demo"],
+                           cwd=target, check=True, stdout=subprocess.DEVNULL)
+        data = {"schema": 1, "version": build_version, "channel": channel, "platform": target_platform,
                 "project_schema": list(SUPPORTED_SCHEMAS), "runtime_sha256": file_digest(runtime_archive),
                 "drivers": {"ni_visa": "system", "s100_sdk": "operator provided"},
                 "packages": {row.metadata["Name"]: row.version for row in distributions(path=[str(target / "packages")])},
                 "files": file_inventory(target)}
         data["build_id"] = build_id(data)
         atomic_json(target / BUILD_MANIFEST, data)
-        verify_build(target, copy_safe=True)
+        verify_build(target, copy_safe=True, check_host=False)
         target.rename(output)
     return output
 
@@ -174,11 +206,12 @@ def main(argv=None):
     make = sub.add_parser("build")
     make.add_argument("output", type=Path)
     make.add_argument("--runtime", required=True, type=Path)
-    make.add_argument("--wheelhouse", required=True, type=Path)
+    make.add_argument("--wheelhouse", type=Path)
     make.add_argument("--version", default=VERSION)
     make.add_argument("--channel", choices=("preview", "stable"), default="preview")
     check = sub.add_parser("verify")
     check.add_argument("bundle", type=Path)
+    check.add_argument("--cross", action="store_true")
     deploy = sub.add_parser("install")
     deploy.add_argument("bundle", type=Path)
     deploy.add_argument("location", type=Path)
@@ -191,7 +224,7 @@ def main(argv=None):
         if args.action == "build":
             result = build(args.output, args.runtime, args.wheelhouse, args.version, args.channel)
         elif args.action == "verify":
-            data = verify_build(args.bundle, copy_safe=True)
+            data = verify_build(args.bundle, copy_safe=True, check_host=not args.cross)
             result = {key: value for key, value in data.items() if key != "files"}
         elif args.action == "install":
             result = install(args.bundle, args.location, args.project)

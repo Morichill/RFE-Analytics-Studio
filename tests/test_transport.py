@@ -27,6 +27,11 @@ class TransportTests(unittest.TestCase):
             with self.subTest(address=address), self.assertRaises(ValueError):
                 parse_address(address)
 
+    def test_linux_serial_paths_preserve_case_and_options(self):
+        self.assertEqual(parse_address("/dev/ttyUSB0"), ("/dev/ttyUSB0", None))
+        address = "/dev/serial/by-id/usb-Sample_Adapter"
+        self.assertEqual(parse_address(f"{address}@115200"), (address, SerialProfile(115200)))
+
     def test_network_endpoints(self):
         self.assertEqual(parse_address("tcp://192.168.1.50:5025"), ("TCPIP0::192.168.1.50::5025::SOCKET", None))
         self.assertEqual(parse_address("vxi11://rigol/inst0"), ("TCPIP0::rigol::inst0::INSTR", None))

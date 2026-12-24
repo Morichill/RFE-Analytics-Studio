@@ -9,6 +9,12 @@ from pyvisa.rname import ResourceName
 
 
 TERMINATORS = {"LF": b"\n", "CR": b"\r", "CRLF": b"\r\n"}
+COM_PORT = re.compile(r"COM[1-9]\d*", re.I)
+UNIX_PORT = re.compile(r"/dev/(?:tty[A-Za-z0-9._+-]+|serial/by-(?:id|path)/[A-Za-z0-9._:+-]+)")
+
+
+def is_serial_address(address):
+    return bool(COM_PORT.fullmatch(address) or UNIX_PORT.fullmatch(address))
 
 
 @dataclass(frozen=True)
@@ -41,11 +47,11 @@ class SerialProfile:
 
 def parse_address(value):
     value = value.strip()
-    port_match = re.fullmatch(r"(COM[1-9]\d*)(?:@(.+))?", value, re.I)
-    if port_match:
-        specification = port_match[2]
-        if specification is None:
-            return port_match[1].upper(), None
+    port, separator, specification = value.partition("@")
+    if is_serial_address(port):
+        port = port.upper() if COM_PORT.fullmatch(port) else port
+        if not separator:
+            return port, None
         parts = [part.strip() for part in specification.split(",")]
         try:
             if len(parts) == 1:
@@ -57,8 +63,8 @@ def parse_address(value):
             else:
                 raise ValueError("Используйте COM5@9600 или COM5@9600,8,N,1,1.5,LF,LF")
         except ValueError as error:
-            raise ValueError(f"{port_match[1]} · {error}") from error
-        return port_match[1].upper(), serial
+            raise ValueError(f"{port} · {error}") from error
+        return port, serial
 
     if "://" in value:
         address = urlsplit(value)

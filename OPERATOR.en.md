@@ -1,10 +1,12 @@
 # RFE Analytics Studio Operator Guide
 
-Version 1.7.0. Each live or demo bench keeps its own connections, plans and measurements.
+Version 1.8.0. Each live or demo bench keeps its own connections, plans and measurements.
 
 ## Workbench
 
 Select the operating mode and scan for instruments. Wait for protocol verification. Use the snapshot to check readings from the detected instruments.
+
+In demo mode select Simulation → Virtual sample. The fields accept SI units and prefixes. You can export the profile as JSON. Results record the sample name and the model version. To use the new model with a recipe archived by an older simulator, detach the recipe from its source run.
 
 ## Connections
 

@@ -1,0 +1,43 @@
+name: Desktop smoke tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    name: ${{ matrix.os }} native
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-11-arm, ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Linux Qt libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1 libxkbcommon-x11-0 libxcb-cursor0
+      - name: Install Windows dependencies
+        if: runner.os == 'Windows'
+        run: python -m pip install --only-binary=:all: -r requirements.txt
+      - name: Install from the Linux desktop installer
+        if: runner.os == 'Linux'
+        run: |
+          export XDG_DATA_HOME="$RUNNER_TEMP/rfe share"
+          RFE_DESKTOP_SHORTCUT=0 PYTHON=python bash packaging/install-linux.sh
+          app=$(find "$XDG_DATA_HOME/rfe-analytics-studio" -maxdepth 1 -name 'app-*' -type d)
+          "$app/.venv/bin/python" "$app/Run Studio.pyw" validate "$app/examples/demo-1000.json" --demo
+          test -x "$XDG_DATA_HOME/applications/rfe-analytics-studio.desktop"
+          echo "$(dirname "$app/.venv/bin/python")" >> "$GITHUB_PATH"
+      - name: Run simulator executable path
+        run: python -m studio run examples/demo-1000.json --demo --output runs
+      - name: Test virtual samples
+        run: python -m unittest discover -s tests -p test_virtual_samples.py -q
