@@ -9,7 +9,7 @@ import sys
 from threading import Event
 
 from PySide6.QtCore import QItemSelectionModel, QObject, QProcess, QSettings, QSignalBlocker, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QActionGroup, QDesktopServices, QFont, QKeySequence, QShortcut
+from PySide6.QtGui import QActionGroup, QDesktopServices, QFont, QIcon, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QGridLayout, QHBoxLayout, QHeaderView, QProgressBar,
     QSizePolicy, QStackedWidget, QTableWidgetItem, QVBoxLayout, QWidget,
@@ -66,6 +66,7 @@ from .sample_dialog import SampleDialog
 from .samples import SampleLibrary
 from .results import ResultsPage, describe_associations, describe_run, discover_runs, index_run, match_series, read_series
 from .simulator import Simulator
+from .simulation_tools import VirtualSample
 from .variable_dialog import VariableDialog
 from .widgets import (
     ACCENTS, GLYPHS, SUBTITLES, InstrumentPanel, StepDialog, StepTable, button, frame, header, label, scroll,
@@ -74,6 +75,7 @@ from .workbench import Workbench
 
 
 ROOT = Path(__file__).resolve().parents[1]
+MASCOT = Path(__file__).with_name("assets") / "rook.png"
 STYLE = """
 QWidget { color: #e7eef8; font-size: 13px; font-family: "Segoe UI"; }
 QMainWindow, QStackedWidget, QDialog, QScrollArea, QWidget#workspacePage { background: #101721; }
@@ -152,6 +154,7 @@ class Studio(QMainWindow):
         self.state_path = project.state if project else ROOT / ".studio-state"
         self.archive_path = project.archive if project else ROOT / "runs"
         self.setWindowTitle(f"{project.title} · RFE Analytics Studio" if project else "RFE Analytics Studio")
+        self.setWindowIcon(QIcon(str(MASCOT)))
         self.resize(1240, 850)
         self.setMinimumSize(560, 440)
         self.demo = demo
@@ -232,7 +235,14 @@ class Studio(QMainWindow):
         self.signals.event.connect(self.on_event)
         self.signals.finished.connect(self.finished)
         self.hardware = Instruments()
-        self.simulation = Simulator()
+        self.virtual_sample_path = self.state_path / "virtual-sample.json"
+        self.virtual_sample_error = ""
+        try:
+            profile = VirtualSample.load(self.virtual_sample_path) if self.virtual_sample_path.exists() else None
+        except (OSError, ValueError) as error:
+            profile = None
+            self.virtual_sample_error = str(error)
+        self.simulation = Simulator(profile=profile)
         self.panels = {}
         self.navigation = {}
         self.cards = {}
@@ -244,6 +254,8 @@ class Studio(QMainWindow):
         self.refresh_plan_info()
         self.switch_page("bench")
         self.update_devices([])
+        if self.demo and self.virtual_sample_error:
+            self.status.setText(f"{tr('Не удалось открыть виртуальный образец')} · {self.virtual_sample_error}")
         if project and project.plan:
             try:
                 self.apply_recipe(Recipe.load(project.plan))
@@ -277,6 +289,9 @@ class Studio(QMainWindow):
         side = QVBoxLayout(sidebar)
         side.setContentsMargins(14, 24, 14, 16)
         side.setSpacing(7)
+        self.mascot = label("")
+        self.mascot.setAccessibleName("Грач с осциллографом")
+        side.addWidget(self.mascot, alignment=Qt.AlignmentFlag.AlignLeft)
         side.addWidget(label("RFE Analytics", "brand"))
         side.addWidget(label("STUDIO", "brandDetail"))
         side.addSpacing(15)
@@ -1149,12 +1164,21 @@ class Studio(QMainWindow):
         return True
 
     def choose_virtual_sample(self):
-        from .simulation_tools import PROFILES
-        if self.simulation_available():
-            name, accepted = QInputDialog.getItem(self, "Виртуальный образец", "Профиль", list(PROFILES), 0, False)
-            if accepted:
-                self.simulation = Simulator(profile=PROFILES[name])
-                self.status.setText(f"Виртуальный образец · {name}")
+        if not self.simulation_available():
+            return
+        from .virtual_sample_dialog import VirtualSampleDialog
+        dialog = VirtualSampleDialog(self, self.simulation.profile)
+        if dialog.exec():
+            try:
+                self.state_path.mkdir(parents=True, exist_ok=True)
+                dialog.selected.save(self.virtual_sample_path)
+            except (OSError, ValueError) as error:
+                QMessageBox.warning(self, "Виртуальный образец", str(error))
+                return
+            self.simulation = Simulator(profile=dialog.selected)
+            for card in self.bench.cards.values():
+                card.clear()
+            self.status.setText(f"{tr('Виртуальный образец')} · {dialog.selected.name}")
 
     def inject_fault(self):
         from .simulation_tools import Fault
@@ -1323,6 +1347,9 @@ class Studio(QMainWindow):
     def apply_view_style(self):
         scale = self.current_view().ui_scale
         self.view_scale = ViewScale(scale)
+        edge = self.view_scale.pixels(69)
+        self.mascot.setPixmap(QPixmap(str(MASCOT)).scaled(edge, edge, Qt.AspectRatioMode.KeepAspectRatio,
+                                                        Qt.TransformationMode.SmoothTransformation))
         self.scale_action.setText(f"{tr('Масштаб…')}  {scale}%")
         high = self.contrast_action.isChecked()
         app = QApplication.instance()
@@ -3381,6 +3408,8 @@ def main(argv=None):
                 hardware.close()
         return 0
     app = QApplication(sys.argv[:1])
+    app.setDesktopFileName("rfe-analytics-studio")
+    app.setWindowIcon(QIcon(str(MASCOT)))
     app.setStyle("Fusion")
     app.setFont(QFont("Segoe UI", 10))
     app.setStyleSheet(STYLE)

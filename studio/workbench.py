@@ -111,7 +111,8 @@ class BenchCard(QWidget):
             value.setText(InstrumentPanel.format_reading(number, unit, precision=4))
             value.setToolTip(InstrumentPanel.format_reading(number, unit))
         connected_address = address if len(self.addresses) != 1 else ""
-        secondary = "   ·   ".join(filter(None, (connected_address, time[11:19], result.values.get("Выход", ""))))
+        secondary = "   ·   ".join(filter(None, (connected_address, time[11:19], result.values.get("Выход", ""),
+                                                 result.values.get("Источник симуляции", ""))))
         self.details.setText(secondary)
         self.details.setToolTip(secondary)
         if self.graph and len(result.x) > 1:
