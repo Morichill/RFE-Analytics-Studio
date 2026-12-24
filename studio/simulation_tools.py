@@ -1,6 +1,6 @@
 from dataclasses import asdict, dataclass
 import json
-from math import isfinite, sqrt, tau
+from math import tau
 from pathlib import Path
 
 from .datasets import atomic_json
@@ -152,35 +152,9 @@ def fault_error(mode, detail=None):
 
 
 def calibrate_reference(model, reference, source_hashes, expected_unit):
-    pairs = sorted(set((float(x), float(y)) for x, y in zip(model.x, model.y, strict=True)))
-    if len(pairs) < 2 or not model.axis_x or model.axis_x != reference.axis_x or not expected_unit:
+    from .simulation_comparison import fit_reference
+
+    if model.axis_x != reference.axis_x:
         raise ValueError("Требуются общие единицы и два ряда с совместимой осью")
-    from bisect import bisect_left
-    xs = [x for x, _ in pairs]
-    points = []
-    outside = 0
-    for x, actual in zip(reference.x, reference.y, strict=True):
-        if not isfinite(x) or not isfinite(actual) or x < xs[0] or x > xs[-1]:
-            outside += 1
-            continue
-        end = bisect_left(xs, x)
-        if xs[end] == x:
-            estimated = pairs[end][1]
-        else:
-            lo, a = pairs[end - 1]
-            hi, b = pairs[end]
-            estimated = a + (b - a) * (x - lo) / (hi - lo)
-        points.append((estimated, actual))
-    if len(points) < 3:
-        raise ValueError("Нужно минимум три измеренных точки внутри общей области модели")
-    xp = sum(x for x, _ in points) / len(points)
-    yp = sum(y for _, y in points) / len(points)
-    energy = sum((x - xp) ** 2 for x, _ in points)
-    if energy == 0:
-        raise ValueError("Постоянный эталонный сигнал не позволяет оценить коэффициент")
-    gain = sum((x - xp) * (y - yp) for x, y in points) / energy
-    offset = yp - gain * xp
-    deviation = sqrt(sum((gain * x + offset - y) ** 2 for x, y in points) / len(points))
-    return {"schema": 1, "model": "gain*x + offset", "gain": gain, "offset": offset, "unit": expected_unit,
-            "rmse": deviation, "points": len(points), "outside": outside, "axis": model.axis_x,
-            "valid_input_range": [xs[0], xs[-1]], "sources": source_hashes}
+    fit = fit_reference(model, reference, model.axis_x, expected_unit)
+    return {**fit.report, "sources": source_hashes}

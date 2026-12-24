@@ -328,6 +328,7 @@ class Studio(QMainWindow):
                 page.catalog_requested.connect(self.open_catalog)
                 page.full_table_requested.connect(self.open_full_table)
                 page.analysis_requested.connect(self.open_analysis)
+                page.simulation_requested.connect(self.prepare_simulation_comparison)
                 page.statistics_requested.connect(self.open_statistics)
                 page.layers_requested.connect(self.load_layers)
                 page.repeat_requested.connect(self.repeat_configuration)
@@ -1630,7 +1631,8 @@ class Studio(QMainWindow):
         self.frequency_plan.setEnabled(enabled and not custom_cycles)
         self.undo_button.setEnabled(enabled and bool(self.edits.previous))
         self.redo_button.setEnabled(enabled and bool(self.edits.next))
-        self.stop.setEnabled(not enabled and self.busy in ("manual", "experiment", "snapshot"))
+        self.stop.setEnabled(not enabled and self.busy in ("manual", "experiment", "snapshot",
+                                                          "archive_simulation_choices", "archive_simulation_fit"))
         self.pause_run.setEnabled(not enabled and self.busy == "experiment")
         self.recording_pause.setEnabled(not enabled and self.busy == "recording")
         self.power_stop_button.setEnabled(not self.emergency_running)
@@ -2352,6 +2354,27 @@ class Studio(QMainWindow):
             return run, series, layers
 
         self.start_job("archive_layers", work, "Чтение совместимых слоёв…")
+
+    def prepare_simulation_comparison(self, run, series, cycle, comparison, region):
+        if self.busy:
+            return
+
+        def choices():
+            return (run, series, cycle, comparison,
+                    index_run(comparison.directory, check_cancel=lambda: pause(self.cancel)), region)
+
+        self.start_job("archive_simulation_choices", choices, "Поиск совместимых рядов…")
+
+    def start_simulation_comparison(self, request):
+        if self.busy or self.closed_requested:
+            return
+        from .simulation_comparison import compare_simulation
+        self.start_job("archive_simulation_fit", lambda: compare_simulation(request, lambda: pause(self.cancel)),
+                       "Калибровка виртуального ряда…")
+
+    def simulation_report_saved(self, path):
+        self.note_learning("report")
+        self.status.setText(f"{tr('Отчёт сохранён')} · {path}")
 
     def reference_job(self, operation, run, series, cycle, region, restore_order, path, options):
         if self.busy:
@@ -3324,6 +3347,25 @@ class Studio(QMainWindow):
         elif job == "archive_analysis":
             if not self.closed_requested:
                 AnalysisDialog(*result, self).exec()
+        elif job == "archive_simulation_choices":
+            if not self.closed_requested:
+                from .simulation_comparison_dialog import SimulationOptionsDialog
+                self.status.setText("Выберите параметры сравнения")
+                dialog = SimulationOptionsDialog(self, *result)
+                if dialog.exec():
+                    request = dialog.request()
+                    QTimer.singleShot(0, lambda: self.start_simulation_comparison(request))
+                else:
+                    self.status.setText("Сравнение отменено")
+        elif job == "archive_simulation_fit":
+            self.status.setText("Сравнение построено")
+            if not self.closed_requested:
+                from .simulation_comparison_dialog import SimulationFitDialog
+                dialog = SimulationFitDialog(self, result)
+                dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+                dialog.saved.connect(self.simulation_report_saved)
+                self.note_learning("fit")
+                dialog.show()
         elif job == "archive_layers":
             self.results.show_layers(*result)
             self.status.setText("Сравнение построено")

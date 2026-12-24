@@ -150,9 +150,11 @@ def row_series(row):
     return None
 
 
-def index_run(directory):
+def index_run(directory, *, check_cancel=lambda: None):
     index = {}
-    for row in result_rows(directory):
+    for number, row in enumerate(result_rows(directory)):
+        if number % 4096 == 0:
+            check_cancel()
         key = row_series(row)
         if key is not None:
             cycles = index.setdefault(key, set())
@@ -299,6 +301,7 @@ class ResultsPage(QWidget):
     legacy_requested = Signal()
     export_runs_requested = Signal()
     export_one_requested = Signal(object, object, object, str)
+    simulation_requested = Signal(object, object, int, object, object)
 
     def __init__(self):
         super().__init__()
@@ -851,26 +854,12 @@ class ResultsPage(QWidget):
             QMessageBox.warning(self, "Повторить анализ", str(error))
 
     def fit_simulation(self):
-        from .simulation_tools import calibrate_reference
         try:
             run, series, cycle = self.chosen_series()
             comparison = self.compare.currentData()
-            if not comparison or comparison.demo == run.demo or not series.trace:
-                raise ValueError("Выберите виртуальный и реальный прогоны, а затем совместимый ряд с осью X")
-            other = match_series(series, index_run(comparison.directory))
-            if other is None:
-                raise ValueError("У сравниваемого прогона нет совместимого ряда")
-            left = read_series(run.directory, series, cycle)
-            right = read_series(comparison.directory, other, cycle)
-            model, reference = (left, right) if run.demo else (right, left)
-            sources = [file_digest(item.directory / "results.csv") for item in (run, comparison)]
-            report = calibrate_reference(model, reference, sources, series.axis_y)
-            path, _ = QFileDialog.getSaveFileName(self, "Сохранить калибровку виртуального сигнала",
-                                                  "simulation-fit.json", "JSON (*.json)")
-            if path:
-                atomic_json(Path(path), report)
-                self.summary.setText(f"Модель · RMSE {report['rmse']:.5g} · точек {report['points']} · "
-                                     f"вне диапазона {report['outside']}")
+            if not comparison or not (run.demo or comparison.demo) or not series.trace or cycle is None:
+                raise ValueError("Выберите два прогона, включая виртуальный, и один ряд с осью X")
+            self.simulation_requested.emit(run, series, cycle, comparison, self.scope_region)
         except (OSError, ValueError) as error:
             QMessageBox.warning(self, "Сравнение симуляции", str(error))
 
