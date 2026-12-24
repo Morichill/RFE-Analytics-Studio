@@ -42,3 +42,7 @@ jobs:
         run: python -m studio run examples/demo-1000.json --demo --output runs
       - name: Test virtual samples
         run: python -m unittest discover -s tests -p test_virtual_samples.py -q
+      - name: Test injected faults and recorded exchange
+        run: |
+          python -m unittest discover -s tests -p test_simulation_faults.py -v
+          python -m unittest discover -s tests -p test_exchange_replay.py -v

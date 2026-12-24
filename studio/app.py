@@ -1178,6 +1178,7 @@ class Studio(QMainWindow):
                 QMessageBox.warning(self, "Виртуальный образец", str(error))
                 return
             self.simulation = Simulator(profile=dialog.selected)
+            self.update_simulation_mode()
             for card in self.bench.cards.values():
                 card.clear()
             self.status.setText(f"{tr('Виртуальный образец')} · {dialog.selected.name}")
@@ -1211,6 +1212,8 @@ class Studio(QMainWindow):
         else:
             title = "ДЕМОНСТРАЦИЯ"
         self.mode.setText(f"●  {tr(title)}")
+        replay = self.simulation.replay.context() if self.demo and self.simulation.replay else None
+        self.mode.setToolTip(f"{tr('Кадры записи')} · {replay['index']}/{replay['frames']}" if replay else "")
 
     def open_replay(self):
         from .exchange_replay import Replay
@@ -3201,8 +3204,7 @@ class Studio(QMainWindow):
     def finished(self, job, result, error):
         self.busy = ""
         if self.demo and self.simulation.replay:
-            replay = self.simulation.replay.context()
-            self.mode.setToolTip(f"{tr('Кадры записи')} · {replay['index']}/{replay['frames']}")
+            self.update_simulation_mode()
         if job == "experiment":
             self.telemetry_timer.stop()
             self.show_pending_telemetry(final=True)
