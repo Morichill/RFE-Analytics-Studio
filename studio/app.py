@@ -1127,26 +1127,10 @@ class Studio(QMainWindow):
                     locate_recording(directory), start, stop, progress), "Чтение частей записи")
 
     def collect_support(self):
-        from .datasets import atomic_json
-        from .support import environment, support_bundle
-        note, accepted = QInputDialog.getMultiLineText(self, "Описание проблемы", "Описание для пакета")
-        if not accepted:
-            return
-        root = self.state_path / "diagnostics"
-        root.mkdir(parents=True, exist_ok=True)
-        details = root / "environment.json"
-        try:
-            detected = environment(self.visa_backend)
-            detected.pop("visa", None)
-            atomic_json(details, detected)
-            paths, _ = QFileDialog.getOpenFileNames(self, "Добавить журналы или диагностику", str(root),
-                                                    "JSON и JSONL (*.json *.jsonl)")
-            path, _ = QFileDialog.getSaveFileName(self, "Сохранить пакет поддержки", "RFE-support.zip", "ZIP (*.zip)")
-            if path:
-                output, included, skipped = support_bundle(path, note, (details, *paths))
-                self.show_json("Состав пакета поддержки", {"file": str(output), "included": included, "skipped": skipped})
-        except (OSError, ValueError) as error:
-            QMessageBox.warning(self, "Пакет поддержки", str(error))
+        from .support import environment
+        from .support_dialog import SupportDialog
+
+        SupportDialog(self, self.state_path, lambda: environment(self.visa_backend)).exec()
 
     def open_adapters(self):
         if self.busy:

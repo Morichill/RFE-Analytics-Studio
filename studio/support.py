@@ -10,7 +10,6 @@ import sys
 from threading import Lock
 import traceback
 from uuid import uuid4
-from zipfile import ZIP_DEFLATED, ZipFile
 
 from .datasets import atomic_json
 
@@ -137,41 +136,8 @@ def crash_groups(directory):
     return [{"exception": key[0], "origin": key[1], "count": count} for key, count in counts.most_common()]
 
 
-def support_bundle(output, note, sources, max_bytes=8 * 1024 * 1024):
-    if max_bytes <= 0 or len(note) > 4000:
-        raise ValueError("Укажите краткое описание до 4000 символов и размер больше нуля")
-    files = []
-    skipped = []
-    used = 0
-    for index, source in enumerate(map(Path, sources), 1):
-        if source.suffix not in {".json", ".jsonl"} or source.stat().st_size > max_bytes - used:
-            skipped.append(source.name)
-            continue
-        try:
-            with source.open(encoding="utf-8-sig") as file:
-                records = (anonymize(json.loads(line)) for line in file) if source.suffix == ".jsonl" else (
-                    anonymize(json.load(file)),)
-                data = "\n".join(json.dumps(item, ensure_ascii=False) for item in records).encode("utf-8")
-        except (ValueError, UnicodeError):
-            skipped.append(source.name)
-            continue
-        if len(data) > max_bytes - used:
-            skipped.append(source.name)
-            continue
-        name = f"diagnostic-{index}{source.suffix}"
-        files.append((name, data))
-        used += len(data)
-    output = Path(output)
-    temporary = output.with_name(f".{output.name}.{uuid4().hex}")
-    try:
-        with ZipFile(temporary, "w", compression=ZIP_DEFLATED) as archive:
-            archive.writestr("contents.json", json.dumps({"schema": 1, "description": note,
-                             "files": [name for name, _ in files], "skipped": skipped}, ensure_ascii=False))
-            for name, data in files:
-                archive.writestr(name, data)
-        if temporary.stat().st_size > max_bytes:
-            raise ValueError("Пакет превышает ограничение объёма")
-        temporary.replace(output)
-    finally:
-        temporary.unlink(missing_ok=True)
-    return output, [name for name, _ in files], skipped
+def sanitize_trace(record):
+    from .support_package import SAFE_TIME, safe_text
+    return {"time": safe_text(record.get("time"), SAFE_TIME),
+            **{key: safe_text(record.get(key)) for key in ("operation", "direction", "status")},
+            "response_size": record.get("response_size") if type(record.get("response_size")) is int else None}
