@@ -1,11 +1,15 @@
-from concurrent.futures import ThreadPoolExecutor
+from bisect import bisect_left, bisect_right
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import csv
+from dataclasses import dataclass
 from hashlib import sha256
+from itertools import islice
 import json
 from math import ceil
+from os import fstat
 from pathlib import Path
 from statistics import median
-from threading import Lock
+from threading import Event, Lock
 from uuid import uuid4
 
 
@@ -34,7 +38,18 @@ class Timings:
                           "max_ms": 1000 * max(samples)} for key, samples in self.data.items()}
 
 
-def recording_window(directory, start, stop):
+@dataclass(frozen=True)
+class RecordingRead:
+    workers: int = 4
+    prefetch: int = 8
+
+    def validate(self):
+        if (type(self.workers) is not int or type(self.prefetch) is not int
+                or not 1 <= self.workers <= 8 or not self.workers <= self.prefetch <= 16):
+            raise ValueError("Укажите 1–8 обработчиков и размер очереди до 16 частей.")
+
+
+def recording_window(directory, start, stop, check_cancel=lambda: None):
     root = Path(directory).resolve()
     if start < 1 or stop < start:
         raise ValueError("Укажите возрастающий диапазон записей")
@@ -43,20 +58,39 @@ def recording_window(directory, start, stop):
     document = json.loads(original)
     if document.get("version") != 1:
         raise ValueError("Неизвестный формат записи")
-    selected = [part for part in document["parts"] if part["last"] >= start and part["first"] <= stop]
-    return manifest_path, original, selected
+    parts = document["parts"]
+    starts, ends, seen = [], [], set()
+    for i, part in enumerate(parts):
+        if i % 256 == 0:
+            check_cancel()
+        first, last, name = part["first"], part["last"], part["file"]
+        if (type(first) is not int or type(last) is not int or first < 1 or last < first
+                or (ends and first <= ends[-1]) or not isinstance(name, str) or Path(name).name != name
+                or "/" in name or "\\" in name or not name.endswith(".jsonl") or name.casefold() in seen):
+            raise ValueError("Нарушен порядок частей записи или повторяется имя файла")
+        starts.append(first)
+        ends.append(last)
+        seen.add(name.casefold())
+    return manifest_path, original, parts[bisect_left(ends, start):bisect_right(starts, stop)]
 
 
-def verified_rows(root, part, check_cancel=lambda: None):
-    name = Path(part["file"]).name
+def file_stamp(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def verified_rows(root, part, check_cancel=lambda: None, verified=lambda *_: None):
+    name = part["file"]
     path = root / name
     before = path.stat()
     if path.is_symlink() or before.st_size != part["size"]:
         raise ValueError(f"{name} · содержимое изменилось")
+    stamp = file_stamp(before)
     digest = sha256()
     count = 0
     previous = part["first"] - 1
     with path.open("rb") as file:
+        if stamp[:3] != file_stamp(fstat(file.fileno()))[:3]:
+            raise ValueError(f"{name} · файл изменился во время чтения")
         for line in file:
             if count % 256 == 0:
                 check_cancel()
@@ -69,42 +103,78 @@ def verified_rows(root, part, check_cancel=lambda: None):
             previous = index
             count += 1
             yield row
-    after = path.stat()
-    if (before.st_mtime_ns, before.st_size, before.st_ino) != (after.st_mtime_ns, after.st_size, after.st_ino):
+    if stamp != file_stamp(path.stat()) or path.is_symlink():
         raise ValueError(f"{name} · файл изменился во время чтения")
     if digest.hexdigest() != part["sha256"] or count != part["count"] or previous != part["last"]:
         raise ValueError(f"{name} · содержимое изменилось")
+    verified(path, stamp)
 
 
-def confirm_recording_manifest(path, original):
+def confirm_recording_manifest(path, original, verified, check_cancel):
+    for index, (source, stamp) in enumerate(verified.items()):
+        if index % 256 == 0:
+            check_cancel()
+        if source.is_symlink() or not source.is_file() or file_stamp(source.stat()) != stamp:
+            raise ValueError(f"{source.name} · файл изменился во время чтения")
     if original != path.read_bytes():
         raise ValueError("Состав записи изменился во время чтения. Повторите после ротации части.")
+    check_cancel()
 
 
-def read_recording_parts(directory, start=1, stop=1_000_000, update=lambda *_: None):
-    manifest_path, original, selected = recording_window(directory, start, stop)
+def read_recording_parts(directory, start=1, stop=1_000_000, update=lambda *_: None, *,
+                         options=RecordingRead(), check_cancel=lambda: None, partial=lambda *_: None):
+    options.validate()
+    manifest_path, original, selected = recording_window(directory, start, stop, check_cancel)
+    interrupted = Event()
+    verified = {}
 
     def read(part):
+        def check():
+            if interrupted.is_set():
+                raise RuntimeError("Чтение частей остановлено")
+            check_cancel()
+
         count = misses = 0
-        for row in verified_rows(manifest_path.parent, part):
+        stamp = {}
+        for row in verified_rows(manifest_path.parent, part, check, stamp.__setitem__):
             if start <= row["index"] <= stop:
                 count += 1
                 misses += row.get("missed_ticks", 0)
-        return {"part": part["file"], "records": count, "missed_ticks": misses}
+        return {"part": part["file"], "records": count, "missed_ticks": misses}, stamp
 
-    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="RFE-archive") as worker:
-        rows = []
-        for index in range(0, len(selected), 8):
-            for row in worker.map(read, selected[index:index + 8]):
-                rows.append(row)
-                update(len(rows), len(selected))
-    confirm_recording_manifest(manifest_path, original)
-    return {"start": start, "stop": stop, "parts": rows, "records": sum(row["records"] for row in rows),
-            "missed_ticks": sum(row["missed_ticks"] for row in rows)}
+    rows = [None] * len(selected)
+    done_count = records = missed = 0
+    with ThreadPoolExecutor(max_workers=options.workers, thread_name_prefix="RFE-archive") as worker:
+        source = iter(enumerate(selected))
+        pending = {worker.submit(read, part): index for index, part in islice(source, options.prefetch)}
+        try:
+            while pending:
+                check_cancel()
+                done, _ = wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
+                for task in done:
+                    index = pending.pop(task)
+                    row, stamp = task.result()
+                    rows[index] = row
+                    verified.update(stamp)
+                    done_count += 1
+                    records += row["records"]
+                    missed += row["missed_ticks"]
+                    update(done_count, len(selected))
+                    partial(done_count, len(selected), records, missed)
+                    following = next(source, None)
+                    if following is not None:
+                        index, part = following
+                        pending[worker.submit(read, part)] = index
+        finally:
+            interrupted.set()
+            for task in pending:
+                task.cancel()
+    confirm_recording_manifest(manifest_path, original, verified, check_cancel)
+    return {"start": start, "stop": stop, "parts": rows, "records": records, "missed_ticks": missed}
 
 
 def export_recording(directory, path, start=1, stop=1_000_000, update=lambda *_: None, check_cancel=lambda: None):
-    manifest_path, original, selected = recording_window(directory, start, stop)
+    manifest_path, original, selected = recording_window(directory, start, stop, check_cancel)
     if not selected:
         raise ValueError("В выбранном диапазоне нет завершённых частей записи")
     path = Path(path).resolve()
@@ -112,13 +182,14 @@ def export_recording(directory, path, start=1, stop=1_000_000, update=lambda *_:
         raise ValueError("Сохраните CSV за пределами папки исходной записи")
     temporary = path.with_suffix(f".{uuid4().hex}.tmp")
     count = 0
+    verified = {}
     try:
         with temporary.open("w", encoding="utf-8-sig", newline="") as stream:
             writer = csv.writer(stream, delimiter=";")
             writer.writerow(("index", "time", "elapsed_s", "planned_s", "interval_actual_s", "missed_ticks",
                              "trigger", "step", "device", "parameter", "unit", "value"))
             for position, part in enumerate(selected, 1):
-                for row in verified_rows(manifest_path.parent, part, check_cancel):
+                for row in verified_rows(manifest_path.parent, part, check_cancel, verified.__setitem__):
                     if not start <= row["index"] <= stop:
                         continue
                     for sample in row["samples"]:
@@ -131,8 +202,7 @@ def export_recording(directory, path, start=1, stop=1_000_000, update=lambda *_:
                 update(position, len(selected))
         if not count:
             raise ValueError("В выбранном диапазоне нет скалярных показаний")
-        confirm_recording_manifest(manifest_path, original)
-        check_cancel()
+        confirm_recording_manifest(manifest_path, original, verified, check_cancel)
         temporary.replace(path)
     finally:
         temporary.unlink(missing_ok=True)

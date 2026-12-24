@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
     QSizePolicy, QStackedWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 from .localized_widgets import (
-    QCheckBox, QComboBox, QDialog, QFileDialog, QInputDialog,
+    QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QInputDialog,
     QLineEdit, QMainWindow, QMenuBar, QMessageBox, QPlainTextEdit, QSpinBox,
     QTableWidget, PlotWidget,
 )
@@ -1176,33 +1176,53 @@ class Studio(QMainWindow):
                 QMessageBox.warning(self, "Профиль прогона", str(error))
 
     def open_recording_parts(self, export=False):
-        from .performance import export_recording, read_recording_parts
+        from .performance import RecordingRead, export_recording, read_recording_parts
         from .lifecycle import locate_recording
+
         if self.busy:
             return
         directory = QFileDialog.getExistingDirectory(self, "Папка длительной записи", str(self.archive_path))
         if not directory:
             return
-        span, accepted = QInputDialog.getText(self, "Большая запись", "Первый и последний номера через пробел",
-                                               text="1 1000000")
-        if accepted:
-            try:
-                start, stop = map(int, span.split())
-            except ValueError as error:
-                QMessageBox.warning(self, "Большая запись", str(error))
-                return
-            def progress(done, total):
-                self.signals.event.emit("recording_parts", (done, total))
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Большая запись")
+        form = QFormLayout(dialog)
+        first, last, workers, prefetch = QSpinBox(), QSpinBox(), QSpinBox(), QSpinBox()
+        for field, low, high, value in ((first, 1, 1_000_000, 1), (last, 1, 1_000_000, 1_000_000),
+                                       (workers, 1, 8, 4), (prefetch, 4, 16, 8)):
+            field.setRange(low, high)
+            field.setValue(value)
+        first.valueChanged.connect(last.setMinimum)
+        workers.valueChanged.connect(prefetch.setMinimum)
+        form.addRow("Первый отсчёт", first)
+        form.addRow("Последний отсчёт", last)
+        if not export:
+            form.addRow("Параллельные обработчики", workers)
+            form.addRow("Очередь предзагрузки частей", prefetch)
+        proceed = button("Прочитать диапазон" if not export else "Продолжить экспорт")
+        proceed.clicked.connect(dialog.accept)
+        form.addRow(proceed)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
 
-            if export:
-                target, _ = QFileDialog.getSaveFileName(self, "Экспорт длительной записи", "recording.csv", "CSV (*.csv)")
-                if target:
-                    self.start_job("archive_recording_export", lambda: export_recording(
-                        locate_recording(directory), target, start, stop, progress, lambda: pause(self.cancel)),
-                        "Экспорт длительной записи")
-            else:
-                self.start_job("archive_recording_parts", lambda: read_recording_parts(
-                    locate_recording(directory), start, stop, progress), "Чтение частей записи")
+        def check():
+            pause(self.cancel)
+
+        def progress(*counts):
+            self.signals.event.emit("recording_parts", counts)
+
+        start, stop = first.value(), last.value()
+        if export:
+            target, _ = QFileDialog.getSaveFileName(self, "Экспорт длительной записи", "recording.csv", "CSV (*.csv)")
+            if target:
+                self.start_job("archive_recording_export", lambda: export_recording(
+                    locate_recording(directory), target, start, stop, progress, check),
+                    "Экспорт длительной записи")
+        else:
+            options = RecordingRead(workers.value(), prefetch.value())
+            self.start_job("archive_recording_parts", lambda: read_recording_parts(
+                locate_recording(directory), start, stop, options=options, check_cancel=check, partial=progress),
+                "Чтение частей записи")
 
     def collect_support(self):
         from .environment_diagnostics import environment
@@ -1694,7 +1714,9 @@ class Studio(QMainWindow):
         self.undo_button.setEnabled(enabled and bool(self.edits.previous))
         self.redo_button.setEnabled(enabled and bool(self.edits.next))
         self.stop.setEnabled(not enabled and self.busy in ("manual", "experiment", "snapshot",
-                                                          "archive_simulation_choices", "archive_simulation_fit"))
+                                                          "archive_simulation_choices", "archive_simulation_fit",
+                                                          "archive_recording_parts", "archive_recording_export",
+                                                          "archive_index", "archive_layers"))
         self.pause_run.setEnabled(not enabled and self.busy == "experiment")
         self.recording_pause.setEnabled(not enabled and self.busy == "recording")
         self.power_stop_button.setEnabled(not self.emergency_running)
@@ -3256,8 +3278,12 @@ class Studio(QMainWindow):
         elif event == "archive_progress":
             self.status.setText(data)
         elif event == "recording_parts":
-            done, total = data
-            self.status.setText(f"Части записи · {done} / {total}")
+            if self.busy in ("archive_recording_parts", "archive_recording_export") and not self.cancel.is_set():
+                done, total, *counts = data
+                message = tr("Части записи · {0} / {1}").format(done, total)
+                if counts:
+                    message += " · " + tr("отсчётов: {0}, пропущено тактов: {1}").format(*counts)
+                self.status.setText(message)
         elif event == "recording_tick":
             index, total, late = data
             self.progress.setValue(index)
