@@ -53,9 +53,16 @@ def sanitized(log, record):
     time = safe_text(record.get("time"), SAFE_TIME)
     if log == "environment":
         packages = record.get("packages", {})
-        return {"time": time, "python": safe_text(record.get("python")),
+        qt, sdk, visa = (record.get(key, {}) for key in ("qt", "sdk", "visa"))
+        return {"time": time, "system": safe_text(record.get("system")),
+                "architecture": safe_text(record.get("architecture")),
+                "runtime_architecture": safe_text(record.get("runtime_architecture")),
+                "python": safe_text(record.get("python")),
                 "python_bits": record.get("python_bits") if record.get("python_bits") in (32, 64) else None,
-                "packages": {key: safe_text(packages.get(key)) for key in PACKAGES}}
+                "packages": {key: safe_text(packages.get(key)) for key in PACKAGES},
+                "qt": {key: safe_text(qt.get(key)) for key in ("version", "status")},
+                "sdk": {key: safe_text(sdk.get(key)) for key in ("version", "status", "architecture")},
+                "visa": {key: safe_text(visa.get(key)) for key in ("requested", "native_status", "python_backend")}}
     if log == "last-error":
         return {"time": time, "code": safe_text(record.get("code"))}
     from .protocol_trace import sanitize_trace

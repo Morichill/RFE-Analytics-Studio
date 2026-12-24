@@ -875,11 +875,19 @@ class Studio(QMainWindow):
         except (OSError, ValueError, KeyError) as error:
             QMessageBox.warning(self, "Готовность к вводу", str(error))
 
-    def show_json(self, title, data):
+    def show_json(self, title, data, *, notice=None, links=None):
         dialog = QDialog(self)
         dialog.setWindowTitle(title)
         dialog.resize(710, 520)
         layout = QVBoxLayout(dialog)
+        if notice:
+            header = QLabel(notice)
+            header.setWordWrap(True)
+            layout.addWidget(header)
+        for label, url in (links or {}).items():
+            link = QLabel(f'<a href="{url}">{label}</a>')
+            link.setOpenExternalLinks(True)
+            layout.addWidget(link)
         text = QPlainTextEdit(json.dumps(data, ensure_ascii=False, indent=2))
         text.setReadOnly(True)
         layout.addWidget(text)
@@ -911,10 +919,11 @@ class Studio(QMainWindow):
         })
 
     def show_environment(self):
-        from .support import environment
-        details = environment(self.visa_backend)
-        details["ni_visa"] = "https://www.ni.com/en/support/downloads/drivers/download.ni-visa.html"
-        self.show_json("Диагностика среды", details)
+        from .environment_diagnostics import SOURCES, environment
+
+        self.show_json("Диагностика среды", environment(self.visa_backend),
+                       notice="Проверка выполнена локально. Ссылки на документацию требуют доступа в интернет.",
+                       links=SOURCES)
 
     def show_firmware(self):
         from .support import firmware_status
@@ -1155,7 +1164,7 @@ class Studio(QMainWindow):
                     locate_recording(directory), start, stop, progress), "Чтение частей записи")
 
     def collect_support(self):
-        from .support import environment
+        from .environment_diagnostics import environment
         from .support_dialog import SupportDialog
 
         SupportDialog(self, self.state_path, lambda: environment(self.visa_backend)).exec()

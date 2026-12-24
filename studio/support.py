@@ -1,12 +1,8 @@
 from dataclasses import dataclass
 from datetime import datetime
-from importlib.metadata import PackageNotFoundError, version
-from pathlib import Path
-import platform
 import re
 
 
-ROOT = Path(__file__).resolve().parents[1]
 SOCIAL_FIELDS = {"operator", "author", "notes", "manual_notes", "sample", "alias", "material",
                  "serial", "serial_number", "identity", "address", "stack", "label", "detail", "args",
                  "target", "variables", "query", "value", "values", "recipe", "path", "directory",
@@ -50,23 +46,3 @@ def firmware_status(device):
     state = ("confirmed" if checked and checked.casefold() == revision.casefold()
              else "unverified" if revision else "revision_missing")
     return FirmwareStatus(model, revision, state, profile)
-
-
-def environment(visa_backend="auto"):
-    import struct
-    from pyvisa.ctwrapper.highlevel import IVIVisaLibrary
-
-    packages = {}
-    for package in ("PySide6", "numpy", "pyqtgraph", "pyserial", "PyVISA", "PyVISA-py", "openpyxl", "pyarrow"):
-        try:
-            packages[package] = version(package)
-        except PackageNotFoundError:
-            packages[package] = None
-    try:
-        visa = [str(path) for path in IVIVisaLibrary.get_library_paths()]
-    except Exception as error:
-        visa = f"{type(error).__name__} · {error}"
-    sdk = ROOT / "OLD"
-    return {"schema": 1, "time": timestamp(), "os": platform.platform(), "python": platform.python_version(),
-            "python_bits": struct.calcsize("P") * 8, "packages": packages, "visa": visa, "visa_requested": visa_backend,
-            "sdk_dll": [path.name for path in sdk.rglob("*.dll") if "ccd" in path.name.casefold()]}
