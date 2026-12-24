@@ -8,7 +8,7 @@ import sqlite3
 import sys
 from threading import Event
 
-from PySide6.QtCore import QItemSelectionModel, QObject, QProcess, QSettings, QSignalBlocker, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QItemSelection, QItemSelectionModel, QObject, QProcess, QSettings, QSignalBlocker, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QActionGroup, QDesktopServices, QFont, QIcon, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QGridLayout, QHBoxLayout, QHeaderView, QProgressBar,
@@ -632,6 +632,9 @@ class Studio(QMainWindow):
         search_controls.addWidget(self.step_text, 1)
         for control in (self.step_kind, self.step_action, previous, following, self.search_status):
             search_controls.addWidget(control)
+        jump = button("К шагу…")
+        jump.clicked.connect(self.jump_to_step)
+        search_controls.addWidget(jump)
         self.step_search.hide()
         page.addWidget(self.step_search)
         self.table = StepTable()
@@ -646,7 +649,8 @@ class Studio(QMainWindow):
         for column, width in ((0, 147), (1, 150), (2, 112), (4, 111)):
             columns.resizeSection(column, width)
         self.table.doubleClicked.connect(lambda item: self.edit_step())
-        self.table.reordered.connect(self.reorder_step)
+        self.table.reordered.connect(self.reorder_block)
+        self.table.drag_rejected.connect(self.status.setText)
         self.frequency_plan.toggled.connect(lambda: self.redraw_steps(self.table.currentRow()))
         shortcut = QShortcut(QKeySequence.StandardKey.Undo, self.table)
         shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
@@ -747,6 +751,7 @@ class Studio(QMainWindow):
             simulation.addAction(title).triggered.connect(action)
         support = self.menuBar().addMenu("Диагностика")
         for title, action in (("Собрать пакет поддержки…", self.collect_support),
+                              ("Открыть длинный сценарий…", self.load_long_recipe),
                               ("Просмотреть журнал обмена…", self.show_exchange_trace),
                               ("Просмотреть проблемы…", self.show_crashes),
                               ("Диагностика среды…", self.show_environment),
@@ -1885,13 +1890,29 @@ class Studio(QMainWindow):
         return tuple(sorted(index.row() for index in self.table.selectionModel().selectedRows()))
 
     def select_steps(self, rows):
+        model = self.table.model()
         selection = self.table.selectionModel()
-        selection.clearSelection()
-        for row in rows:
-            selection.select(self.table.model().index(row, 0),
-                             QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows)
+        selected = QItemSelection()
         if rows:
-            selection.setCurrentIndex(self.table.model().index(rows[-1], 0), QItemSelectionModel.SelectionFlag.NoUpdate)
+            first = last = rows[0]
+            for row in rows[1:]:
+                if row != last + 1:
+                    selected.select(model.index(first, 0), model.index(last, model.columnCount() - 1))
+                    first = row
+                last = row
+            selected.select(model.index(first, 0), model.index(last, model.columnCount() - 1))
+        selection.select(selected, QItemSelectionModel.SelectionFlag.ClearAndSelect)
+        if rows:
+            selection.setCurrentIndex(model.index(rows[-1], 0), QItemSelectionModel.SelectionFlag.NoUpdate)
+
+    def jump_to_step(self):
+        if not self.steps:
+            return
+        number, accepted = QInputDialog.getInt(self, "К шагу", "Номер шага", max(1, self.table.currentRow() + 1),
+                                               1, len(self.steps))
+        if accepted:
+            self.table.selectRow(number - 1)
+            self.table.scrollTo(self.table.model().index(number - 1, 0))
 
     def toggle_step_search(self):
         show = self.step_search.isHidden()
@@ -1917,8 +1938,7 @@ class Studio(QMainWindow):
         for row, step in enumerate(self.steps):
             if kind and step.kind != kind or action and step.label != action:
                 continue
-            text = " ".join(self.table.model().text(row))
-            if needle in text.casefold():
+            if not needle or needle in " ".join(self.step_row(row)).casefold():
                 matches.append(row)
         if not matches:
             self.search_status.setText("Совпадений нет")
@@ -2183,16 +2203,36 @@ class Studio(QMainWindow):
         self.redraw_steps()
         self.select_steps(tuple(row + delta for row in rows))
 
-    def reorder_step(self, before, after):
-        if not self.busy and 0 <= before < len(self.steps) and 0 <= after < len(self.steps):
-            if before == after:
-                return
-            self.edits.record(self.capture_steps())
-            mapping = list(range(len(self.steps)))
-            mapping.insert(after, mapping.pop(before))
-            self.remap_cycles(mapping)
-            self.steps.insert(after, self.steps.pop(before))
-            self.redraw_steps(after)
+    def reorder_block(self, first, end, target):
+        from .experiment import check_step_sources
+        from .parallel import compile_groups
+
+        if self.busy or not (0 <= first < end <= len(self.steps) and 0 <= target <= len(self.steps)):
+            return
+        if first <= target <= end:
+            return
+        mapping = list(range(len(self.steps)))
+        moved = mapping[first:end]
+        del mapping[first:end]
+        position = target if target < first else target - len(moved)
+        mapping[position:position] = moved
+        steps = [self.steps[index] for index in mapping]
+        try:
+            check_step_sources(steps)
+            if self.flow:
+                compile_flow(self.flow, steps, self.repeats.value())
+            if self.parallel:
+                compile_groups(self.parallel, steps, self.flow)
+        except ValueError as error:
+            self.status.setText(f"{tr('Блок оставлен на месте')} · {tr(str(error))}")
+            return
+        self.edits.record(self.capture_steps())
+        self.remap_cycles(mapping)
+        self.steps = steps
+        self.redraw_steps()
+        self.select_steps(range(position, position + len(moved)))
+        self.table.scrollTo(self.table.model().index(position, 0))
+        self.status.setText(tr("Шаги {0}–{1} перемещены").format(position + 1, position + len(moved)))
 
     def remap_cycles(self, mapping):
         if not self.cycle_table:
@@ -2212,16 +2252,18 @@ class Studio(QMainWindow):
         self.cycle_table = tuple(remapped)
 
     def load_recipe(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Открыть эксперимент",
-                                              str(self.project.plans) if self.project else "", "Эксперимент (*.json)")
-        if not path:
+        self.open_recipe_file("Открыть эксперимент")
+
+    def load_long_recipe(self):
+        self.open_recipe_file("Открыть длинный сценарий")
+
+    def open_recipe_file(self, title):
+        if self.busy:
             return
-        try:
-            recipe = Recipe.load(path)
-        except (ValueError, OSError) as error:
-            QMessageBox.warning(self, "Файл эксперимента", str(error))
-            return
-        self.apply_recipe(recipe)
+        path, _ = QFileDialog.getOpenFileName(self, title, str(self.project.plans) if self.project else "",
+                                              "Эксперимент (*.json)")
+        if path:
+            self.start_job("recipe_open", lambda: Recipe.load(path), "Чтение сценария…")
 
     def apply_recipe(self, recipe):
         self.edits.clear()
@@ -3078,8 +3120,8 @@ class Studio(QMainWindow):
         self.active_step = None
         self.active_cycle = None
         self.follow_row = None
-        for row in range(self.running_steps):
-            self.set_step_status(row, "Ожидает")
+        if not self.run_foreign:
+            self.table.model().reset_status(lambda row: self.steps[row].enabled)
         backend = self.instruments
         if self.demo and len(recipe.steps) == 1000 and not (self.simulation.fault or self.simulation.replay):
             backend = Simulator(delay_scale=0, profile=self.simulation.profile)
@@ -3236,8 +3278,8 @@ class Studio(QMainWindow):
     def mark_cycle(self, cycle):
         if cycle != self.active_cycle:
             self.active_cycle = cycle
-            for row, step in enumerate(self.steps):
-                self.set_step_status(row, "Ожидает" if step.enabled else "Пропуск")
+            if not self.run_foreign:
+                self.table.model().reset_status(lambda row: self.steps[row].enabled)
 
     def draw(self):
         if getattr(self, "follow_row", None) is not None:
@@ -3293,6 +3335,10 @@ class Studio(QMainWindow):
                 step = self.active_step if job == "experiment" else None
                 self.record_problem(error, job, None if step is None else step + 1)
                 self.present_error(describe_error(error, self.job_operation, self.job_resource))
+        elif job == "recipe_open":
+            self.apply_recipe(result)
+            self.switch_page("recipe")
+            self.status.setText(tr("Сценарий открыт · шагов: {0}").format(len(result.steps)))
         elif job == "project_create":
             self.status.setText(f"{tr('Проект создан')} · {result.root}")
             try:

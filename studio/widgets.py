@@ -81,12 +81,16 @@ class StepRows(QAbstractTableModel):
     def __init__(self, parent):
         super().__init__(parent)
         self.count = 0
+        self.revision = 0
+        self.pending = None
         self.render = None
         self.states = {}
         self.text = lru_cache(maxsize=256)(self.text_row)
 
     def reset_rows(self, count, render):
         self.beginResetModel()
+        self.revision += 1
+        self.pending = None
         self.count = count
         self.render = render
         self.states.clear()
@@ -110,9 +114,19 @@ class StepRows(QAbstractTableModel):
         if not index.isValid():
             return None
         if role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole, Qt.ItemDataRole.AccessibleTextRole):
-            if index.column() == 4 and index.row() in self.states:
-                return tr(self.states[index.row()])
+            if index.column() == 4:
+                row = index.row()
+                if row in self.states:
+                    return tr(self.states[row])
+                if self.pending is not None:
+                    return tr("Ожидает" if self.pending(row) else "Пропуск")
             return tr(self.text(index.row())[index.column()])
+
+    def reset_status(self, pending):
+        self.pending = pending
+        self.states.clear()
+        if self.count:
+            self.dataChanged.emit(self.index(0, 4), self.index(self.count - 1, 4))
 
     def set_status(self, row, state):
         if 0 <= row < self.count:
@@ -122,12 +136,14 @@ class StepRows(QAbstractTableModel):
 
 
 class StepTable(QTableView):
-    reordered = Signal(int, int)
+    reordered = Signal(int, int, int)
+    drag_rejected = Signal(str)
     mime = "application/x-rfe-step-row"
 
     def __init__(self):
         super().__init__()
         self.setModel(StepRows(self))
+        self.drag_rows = None
         self.setDragEnabled(True)
         self.setAcceptDrops(True)
         self.setDragDropMode(QTableWidget.DragDropMode.InternalMove)
@@ -136,13 +152,21 @@ class StepTable(QTableView):
         return self.currentIndex().row()
 
     def startDrag(self, supported_actions):
-        if self.currentRow() < 0:
+        rows = sorted(index.row() for index in self.selectionModel().selectedRows())
+        if not rows:
+            return
+        if rows[-1] - rows[0] + 1 != len(rows):
+            self.drag_rejected.emit("Для перетаскивания выделите соседние шаги.")
             return
         data = QMimeData()
-        data.setData(self.mime, str(self.currentRow()).encode("ascii"))
+        data.setData(self.mime, b"steps")
         drag = QDrag(self)
         drag.setMimeData(data)
-        drag.exec(Qt.DropAction.MoveAction)
+        self.drag_rows = self.model().revision, rows[0], rows[-1] + 1
+        try:
+            drag.exec(Qt.DropAction.MoveAction)
+        finally:
+            self.drag_rows = None
 
     def dragEnterEvent(self, event):
         if event.source() is self and event.mimeData().hasFormat(self.mime):
@@ -155,17 +179,19 @@ class StepTable(QTableView):
     def dropEvent(self, event):
         if event.source() is not self or not event.mimeData().hasFormat(self.mime):
             return
-        source = int(bytes(event.mimeData().data(self.mime)))
+        if self.drag_rows is None or self.drag_rows[0] != self.model().revision:
+            self.drag_rejected.emit("Сценарий изменился во время перетаскивания. Выберите шаги снова.")
+            event.ignore()
+            return
+        _, first, end = self.drag_rows
         y = event.position().toPoint().y()
         target = self.rowAt(y)
         if target < 0:
             target = self.model().rowCount()
         elif y > self.visualRect(self.model().index(target, 0)).center().y():
             target += 1
-        if target > source:
-            target -= 1
-        if source != target:
-            self.reordered.emit(source, target)
+        if not first <= target <= end:
+            self.reordered.emit(first, end, target)
         event.acceptProposedAction()
 
 

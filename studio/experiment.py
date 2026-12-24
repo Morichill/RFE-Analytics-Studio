@@ -282,16 +282,7 @@ class Recipe:
         identifiers = [step.id for step in normalized if step.id]
         if len(identifiers) != len(set(identifiers)):
             raise ValueError("Сценарий содержит одинаковые идентификаторы шагов")
-        positions = {step.id: row for row, step in enumerate(normalized, 1) if step.id}
-        for row, step in enumerate(normalized, 1):
-            if not step.enabled:
-                continue
-            for source in step.sources.values():
-                position = positions.get(source.step_id)
-                if position is None:
-                    raise ValueError(f"Шаг {row} · источник показания отсутствует")
-                if position >= row or normalized[position - 1].kind == "wait":
-                    raise ValueError(f"Шаг {row} · выберите предыдущий приборный шаг как источник показаний")
+        check_step_sources(normalized)
         sweep = self.e7_sweep
         if sweep is not None:
             if not isinstance(sweep, (tuple, list)) or len(sweep) != 3:
@@ -444,6 +435,19 @@ def export_results(path, records):
         writer.writerow(CSV_HEADER)
         for context, result in records:
             csv_result(writer, context, result)
+
+
+def check_step_sources(steps):
+    positions = {step.id: row for row, step in enumerate(steps, 1) if step.id}
+    for row, step in enumerate(steps, 1):
+        if not step.enabled:
+            continue
+        for source in step.sources.values():
+            position = positions.get(source.step_id)
+            if position is None:
+                raise ValueError(f"Шаг {row} · источник показания отсутствует")
+            if position >= row or steps[position - 1].kind == "wait":
+                raise ValueError(f"Шаг {row} · выберите предыдущий приборный шаг как источник показаний")
 
 
 def bind_recipe(recipe, devices, stand=None):
