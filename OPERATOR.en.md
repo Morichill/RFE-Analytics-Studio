@@ -1,6 +1,6 @@
 # RFE Analytics Studio Operator Guide
 
-Version 1.9.0. Each live or demo bench keeps its own connections, plans and measurements.
+Version 1.10.0. Each live or demo bench keeps its own connections, plans and measurements.
 
 ## Workbench
 

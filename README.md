@@ -49,7 +49,15 @@
 | Генераторы | Keysight 33500/33600, Rigol DG1000Z и Siglent SDG1000X/2000X выбранных моделей. Чтение формы, частоты, амплитуды, смещения и состояния. Для синуса и меандра можно задать параметры при выключенном выходе. |
 | Другие приборы SCPI | Идентификация и одиночный ASCII-запрос по руководству прибора. Числовой ответ доступен как отдельный отсчёт. |
 
+| Приоритетная марка | Дополнительные профили |
+|---|---|
+| OWON | Мультиметры XDM1041/2041. Осциллографы SDS1022/1052/1102/1202 и выбранные двухканальные XDS2000/XDS3000. Одноканальные источники SP/SPE/SPS. Генераторы AG1012/1022 и AG1012F/1022F/2052F/2062F. Для AG Studio восстанавливает выбранный на панели канал после чтения или настройки. |
+| RIGOL | Мультиметры DM858/DM858E, экранные осциллограммы DHO802/804/812/814 и DHO914/914S/924/924S по VISA, чтение выходов DP932A/U/E. |
+| UNI‑T | Мультиметр UT8805E, скалярные измерения UPO1082HD/1084HD/1152HD/1154HD, чтение трёх управляемых выходов UDP3305S/UDP3305S‑E и генераторы UTG932E/UTG962E. |
+
 Точный список распознаваемых моделей находится в `studio/scpi_profiles.py`. Новые профили проверены на симуляторе и тестовых ответах SCPI. Физические экземпляры, доступные операции и межприборные соединения квалифицируются на стенде.
+
+Руководства приоритетных семейств. [OWON XDM](https://files.owon.com.cn/software/Application/XDM1000_Digital_Multimeter_Programming_Manual.pdf) · [OWON SDS1000](https://files.owon.com.cn/software/Application/SDS1000_Oscilloscopes_SCPI_Protocol.pdf) · [OWON AG](https://www.owon.co.jp/download/01a11fa0-1942-7d3c-9a13-b251d6e49db1/) · [OWON SP/SPE/SPS](https://files.owon.com.cn/software/Application/SP_and_SPE_SPS_programming_manual.pdf) · [RIGOL DM858](https://download.rigol.com/en/Manual/Digital%20Multimeters/DM858/DM858_ProgrammingGuide_EN.pdf) · [RIGOL DHO800/900](https://download.rigol.com/en/Manual/Digital%20Oscilloscope/DHO900/DHO800900_ProgrammingGuide_EN.pdf) · [RIGOL DP900](https://download.rigol.com/en/Manual/DC%20Power%26Loads/DP900/DP900_ProgrammingGuide_en.pdf) · [UNI‑T UT8805E](https://uni-trendus.com/products/ut8805e) · [UNI‑T UPO1000HD](https://instruments.uni-trend.com/products/high-resolution-oscilloscopes/UPO1000HD) · [UNI‑T UDP3000S](https://storage.googleapis.com/uni-tdocuments/UDP3000S_Programming_Manual.pdf) · [UNI‑T UTG900E](https://instruments.uni-trend.com/UTG900E)
 
 Панели и добавление команд в сценарий опираются на подход BenchVue и InstrumentStudio. Настраиваемая библиотека вычислений следует подходу MATLAB Live Editor, где код и график видны рядом. Драйверный слой остаётся отдельным от расчётов. [Keysight BenchVue](https://support.keysight.com/us/en/knowledge-article-detail/BenchVue-Platform-versus-Standalone-English) · [NI InstrumentStudio](https://www.ni.com/docs/en-US/bundle/instrumentstudio/page/overview.html) · [MATLAB Live Editor](https://www.mathworks.com/help/matlab/matlab_prog/live-editor-introduction.html)
 

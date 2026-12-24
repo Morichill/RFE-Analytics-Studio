@@ -63,4 +63,11 @@ jobs:
           python -m unittest discover -s tests -p test_research_methods.py -v
           python -m unittest discover -s tests -p test_commissioning.py -v
       - name: Test SCPI socket, bench simulation and vector analysis
-        run: python -m unittest discover -s tests -p test_scpi_lab.py -v
+        run: |
+          python -m unittest discover -s tests -p test_scpi_lab.py -v
+          python -m unittest discover -s tests -p test_priority_scpi.py -v
+      - name: Verify native ARM64 Python
+        if: runner.arch == 'ARM64'
+        run: python -c "import sysconfig; target = sysconfig.get_platform().lower(); print(target); assert target.endswith(('arm64', 'aarch64'))"
+      - name: Test analysis workbench from simulator archive to export
+        run: python -m unittest discover -s tests -p test_lab_workbench.py -v
