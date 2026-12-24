@@ -79,5 +79,7 @@ def check_simulation_repeat(recipe, current):
     if not recipe.repeat_of:
         return
     expected = start_record(recipe.repeat_of).get("simulation")
+    if expected is not None and current is not None and expected.get("model") != current.get("model"):
+        raise ValueError("Исходный прогон создан другой версией симулятора. Для нового прогона отвяжите сценарий от архива")
     if expected is not None and expected != current:
         raise ValueError("Профиль симуляции, искусственный отказ или позиция записи отличаются от исходного прогона")

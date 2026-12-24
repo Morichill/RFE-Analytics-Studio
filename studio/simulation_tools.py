@@ -1,10 +1,23 @@
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import json
-from math import isfinite, sqrt
+from math import isfinite, sqrt, tau
 from pathlib import Path
 
-from .datasets import file_digest
+from .datasets import atomic_json, file_digest
 from .model import Result, pause
+from .quantities import parse_setting
+
+
+MODEL_ID = "series-rc-optical-v2"
+PROFILE_FIELDS = {
+    "capacitance_f": ("Ёмкость", "Ф", 1e-15, 1),
+    "series_ohm": ("Последовательное сопротивление", "Ом", 1e-3, 1e9),
+    "load_ohm": ("Сопротивление нагрузки", "Ом", 1e-3, 1e9),
+    "spectrum_scale": ("Множитель спектра", "", 0, 100),
+    "signal_hz": ("Частота сигнала", "Гц", 1, 1e6),
+    "signal_peak_v": ("Пиковое напряжение", "В", 0, 1000),
+}
+DEFAULT_PEAKS = ((441.8, 6.84, 4200), (537.2, 12.6, 6800), (652.4, 9.54, 2500), (801.8, 21.24, 3700))
 
 
 @dataclass(frozen=True)
@@ -16,12 +29,73 @@ class VirtualSample:
     spectrum_scale: float
     signal_hz: float
     signal_peak_v: float
+    spectrum_peaks: tuple = DEFAULT_PEAKS
+
+    @classmethod
+    def from_values(cls, values):
+        if not isinstance(values, dict) or set(values) - (PROFILE_FIELDS.keys() | {"name", "spectrum_peaks"}):
+            raise ValueError("Неизвестные поля виртуального образца")
+        name = values.get("name")
+        if not isinstance(name, str) or not 1 <= len(name.strip()) <= 80:
+            raise ValueError("Укажите название образца длиной до 80 символов")
+        normalized = {}
+        for key, (title, unit, low, high) in PROFILE_FIELDS.items():
+            try:
+                value = parse_setting(values[key], unit)
+                if type(value) not in (int, float) or not low <= value <= high:
+                    raise ValueError(f"{low:g}…{high:g} {unit}".rstrip())
+            except (KeyError, ValueError, TypeError) as error:
+                raise ValueError(f"{title} · {error}") from error
+            normalized[key] = value
+        peaks = values.get("spectrum_peaks", DEFAULT_PEAKS)
+        if not isinstance(peaks, (tuple, list)) or not 1 <= len(peaks) <= 24:
+            raise ValueError("Требуется от 1 до 24 пиков спектра")
+        result = []
+        for peak in peaks:
+            if not isinstance(peak, (tuple, list)) or len(peak) != 3:
+                raise ValueError("Пик спектра задаётся центром, шириной и высотой")
+            try:
+                center, width, height = (parse_setting(value, unit)
+                                         for value, unit in zip(peak, ("нм", "нм", ""), strict=True))
+            except (TypeError, ValueError) as error:
+                raise ValueError(f"Пик спектра · {error}") from error
+            if (not all(type(value) in (int, float) for value in (center, width, height))
+                    or not 100 <= center <= 2500 or not 0.1 <= width <= 500 or not 0 <= height <= 1e6):
+                raise ValueError("Пик спектра допускает центр 100–2500 нм, ширину 0,1–500 нм и высоту до 10⁶")
+            result.append((center, width, height))
+        return cls(name.strip(), **normalized, spectrum_peaks=tuple(result))
+
+    @classmethod
+    def load(cls, path):
+        data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+        if not isinstance(data, dict) or type(data.get("schema")) is not int or data["schema"] != 1:
+            raise ValueError("Требуется профиль виртуального образца версии 1")
+        return cls.from_values({key: value for key, value in data.items() if key != "schema"})
+
+    def save(self, path):
+        atomic_json(path, {"schema": 1, **asdict(self)})
+
+    def impedance(self, frequency):
+        return complex(self.series_ohm, -1 / (tau * frequency * self.capacitance_f))
+
+    def scope_transfer(self, channel):
+        return 1 if channel == 1 else 1 / (1 + 1j * tau * self.signal_hz * self.time_constant)
+
+    @property
+    def time_constant(self):
+        return self.series_ohm * self.capacitance_f
+
+    def dc_reading(self, volts, amps, output):
+        voltage = min(volts, amps * self.load_ohm) if output else 0
+        return voltage, voltage / self.load_ohm, output
 
 
 PROFILES = {
     item.name: item for item in (VirtualSample("RC 47 нФ", 47e-9, 180, 1000, 1, 1000, 1),
-                                 VirtualSample("RC 100 нФ", 100e-9, 90, 2200, 0.6, 2500, 0.5),
-                                 VirtualSample("RC 10 нФ", 10e-9, 330, 470, 1.3, 500, 1.5))
+                                 VirtualSample("RC 100 нФ", 100e-9, 90, 2200, 0.6, 2500, 0.5,
+                                               ((450, 8, 2600), (560, 22, 7000), (720, 19, 3000))),
+                                 VirtualSample("RC 10 нФ", 10e-9, 330, 470, 1.3, 500, 1.5,
+                                               ((412, 7, 6800), (506, 13, 4200), (668, 16, 5800))))
 }
 TUTORIAL = (
     ("Начало", "Откройте «Подключения» и проверьте список виртуальных приборов."),

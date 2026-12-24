@@ -26,6 +26,7 @@ from .model import Cancelled, pause
 from .projects import MANIFEST, load_project, project_root_for
 from .recovery import DiskGuard
 from .simulator import Simulator
+from .simulation_tools import VirtualSample
 from .stands import Stand, StandStore
 
 
@@ -157,6 +158,7 @@ def parser():
         mode.add_argument("--stand", type=stand_name, help="Явно выбранный стенд для реального опроса")
         mode.add_argument("--demo", action="store_true", help="Использовать виртуальные приборы")
         sub.add_argument("--params", type=Path, help="Файл JSON с параметрами запуска")
+        sub.add_argument("--sample-profile", type=Path, help="JSON виртуального образца для режима --demo")
         sub.add_argument("--set", dest="assignments", metavar="NAME=VALUE", action="append", default=[],
                          help="Переопределить значение из плана или файла --params")
         sub.add_argument("--format", choices=FORMATS, default="json")
@@ -329,6 +331,8 @@ class Scenario:
         except ValueError as error:
             raise CliError("override_conflict", str(error)) from error
         validate_resources(recipe)
+        if args.sample_profile and not args.demo:
+            raise CliError("sample_requires_demo", "Виртуальный образец применяется только с --demo")
         changes = changing_steps(recipe)
         is_run = args.command == "run"
         allowed = getattr(args, "allow_changes", False)
@@ -348,7 +352,12 @@ class Scenario:
         pause(self.cancel)
         backend, bound = None, None
         if args.demo:
-            backend = Simulator(delay_scale=0)
+            path = args.sample_profile or (project.state / "virtual-sample.json" if project else None)
+            try:
+                profile = VirtualSample.load(path) if path and (args.sample_profile or path.is_file()) else None
+            except (OSError, ValueError) as error:
+                raise CliError("sample_invalid", str(error), path=str(path)) from error
+            backend = Simulator(delay_scale=0, profile=profile)
             self.devices, _ = backend.discover(())
         elif args.stand:
             try:
@@ -385,6 +394,7 @@ class Scenario:
             "devices_checked": bound is not None, "overrides": overrides, "override_sources": origins,
             "requires_allow_changes": bool(changes), "changing_steps": changes,
             "stand_id": stand.id if stand else None,
+            "simulation": backend.repeat_context() if args.demo else None,
             "bindings": [{"step": index, **device_info(device)} for index, device in enumerate(bound or (), 1) if device],
         }
         return recipe, backend, directory, stand, summary

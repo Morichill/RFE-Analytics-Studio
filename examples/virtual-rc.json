@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "name": "RC · лабораторный пример",
+  "capacitance_f": "150 нФ",
+  "series_ohm": "0,22 кОм",
+  "load_ohm": "1 kΩ",
+  "spectrum_scale": "85 %",
+  "signal_hz": "2 kHz",
+  "signal_peak_v": "750 mV",
+  "spectrum_peaks": [[445, 7, 3500], [545, 14, 6300], [702, 17, 2900]]
+}

@@ -1,5 +1,5 @@
 from dataclasses import asdict
-from math import atan2, cos, exp, log, pi, sin, tau
+from math import atan2, cos, degrees, exp, sin, tau
 from threading import Lock
 
 from .instruments import impedance_result, owon_panel, sweep_frequencies
@@ -9,9 +9,9 @@ from .gw_load import LoadConditions, UNITS as LOAD_UNITS, parse_pair, process_lo
 from .scope_tools import waveform_metrics
 from .model import Device, NAMES, Result, pause
 from .power import active_limits, check_setpoint
-from .spectrum import CALIBRATION, apply_background, apply_dark_file, spectrum_result, wavelengths
+from .spectrum import apply_background, apply_dark_file, spectrum_result, wavelengths
 from .spectrum_processing import pick_exposure, spectrum_roi, wavelength_profile
-from .simulation_tools import PROFILES
+from .simulation_tools import MODEL_ID, PROFILES
 
 
 class Simulator:
@@ -44,7 +44,9 @@ class Simulator:
 
     def repeat_context(self):
         with self.lock:
-            return {"profile": asdict(self.profile),
+            profile = asdict(self.profile)
+            profile["spectrum_peaks"] = [list(peak) for peak in self.profile.spectrum_peaks]
+            return {"model": MODEL_ID, "profile": profile,
                     "fault": {**asdict(self.fault), "already_called": self.calls.get(self.fault.kind, 0)}
                     if self.fault else None,
                     "replay": {"source": self.replay.source, "index": self.replay.index} if self.replay else None}
@@ -65,7 +67,31 @@ class Simulator:
             return
         for result in self.generate(device, action, args, cancel, register_output):
             result.values["Источник симуляции"] = self.profile.name
+            result.values["Модель симуляции"] = MODEL_ID
             yield result
+
+    def scope_signal(self, times, channel):
+        response = self.profile.scope_transfer(channel)
+        amplitude = self.profile.signal_peak_v * abs(response)
+        offset, _, _ = self.profile.dc_reading(self.volts[0], self.amps[0], self.output[0])
+        phase = atan2(response.imag, response.real) if isinstance(response, complex) else 0
+        return [offset + amplitude * sin(t * tau * self.profile.signal_hz + phase) for t in times]
+
+    def lcr_reading(self):
+        omega = tau * self.gw_frequency
+        impedance = self.profile.impedance(self.gw_frequency)
+        admittance = 1 / impedance
+        loss = impedance.real / abs(impedance.imag)
+        phase = atan2(impedance.imag, impedance.real)
+        parameters = {
+            "R": impedance.real, "Rs": impedance.real, "X": impedance.imag,
+            "Rp": 1 / admittance.real, "Cs": self.profile.capacitance_f, "Cp": admittance.imag / omega,
+            "Ls": impedance.imag / omega, "Lp": -1 / (admittance.imag * omega),
+            "D": loss, "Q": 1 / loss, "Z": abs(impedance), "Thr": phase, "Thd": degrees(phase),
+        }
+        first, second = self.gw_pair.split("-")
+        # Preserve numeric readings even when a value is outside the physical instrument's display resolution.
+        return decoded_reading(f"{parameters[first]:.16g},{parameters[second]:.16g},OK", self.gw_pair)
 
     def generate(self, device, action, args, cancel, register_output=None):
         pause(cancel, 0.12 * self.delay_scale)
@@ -77,7 +103,8 @@ class Simulator:
                               "Статус": "Демо"}, {key: "В" for key in ("Смещение задано", "Смещение до", "Смещение считано")})
                 return
             if action == "status":
-                frame = E7Frame(self.frequency, 180.0, -0.5, self.bias, 0x81, 0, 1, 3)
+                z = self.profile.impedance(self.frequency)
+                frame = E7Frame(self.frequency, abs(z), atan2(z.imag, z.real), self.bias, 0x81, 0, 1, 3)
                 yield Result({"Статус": "Готово", **frame.values()}, E7_STATUS_UNITS)
                 return
             frequencies = (segment_frequencies(args["segments"]) if action == "segments"
@@ -86,10 +113,8 @@ class Simulator:
             for frequency in frequencies:
                 pause(cancel, args["settle"] * self.delay_scale)
                 self.frequency = frequency
-                reactance = -1 / (tau * frequency * self.profile.capacitance_f)
-                resistance = self.profile.series_ohm + 2 * log(frequency)
-                impedance = complex(resistance, reactance)
-                frame = frequency, abs(impedance), atan2(reactance, resistance), self.bias, 128
+                impedance = self.profile.impedance(frequency)
+                frame = frequency, abs(impedance), atan2(impedance.imag, impedance.real), self.bias, 128
                 result = impedance_result(frame, args["pair"], args["circuit"])
                 if action in ("sweep", "segments") and result.values[next(iter(result.values))] is not None:
                     key = next(iter(result.values))
@@ -107,20 +132,19 @@ class Simulator:
                     args["exposure_min"], args["exposure_max"], args["peak_target"], args["noise_floor"])
                 return
             metadata, bounds = {}, None
+            wavelengths_nm = [350 + index * 0.18 for index in range(3648)]
             if args["x_axis"] == "нм":
                 if args["calibration"]:
-                    x, metadata, bounds = wavelength_profile(args["calibration"], device.address.split("::")[-1], wavelengths)
-                elif CALIBRATION.is_file():
-                    x = wavelengths(CALIBRATION)
-                else:
-                    x = [350 + index * 0.18 for index in range(3648)]
+                    wavelengths_nm, metadata, bounds = wavelength_profile(
+                        args["calibration"], device.address.split("::")[-1], wavelengths)
+                x = wavelengths_nm
                 axis = "λ, нм"
             else:
                 x, axis = list(range(3648)), "Канал"
             dark = [210 + 22 * cos(i / 12) for i in range(len(x))]
             y = dark if action == "background" else [dark[i] + sum(
-                height * exp(-((i - center) / width) ** 2)
-                for center, height, width in ((510, 4200, 38), (1040, 6800, 70), (1680, 2500, 53), (2510, 3700, 118))
+                height * exp(-((wavelengths_nm[i] - center) / width) ** 2)
+                for center, width, height in self.profile.spectrum_peaks
             ) * args["exposure_ms"] / 100 * self.profile.spectrum_scale for i in range(len(x))]
             if args.get("dark_file"):
                 y, details = apply_dark_file(device, action, args, y)
@@ -142,8 +166,7 @@ class Simulator:
             if action in ("channels", "power"):
                 samples = []
                 for volts, amps, output in zip(self.volts, self.amps, self.output, strict=True):
-                    actual = volts if output else 0
-                    samples.append((actual, min(amps, actual / self.profile.load_ohm), output))
+                    samples.append(self.profile.dc_reading(volts, amps, output))
                 yield owon_panel(samples, tuple(zip(self.volts, self.amps, strict=True)), args.get("channel"))
                 return
             index = args["channel"] - 1
@@ -160,8 +183,7 @@ class Simulator:
                 self.output[index] = True
             elif action == "output_off":
                 self.output[index] = False
-            volts = self.volts[index] if self.output[index] else 0
-            amps = min(self.amps[index], volts / self.profile.load_ohm)
+            volts, amps, _ = self.profile.dc_reading(self.volts[index], self.amps[index], self.output[index])
             yield Result({"U": volts, "I": amps, "Канал": index + 1,
                           "Выход": "ВКЛ" if self.output[index] else "ВЫКЛ",
                           "U зад.": self.volts[index], "I зад.": self.amps[index]},
@@ -174,7 +196,7 @@ class Simulator:
                 conditions = LoadConditions(device.identity, self.gw_frequency, self.gw_level,
                                             args["load_fixture"].strip(), self.gw_trigger, simulation=True)
                 impedance = (parse_pair(args["load_nominal"]) if action == "correction" else
-                             complex(self.profile.series_ohm, -1 / (tau * self.gw_frequency * self.profile.capacitance_f)))
+                             self.profile.impedance(self.gw_frequency))
                 yield Result(process_load(action, args, conditions, lambda count: [impedance * (1.012 + 0.009j)] * count),
                              LOAD_UNITS)
                 return
@@ -190,22 +212,15 @@ class Simulator:
                           "Источник запуска": self.gw_trigger}
                 units = {"Частота теста": "Гц", "Уровень теста": "В"}
                 if action in ("typed", "trigger_read"):
-                    impedance = complex(self.profile.series_ohm, -1 / (tau * self.gw_frequency * self.profile.capacitance_f))
-                    pairs = {"Cp-D": (self.profile.capacitance_f, 0.0143),
-                             "Cs-D": (self.profile.capacitance_f, 0.0143),
-                             "Z-θ": (abs(impedance), atan2(impedance.imag, impedance.real) * 180 / pi),
-                             "R-X": (impedance.real, impedance.imag)}
-                    first, second = pairs.get(self.gw_pair, (self.profile.capacitance_f, 0.0143))
-                    measured, measured_units = decoded_reading(f"{first},{second},OK", self.gw_pair)
+                    measured, measured_units = self.lcr_reading()
                     values.update(measured)
                     units.update(measured_units)
                 if action == "correction":
                     values.update({"Компенсация": args["correction"], "Итог": "PASS", "Ответ": "Демо"})
                 yield Result(values, units)
                 return
-            capacitance = self.profile.capacitance_f * (47.15 / 47)
-            yield Result({"Параметр 1": capacitance, "Параметр 2": 0.0143,
-                          "Ответ": f"{capacitance:.5E},1.43000E-02,OK"})
+            values, units = self.lcr_reading()
+            yield Result(values, units)
             return
         if action == "profile":
             yield Result({"Модель": "DS1202Z-E (демо)", "Идентификатор": device.identity, "Два канала и RAW": "Поддерживаются"})
@@ -221,7 +236,7 @@ class Simulator:
                 pause(cancel)
                 end = min(first + count, start + args["block_points"])
                 x = [(index - 1) * self.scope_time / 100 for index in range(start, end)]
-                y = [self.profile.signal_peak_v * sin(t * tau * self.profile.signal_hz) for t in x]
+                y = self.scope_signal(x, args["channel"])
                 yield Result({"Идентификатор": device.identity, "Формат": "Демо RAW/BYTE", "Первый отсчёт": start,
                               "Последний отсчёт": end - 1}, {}, x, y, "Время, с", "Напряжение, В")
         elif action == "single_ready":
@@ -233,23 +248,22 @@ class Simulator:
             self.armed = False
             x = [(i - 600) * self.scope_time / 100 for i in range(1200)]
             selected = args.get("channel", 1)
-            factor = 1 if selected == 1 else 0.6
-            y = [factor * self.profile.signal_peak_v * sin(t * tau * self.profile.signal_hz +
-                                                         (selected - 1) * pi / 3) for t in x]
+            y = self.scope_signal(x, selected)
             if action == "trigger_capture":
-                y = [0 if t < 0 else self.profile.signal_peak_v * (1 - exp(-t / 0.00015)) for t in x]
+                dc, _, output = self.profile.dc_reading(self.volts[0], self.amps[0], self.output[0])
+                step = dc if output else self.profile.signal_peak_v
+                y = [0 if t < 0 else step * (1 - exp(-t / self.profile.time_constant)) for t in x]
             if action == "metrics":
                 yield waveform_metrics(x, y)
             else:
-                alternate = {"CH2, В": [0.6 * self.profile.signal_peak_v * sin(t * tau * self.profile.signal_hz +
-                                                                              pi / 3) for t in x]} if action == "dual" else {}
+                alternate = {"CH2, В": self.scope_signal(x, 2)} if action == "dual" else {}
                 values = {"Канал": selected, "Точек": len(x), "Vpp": max(y) - min(y), "Идентификатор": device.identity}
                 if action == "trigger_capture":
                     values["Триггер"] = "STOP"
                 yield Result(values,
                              {"Vpp": "В"}, x, y, "Время, с", "CH1, В" if alternate else "Напряжение, В", traces=alternate)
         elif action == "measure":
-            yield Result({"Vpp": (2.0 if args["channel"] == 1 else 1.2) * self.profile.signal_peak_v,
+            yield Result({"Vpp": 2 * self.profile.signal_peak_v * abs(self.profile.scope_transfer(args["channel"])),
                           "f": self.profile.signal_hz},
                          {"Vpp": "В", "f": "Гц"})
         elif action == "setup":
