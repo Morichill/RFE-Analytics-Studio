@@ -1,0 +1,71 @@
+# RFE Analytics Studio Operator Guide
+
+Version 1.7.0. Each live or demo bench keeps its own connections, plans and measurements.
+
+## Workbench
+
+Select the operating mode and scan for instruments. Wait for protocol verification. Use the snapshot to check readings from the detected instruments.
+
+## Connections
+
+The GW Instek LCR-76100 uses the COM port assigned by Windows. The tested OWON ODP3063 and Rigol DS1202Z-E use USBTMC with NI-VISA. Set USB Device to Computer on the Rigol. The S-100 needs a compatible CCD SDK and a calibration file for the specific spectrometer if the wavelength axis is used.
+
+## Experiment
+
+Select the recipe and bench. Check the sample and wiring. Configure voltage and current limits for OWON, confirm the controlled channel and check its initial output state. In a sample series, confirm each change before the next run.
+
+## Projects
+
+Open a working folder from the Project menu. The `studio-project.json` manifest records the schema and the relative archive, plans, settings and resources folders. For a version 1 or 2 project, Preview migration shows the proposed changes. On confirmation, Studio keeps a backup of the original manifest beside the new one.
+
+Use Shared and personal settings to edit the project title, startup plan, scale and theme. A personal override takes precedence. Clear the scale override or select Use project setting for the theme to inherit the project default. The dialog shows the source of each effective value.
+
+Choose a blank template, the current bench with its plans, or the electrical measurement template. The electrical template provides OWON, GW Instek and Rigol roles and a plan that reads their current values. The preview lists unavailable instruments. Studio records the origin of the template in the new project.
+
+Use Create copy to select plans, resource files, recipe revisions and individual runs or recording sessions. Store calibration tables, LOAD corrections and reference backgrounds in the project resources folder. When a plan is saved inside the project, Studio stores internal file references relative to the project root. Copying converts existing internal references in selected plans and revisions. External files retain their original paths. Move the entire working folder when relocating a project.
+
+## Results
+
+Choose a run, instrument and series. The Actions menu includes the bench snapshot, measurement report, data verification, method comparison and export. Report revisions record the source data.
+
+In Build report, choose Full report, Summary or Measurements and limits. A custom template stores sections, metrics, sources and print settings in the project. A journal link opens the relevant entry or source reading. Studio verifies the source checksum before displaying the line.
+
+Revision history shows the author and time of each save. Select a saved revision and use Continue from revision to edit a new draft. Studio writes a separate file linked to the earlier revision. Refresh the history if a conflict is reported. Use Print preview to check the layout. PDF output supports A4 or Letter, orientation, margins and page headers and footers. Long tables repeat their column headings on subsequent pages.
+
+Open legacy TXT previews the format, encoding and record count. For a headerless CCD Tool table, select its X axis. For comma-separated CSV, select the delimiter explicitly. The archive retains the source file and its checksum.
+
+Export to Excel and Export to Parquet take the whole run or the selected series. A trace uses the selected cycle. Excel splits data across worksheets at the row limit. The `row_index` column in Parquet is the original dataset row number.
+
+Save vector plot accepts width, height, background color and font. The plot identifies the run and, for traces, the cycle. Batch export adds a numeric suffix on name collisions and records each file's outcome in a manifest.
+
+Pin a reference with an absolute tolerance, then select another series to compare. The result shows the number of points outside tolerance and outside the reference range. Export reference comparison produces a ZIP with differences for all matched points and source-file provenance. Narrow the X range when it has more than 250,000 numeric points.
+
+Repeat configuration loads a recipe from the archive and checks each step's binding and the bench settings before running. New demo runs also record the simulator profile and the fault or replay state. Select Open source run in the new run to go back to its archive. To use the draft for a separate experiment, select Project → Detach recipe from source run.
+
+Build review bundles up to eight selected series within a shared X range. Each chart has a CSV with the original numeric points and a source file entry in the manifest. When the comparison run is unavailable, the bundle retains the available series and reports why the others were skipped.
+
+Diagnostics → Export long recording writes scalar readings for a selected recording index range. The CSV includes steps, timestamps, missed ticks and trigger markers.
+
+## Instrument
+
+Open the instrument panel and choose an action. Start with reading operations when checking a connection. For an external trigger capture, check the WAIT and STOP states. Consult the instruments' manuals for grounding, input selection and permissible levels.
+
+For LOAD on the LCR-76100, use a passive standard with known R and X at the test frequency. Perform and enable OPEN and SHORT with the same test leads. Select R-X and internal triggering (INT) on the meter's measurement screen. In Studio, select Run compensation → LOAD · Studio, fill in the fixture ID, standard ID and nominal R and X in ohms, then save a new correction file. After fitting the sample, select Measure with LOAD correction and enter the same file and fixture ID. Keep the frequency, signal level and other bench settings unchanged. The correction applies to one frequency and one test fixture. Verify it against an independent standard before using it on a measurement series.
+
+## Keyboard and appearance
+
+`Ctrl+Shift+P` opens command search. Enter a command name or shortcut, select a match with the arrow keys, and press Enter. `Ctrl+1`–`Ctrl+9` open the sections. `F6` and `Shift+F6` move between the sidebar, workspace and status bar. Use the arrow keys, Home and End inside the sidebar. Tab and Shift+Tab move between controls. Edit shortcuts under Interface → Configure shortcuts.
+
+Enable high contrast under Interface → Theme. Plot series use distinct colors and line styles. Contrast ratios shows the ratios for text, focus and plots. Studio remembers the theme and interface scale from 80 to 160% on this workstation. Use the scrollbars on compact displays. Moving to a control with Tab scrolls it into view.
+
+## Errors
+
+Open Interface → Last error details to see the operation, instrument address, technical code and a suggested action. Copy details puts the message on the clipboard. Studio stores the last error in the project's working folder and logs experiment failures in the run journal. Diagnostics includes the exchange log, environment check and support bundle. Review the free-text description and selected files before sharing a bundle.
+
+## Command line
+
+Use `validate` to check a recipe and `run` to execute it. Add `--demo` for the simulator or use `--stand` to select an instrument bench. Live operations that can change instrument state require `--allow-changes`. You can pass commands to `Start Portable.cmd`, for example `Start Portable.cmd validate examples/demo-1000.json --demo`.
+
+Use `--format json` for a single result object and `--format events` for newline-delimited events. Read `exit_code` or the process exit code. Codes `0`, `1`, `2`, `3` and `130` indicate success, execution failure, invalid input or failed preflight, a result outside tolerance and cancellation, respectively.
+
+`--set NAME=VALUE` takes precedence over `--params file.json` and the recipe default. The archive records effective overrides and their sources. A graceful interruption saves data collected so far and the `cancelled` outcome.
