@@ -1,16 +1,9 @@
-from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 from importlib.metadata import PackageNotFoundError, version
-import json
 from pathlib import Path
 import platform
 import re
-import sys
-import traceback
-from uuid import uuid4
-
-from .datasets import atomic_json
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -77,25 +70,3 @@ def environment(visa_backend="auto"):
     return {"schema": 1, "time": timestamp(), "os": platform.platform(), "python": platform.python_version(),
             "python_bits": struct.calcsize("P") * 8, "packages": packages, "visa": visa, "visa_requested": visa_backend,
             "sdk_dll": [path.name for path in sdk.rglob("*.dll") if "ccd" in path.name.casefold()]}
-
-
-def save_crash(directory, error, last_step=None):
-    target = Path(directory)
-    target.mkdir(parents=True, exist_ok=True)
-    frames = traceback.extract_tb(error.__traceback__)
-    origin = [f"{Path(item.filename).name}:{item.name}:{item.lineno}" for item in frames[-8:]]
-    document = {"version": sys.version.split()[0], "time": timestamp(), "exception": type(error).__name__,
-                "detail": str(error), "last_step": last_step, "origin": origin}
-    path = target / f"crash-{uuid4().hex}.json"
-    atomic_json(path, document)
-
-
-def crash_groups(directory):
-    counts = Counter()
-    for path in Path(directory).glob("crash-*.json"):
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            counts[(data["exception"], tuple(data["origin"]))] += 1
-        except (ValueError, KeyError, OSError):
-            continue
-    return [{"exception": key[0], "origin": key[1], "count": count} for key, count in counts.most_common()]

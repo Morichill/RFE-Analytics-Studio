@@ -53,6 +53,7 @@ from .project_dialogs import ProjectDialog, ProjectSettingsDialog, open_project_
 from .projects import Project, ViewDefaults, effective_view, prepare_project, update_project
 from .resource_lock import ResourceBusy
 from .recovery import Checkpoint, DiskGuard, resume_position, verify_checkpoint
+from .problem_history import ProblemHistory
 from .recording import RecordingPlan, run_recording, verify_recording
 from .revisions import RevisionLibrary, describe_changes
 from .services import ServiceMonitor, ServiceSettings
@@ -206,6 +207,7 @@ class Studio(QMainWindow):
         self.closed_requested = False
         self.cancel = Event()
         self.error_path = self.state_path / "last-error.json"
+        self.problems = ProblemHistory(self.state_path / "diagnostics")
         try:
             saved_error = json.loads(self.error_path.read_text(encoding="utf-8"))
             self.details = ErrorDetails(**{key: value for key, value in saved_error.items() if key != "time"})
@@ -923,8 +925,16 @@ class Studio(QMainWindow):
         self.show_json("Совместимость", details)
 
     def show_crashes(self):
-        from .support import crash_groups
-        self.show_json("История проблем", crash_groups(self.state_path / "diagnostics"))
+        groups, unreadable = self.problems.snapshot()
+        self.show_json("История проблем", {
+            tr("Группы сбоев"): groups,
+            tr("Непрочитанные записи"): unreadable,
+            tr("Ошибки сохранения за сеанс"): self.problems.handler_failures,
+        })
+
+    def record_problem(self, error, operation, step=None):
+        if not self.problems.capture(error, operation, step):
+            self.log.appendPlainText("Не удалось сохранить сбой в истории проблем.")
 
     def backup_archive(self):
         from .lifecycle import BackupPlan
@@ -3097,7 +3107,9 @@ class Studio(QMainWindow):
         dialog.open()
 
     def on_event(self, event, data):
-        if event == "failure_details":
+        if event == "problem":
+            self.record_problem(*data)
+        elif event == "failure_details":
             self.job_failure = ErrorDetails(**data)
         elif event == "simulation_issue":
             cycle, issue = data
@@ -3258,11 +3270,8 @@ class Studio(QMainWindow):
                     self.log.appendPlainText(str(error))
                 if job.startswith("archive_"):
                     self.results.summary.setText(f"Ошибка чтения · {error}")
-                try:
-                    from .support import save_crash
-                    save_crash(self.state_path / "diagnostics", error, getattr(self, "active_step", None))
-                except (OSError, ValueError):
-                    pass
+                step = self.active_step if job == "experiment" else None
+                self.record_problem(error, job, None if step is None else step + 1)
                 self.present_error(describe_error(error, self.job_operation, self.job_resource))
         elif job == "project_create":
             self.status.setText(f"{tr('Проект создан')} · {result.root}")
@@ -3522,5 +3531,25 @@ def main(argv=None):
     window = Studio(args.demo, project=project, ui_language=args.language)
     if args.portable or os.environ.get("STUDIO_PORTABLE"):
         window.setWindowTitle(window.windowTitle() + " · Портативный режим")
-    window.show()
-    return app.exec()
+    previous_hook = sys.excepthook
+    handling_exception = False
+
+    def handle_exception(kind, error, traceback_object):
+        nonlocal handling_exception
+        if handling_exception:
+            sys.__excepthook__(kind, error, traceback_object)
+            return
+        handling_exception = True
+        try:
+            step = window.active_step if window.busy == "experiment" else None
+            window.record_problem(error, window.busy or "interface", None if step is None else step + 1)
+        finally:
+            handling_exception = False
+            previous_hook(kind, error, traceback_object)
+
+    sys.excepthook = handle_exception
+    try:
+        window.show()
+        return app.exec()
+    finally:
+        sys.excepthook = previous_hook

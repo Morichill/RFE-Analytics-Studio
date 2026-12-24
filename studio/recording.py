@@ -179,8 +179,10 @@ def run_recording(recipe, plan, devices, backend, root, cancel, events, stand, r
     state, detail = "completed", ""
     resource = ""
     operation = "Длительная запись"
+    step_index = None
     try:
         for index in range(start, plan.count + 1):
+            step_index = None
             pause(cancel, max(0, due - perf_counter()))
             began = perf_counter()
             late = max(0, floor((began - due) / plan.interval_s))
@@ -241,6 +243,7 @@ def run_recording(recipe, plan, devices, backend, root, cancel, events, stand, r
         if issue := getattr(error, "simulation_event", None):
             manifest["simulation_issue"] = issue
             events("simulation_issue", (index, {"step": step_index, **issue}))
+        events("problem", (error, "recording", step_index))
         manifest["error"] = asdict(describe_error(error, operation, resource))
         events("failure_details", manifest["error"])
     finally:

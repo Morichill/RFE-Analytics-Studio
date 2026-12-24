@@ -955,6 +955,7 @@ def run_recipe(recipe, devices, instruments, directory, cancel, events, stand=No
             state, detail = "failed", f"{location} · {error}"
             target = bound[failure_index - 1] if failure_index else None
             operation = recipe.steps[failure_index - 1].label if failure_index else "Эксперимент"
+            events("problem", (error, "experiment", failure_index or None))
             failure = describe_error(error, operation, target.address if target else "", detail)
             json_line(journal, {"event": "failure_details", "time": timestamp(), **asdict(failure)})
         finally:
@@ -974,6 +975,7 @@ def run_recipe(recipe, devices, instruments, directory, cancel, events, stand=No
                     cleanup = f"{device.address} · не подтверждено выключение CH{channel} · {error}"
                     state = "failed"
                     detail = "\n".join(filter(None, (detail, cleanup)))
+                    events("problem", (error, "output_cleanup", None))
                     cleanup_failure = describe_error(error, "Остановить управляемые выходы", device.address, cleanup)
                     json_line(journal, {"event": "failure_details", "time": timestamp(), **asdict(cleanup_failure)})
                     if failure is None:
