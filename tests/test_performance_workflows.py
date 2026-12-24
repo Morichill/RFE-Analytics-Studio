@@ -125,6 +125,10 @@ class PerformanceWorkflows(unittest.TestCase):
                 self.assertEqual(results.last_baseline.x, exact.x)
                 self.assertEqual(results.last_baseline.y, exact.y)
                 self.assertEqual(tuple(results.plot.getViewBox().viewRange()[0]), latest)
+                run = results.visible_run
+                results.show_layers(run, trace, [(run.title, overview)])
+                self.assertIs(results.last_baseline, overview)
+                self.assertFalse(results.zoom_enabled)
             finally:
                 window.close()
                 wait_until(lambda: not window.busy)

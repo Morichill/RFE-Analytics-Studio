@@ -854,7 +854,9 @@ class ResultsPage(QWidget):
         self.supersede_plot.emit()
         self.zoom_timer.stop()
         self.zoom_enabled = self.plot_pending = False
-        self.last_baseline = self.last_other = None
+        self.last_baseline = layers[0][1] if layers else None
+        self.last_other = None
+        self.current_axis = series.axis_x
         self.rendered_region = None
         self.plot.clear()
         self.linked_plot.clear()
@@ -900,7 +902,7 @@ class ResultsPage(QWidget):
         self.supersede_plot.emit()
         self.zoom_timer.stop()
         self.zoom_enabled = self.plot_pending = False
-        self.last_baseline = self.last_other = None
+        self.last_other = None
         self.rendered_region = None
         self.linked_plot.clear()
         self.tabs.setTabVisible(1, False)
