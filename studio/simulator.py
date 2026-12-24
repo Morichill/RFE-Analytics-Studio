@@ -2,7 +2,7 @@ from dataclasses import asdict
 from math import atan2, cos, degrees, exp, sin, tau
 from threading import Lock
 
-from .instruments import impedance_result, owon_panel, sweep_frequencies
+from .instruments import gw_sweep, impedance_result, owon_panel, sweep_frequencies
 from .e7_status import E7Frame, E7_STATUS_UNITS, segment_frequencies
 from .gw_lcr import decoded_reading
 from .gw_load import LoadConditions, UNITS as LOAD_UNITS, parse_pair, process_load
@@ -37,6 +37,8 @@ class Simulator:
         self.scope_volts = 1.0
         self.scope_time = 0.001
         self.armed = False
+        self.trigger = {}
+        self.supply_edges = {}
         self.backgrounds = {}
 
     def discover(self, manual):
@@ -177,6 +179,7 @@ class Simulator:
                 yield owon_panel(samples, tuple(zip(self.volts, self.amps, strict=True)), args.get("channel"))
                 return
             index = args["channel"] - 1
+            before, _, _ = self.profile.dc_reading(self.volts[index], self.amps[index], self.output[index])
             limits = active_limits.get()
             if action == "set":
                 if limits and limits.configured:
@@ -191,12 +194,27 @@ class Simulator:
             elif action == "output_off":
                 self.output[index] = False
             volts, amps, _ = self.profile.dc_reading(self.volts[index], self.amps[index], self.output[index])
+            if self.armed and action in ("output_on", "output_off") and before != volts:
+                self.supply_edges.setdefault(index + 1, (before, volts))
             yield Result({"U": volts, "I": amps, "Канал": index + 1,
                           "Выход": "ВКЛ" if self.output[index] else "ВЫКЛ",
                           "U зад.": self.volts[index], "I зад.": self.amps[index]},
                          {"U": "В", "I": "А", "U зад.": "В", "I зад.": "А"})
             return
         if kind == "gw":
+            if action == "sweep":
+                def configure_point(point):
+                    self.gw_frequency, self.gw_level, self.gw_pair = point["frequency"], point["test_level"], "R-X"
+
+                def read_point():
+                    if self.gw_trigger != "INT":
+                        raise ValueError("Для развёртки выберите внутренний запуск INT на GW Instek")
+                    values, units = self.lcr_reading()
+                    return Result({**values, "Частота теста": self.gw_frequency}, {**units, "Частота теста": "Гц"})
+
+                yield from gw_sweep({**args, "settle": args["settle"] * self.delay_scale}, cancel,
+                                    configure_point, read_point)
+                return
             if action == "load_measure" or action == "correction" and args["correction"] == "load":
                 if self.gw_pair != "R-X" or self.gw_trigger != "INT":
                     raise ValueError("Для LOAD выберите на GW Instek пару R-X и внутренний запуск INT")
@@ -232,6 +250,7 @@ class Simulator:
         if action == "profile":
             yield Result({"Модель": "DS1202Z-E (демо)", "Идентификатор": device.identity, "Два канала и RAW": "Поддерживаются"})
         elif action == "trigger":
+            self.trigger = dict(args)
             yield Result({"Источник триггера": f"CHAN{args['channel']}", "Фронт": args["slope"],
                           "Развёртка": args["trigger_mode"], "Порог задан": args["trigger_level"],
                           "Порог считан": args["trigger_level"]}, {"Порог задан": "В", "Порог считан": "В"})
@@ -248,6 +267,7 @@ class Simulator:
                               "Последний отсчёт": end - 1}, {}, x, y, "Время, с", "Напряжение, В")
         elif action == "single_ready":
             self.armed = True
+            self.supply_edges.clear()
             yield Result({"Триггер": "WAIT"})
         elif action in ("capture", "dual", "metrics", "trigger_capture"):
             if action == "trigger_capture" and not self.armed:
@@ -257,9 +277,18 @@ class Simulator:
             selected = args.get("channel", 1)
             y = self.scope_signal(x, selected)
             if action == "trigger_capture":
-                dc, _, output = self.profile.dc_reading(self.volts[0], self.amps[0], self.output[0])
-                step = dc if output else self.profile.signal_peak_v
-                y = [0 if t < 0 else step * (1 - exp(-t / self.profile.time_constant)) for t in x]
+                supply = args.get("supply_channel", 0)
+                if supply:
+                    before, after = self.supply_edges.get(supply, (0, 0))
+                    level = self.trigger.get("trigger_level", 0)
+                    positive = self.trigger.get("slope") == "POS"
+                    crossed = before < level <= after if positive else after <= level < before
+                    if selected != self.trigger.get("channel") or not crossed:
+                        raise TimeoutError("Демо · триггер пропущен: фронт не пересёк порог")
+                else:
+                    dc, _, output = self.profile.dc_reading(self.volts[0], self.amps[0], self.output[0])
+                    before, after = 0, dc if output else self.profile.signal_peak_v
+                y = [before if t < 0 else after + (before - after) * exp(-t / self.profile.time_constant) for t in x]
             if action == "metrics":
                 yield waveform_metrics(x, y)
             else:

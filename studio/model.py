@@ -186,6 +186,9 @@ ACTIONS = {
                             Parameter("frequency", "Частота теста, Гц", 1000.0, (10, 100000)),
                             Parameter("test_level", "Уровень AC, В", 1.0, (0.01, 2)),
                             Parameter("pair", "Пара и схема замещения", "Cp-D", choices=PAIRS))),
+        "sweep": Action("Частотная развёртка R-X", (*lcr_parameters(10, 100000)[1], gw_profile,
+                            Parameter("test_level", "Уровень AC, В", 1.0, (0.01, 2)),
+                            Parameter("settle", "Установление, с", 0.3, (0, 60)))),
         "trigger_setup": Action("Выбрать источник запуска", (gw_profile, gw_trigger)),
         "trigger_read": Action("Запуск и чтение LCR", (gw_profile, gw_trigger,
                                Parameter("trigger_timeout", "Ожидание запуска, с", 5.0, (0.2, 60)))),
@@ -229,6 +232,7 @@ ACTIONS = {
         "single_ready": Action("Ожидать взвода Single", (
             Parameter("trigger_timeout", "Ожидание взвода, с", 3.0, (0.2, 60)),)),
         "trigger_capture": Action("Считать кадр по триггеру", (scope_channel,
+            Parameter("supply_channel", "Связанный канал OWON (0 — нет)", 0, choices=(0, 1, 2, 3)),
             Parameter("trigger_timeout", "Ожидание кадра, с", 3.0, (0.2, 60)))),
     },
     "wait": {

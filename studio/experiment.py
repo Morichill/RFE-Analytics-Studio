@@ -513,6 +513,8 @@ def cycle_args(recipe, step, cycle, index=1, overrides=None):
 
 def run_recipe(recipe, devices, instruments, directory, cancel, events, stand=None, ask_operator=None, control=None,
                resume=None, service_monitor=None, *, invocation=None):
+    from .methods import MethodPoint, method_limit_message
+
     recipe = recipe.normalized()
     if recipe.parallel and getattr(instruments, "replay", None) is not None:
         raise ValueError("Для повтора записи отключите параллельные группы в сценарии")
@@ -657,6 +659,7 @@ def run_recipe(recipe, devices, instruments, directory, cancel, events, stand=No
                 events("cycle", cycle)
                 dataset.summary["cycles"] += 1
                 last_reading = {}
+                method_point = MethodPoint()
                 prefetched = {}
                 event_ids = {}
                 index = 0
@@ -778,7 +781,17 @@ def run_recipe(recipe, devices, instruments, directory, cancel, events, stand=No
                             raise ValueError(f"{spec.label} · {error}") from error
                     if provenance or formula_log:
                         args = replace(step, args=args, unit_inputs={}).normalized().args
+                    method, phase = method_point.origin(step)
+                    if method and not (step.kind == "owon" and step.action == "set"):
+                        if method_point.conditions.get("method") != method:
+                            raise ValueError("Перед связанным измерением задайте исходную уставку")
+                        if method == "light_impedance" and step.kind in {"gw", "e7"} and (
+                            "light_read_at" not in method_point.conditions
+                        ):
+                            raise ValueError("Световой канал не подтвердил уровень")
                     if step.kind == "owon" and step.action == "set":
+                        if method and instruments.power_snapshot(device)[args["channel"] - 1] is not False:
+                            raise ValueError("Перед началом связанного измерения выключите выход OWON")
                         check_setpoint(limits, args)
                     if device is not None and device.transport != "demo" and step.kind == "gw" and step.action == "correction":
                         correction = args["correction"].upper()
@@ -868,10 +881,13 @@ def run_recipe(recipe, devices, instruments, directory, cancel, events, stand=No
                         except Exception as error:
                             if issue := getattr(error, "simulation_event", None):
                                 flow_event("simulation_issue", {"step": index, **issue})
+                            if method == "supply_transient" and step.action == "trigger_capture" and isinstance(error, TimeoutError):
+                                raise TimeoutError(f"Триггер пропущен · {error}") from error
                             raise
 
                     for measurement, result in enumerate(step_results(step, acquire, cancel, flow_event, index), 1):
                         _, now = (parallel_read[1][measurement - 1][1:] if parallel_read else clock.mark())
+                        method_context = method_point.record(method, phase, step, args, device, index, now, result) if method else None
                         calculated = {}
                         calculation_error = None
                         if step.calculations:
@@ -916,6 +932,7 @@ def run_recipe(recipe, devices, instruments, directory, cancel, events, stand=No
                             "path": path,
                             "group_event": event_ids.get(index), "captured_at": None, "read_at": now,
                             "time_source": recipe.sync.source, "uncertainty_ms": recipe.sync.uncertainty_ms or None,
+                            **({"method": method_context} if method_context else {}),
                         })
                         timings.end("archive", writing)
                         events("result", (device.kind, step.action, measurement, result, device.address, now))
@@ -948,7 +965,7 @@ def run_recipe(recipe, devices, instruments, directory, cancel, events, stand=No
                         save_checkpoint(args, path)
                     events("step_limit" if step_failed else "step_done", (cycle, index))
                     if step_failed and step.limit.stop_on_fail:
-                        raise LimitReached(f"Цикл {cycle}, шаг {index} · «{step.limit.parameter}» вне допуска")
+                        raise LimitReached(f"Цикл {cycle}, шаг {index} · {method_limit_message(method, step.limit.parameter)}")
             pause(cancel)
         except Cancelled as error:
             state, detail = "cancelled", control.cancel_reason if control and cancel.is_set() else str(error)

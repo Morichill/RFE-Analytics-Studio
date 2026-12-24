@@ -981,9 +981,10 @@ class ResultsPage(QWidget):
         try:
             run, first, cycle = self.chosen_series()
             comparison = self.compare.currentData()
-            if not (first.trace and comparison):
+            if not (first.trace and comparison and first.axis_x.strip().casefold() in {"частота, гц", "frequency, hz", "frequency (hz)"}):
                 raise ValueError("Выберите два прогона и ряд с частотной осью")
-            choices = [item for item in index_run(comparison.directory) if item.trace and
+            comparison_index = index_run(comparison.directory)
+            choices = [item for item in comparison_index if item.trace and
                        (item.axis_x, item.axis_y) == (first.axis_x, first.axis_y)]
             if not choices:
                 raise ValueError("Оси и единицы выбранных методик не совпадают")
@@ -992,20 +993,42 @@ class ResultsPage(QWidget):
             if not accepted:
                 return
             second = choices[labels.index(name)]
+            cycles = [str(value) for value in comparison_index[second]]
+            second_cycle, accepted = QInputDialog.getItem(self, "Сравнение методик", "Цикл второго прогона", cycles,
+                                                          cycles.index(str(cycle)) if str(cycle) in cycles else 0, False)
+            if not accepted:
+                return
+            indicators = {"Среднеквадратичное отклонение": "rmse", "Медиана разности": "median_delta",
+                          "Максимальное абсолютное отклонение": "max_absolute_delta"}
+            captions = {tr(title): key for title, key in indicators.items()}
+            indicator, accepted = QInputDialog.getItem(self, "Сравнение методик", "Показатель", list(captions), 0, False)
+            if not accepted:
+                return
             tolerance, accepted = QInputDialog.getDouble(self, "Сравнение методик", "Относительный допуск оси X, %",
                                                           0.01, 0, 10, 5)
             if not accepted:
                 return
-            report = compare_methods(read_series(run.directory, first, cycle),
-                                     read_series(comparison.directory, second, cycle), tolerance / 100)
-            report.update(x_axis=first.axis_x, y_axis=first.axis_y, sources=[
-                {"run": item.title, "recipe_sha256": file_digest(item.directory / "recipe.json")
-                 if (item.directory / "recipe.json").exists() else None,
-                 "results_sha256": file_digest(item.directory / "results.csv")} for item in (run, comparison)])
+            second_cycle = int(second_cycle)
+            report = compare_methods(read_series(run.directory, first, cycle, exact_limit=250_000),
+                                     read_series(comparison.directory, second, second_cycle, exact_limit=250_000),
+                                     tolerance / 100, captions[indicator])
+            sources = []
+            for item, series, selected_cycle in ((run, first, cycle), (comparison, second, second_cycle)):
+                recipe = item.directory / "recipe.json"
+                document = json.loads(recipe.read_text(encoding="utf-8-sig")) if recipe.is_file() else {}
+                steps = document.get("steps", ())
+                number = int(series.step)
+                step = steps[number - 1] if 1 <= number <= len(steps) else {}
+                sources.append({"run": item.title, "archive": item.directory.name, "cycle": selected_cycle,
+                                "step": number, "revision": document.get("revision") or None,
+                                "method_version": step.get("origin") or None, "settings": step.get("args"),
+                                "recipe_sha256": file_digest(recipe) if recipe.is_file() else None,
+                                "results_sha256": file_digest(item.directory / "results.csv")})
+            report.update(x_axis=first.axis_x, y_axis=first.axis_y, sources=sources)
             path, _ = QFileDialog.getSaveFileName(self, "Сохранить сопоставление методик", "comparison.json", "JSON (*.json)")
             if path:
                 atomic_json(Path(path), report)
-                self.summary.setText(f"Методики · сопоставлено {report['matched']} точек · RMSE {report['rmse']:.6g}")
+                self.summary.setText(f"Методики · сопоставлено {report['matched']} точек · {indicator} {report['value']:.6g}")
         except (OSError, ValueError) as error:
             QMessageBox.warning(self, "Сравнение методик", str(error))
 

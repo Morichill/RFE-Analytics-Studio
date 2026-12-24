@@ -741,7 +741,8 @@ class Studio(QMainWindow):
                            ("light_impedance", "Импеданс при освещении"),
                            ("supply_transient", "Переходный процесс питания")):
             methods.addAction(title + "…").triggered.connect(lambda checked=False, method=key: self.make_method(method))
-        methods.addAction("Серия образцов…").triggered.connect(self.enqueue_samples)
+        methods.addAction("Запустить серию образцов…").triggered.connect(self.enqueue_samples)
+        methods.addAction("Результаты серий образцов…").triggered.connect(self.show_sample_groups)
         release = self.menuBar().addMenu("Выпуск")
         for title, action in (("Посмотреть поддержку…", self.open_compatibility),
                               ("Проверить сборку…", self.check_release),
@@ -1302,8 +1303,11 @@ class Studio(QMainWindow):
             return
         draft = {"channel": 1, "current": 0.02, "volts": [1.0, 1.5], "hold_s": 0.3,
                  "intensity_min": 1000, "optical": {"exposure_ms": 100}, "targets": {}}
-        if name == "light_impedance":
-            draft["segments"] = "100 10000 21 log"
+        if name == "electro_optical":
+            draft.update(intensity_min=None, drift_percent=5)
+        elif name == "light_impedance":
+            draft.update(meter="gw", frequency={"start": 100, "stop": 10000, "points": 21, "scale": "log",
+                                                  "test_level": 1.0}, segments="100 10000 21 log", settle_s=0.2)
         elif name == "supply_transient":
             draft = {"channel": 1, "current": 0.02, "volts": [1.0], "scope_channel": 1,
                      "trigger_v": 0.5, "slope": "POS", "timeout_s": 3.0, "targets": {}}
@@ -1341,7 +1345,16 @@ class Studio(QMainWindow):
             operator, accepted = QInputDialog.getText(self, "Серия образцов", "Оператор", text=base.metadata.operator)
             if not accepted:
                 return
-            samples = [library[key] for key in map(str.strip, text.splitlines()) if key]
+            codes = [key for key in map(str.strip, text.splitlines()) if key]
+            missing = sorted(set(codes) - library.keys())
+            if missing:
+                raise ValueError(f"В библиотеке отсутствуют образцы · {', '.join(missing)}")
+            if len(codes) != len(set(codes)) and QMessageBox.question(
+                    self, "Серия образцов", "Список содержит повторные измерения. Сохранить их в очереди?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No
+            ) != QMessageBox.StandardButton.Yes:
+                return
+            samples = [library[key] for key in codes]
             plans = sample_series(base, samples, operator)
             identities = self.run_queue.add_many(plans, self.active_stand, self.demo,
                                                  Path(self.output.text().strip() or self.archive_path).resolve())
@@ -1350,6 +1363,11 @@ class Studio(QMainWindow):
             self.open_queue()
         except (OSError, ValueError, KeyError, sqlite3.Error) as error:
             QMessageBox.warning(self, "Серия образцов", str(error))
+
+    def show_sample_groups(self):
+        from .methods import sample_run_groups
+
+        self.show_json("Результаты серий образцов", sample_run_groups(self.results.runs))
 
     def open_profile_report(self):
         run = self.results.visible_run

@@ -464,6 +464,20 @@ def owon_action(scpi, action, args, register_output=None):
     return Result({**values, "Канал": channel, "Выход": "ВКЛ" if output_states(scpi)[channel - 1] else "ВЫКЛ"}, units)
 
 
+def gw_sweep(args, cancel, configure_point, read_point):
+    for frequency in sweep_frequencies(args):
+        pause(cancel)
+        configure_point({**args, "frequency": frequency, "pair": "R-X"})
+        pause(cancel, args["settle"])
+        result = read_point()
+        impedance = load_reading(result.values, "развёртки")
+        actual = result.values["Частота теста"]
+        result.x, result.y = [actual], [abs(impedance)]
+        result.x_label, result.y_label = "Частота, Гц", "Z, Ом"
+        result.x_log = args["scale"] == "log"
+        yield result
+
+
 def gw_action(scpi, action, args, cancel, identity=""):
     if action == "load_measure" or action == "correction" and args["correction"] == "load":
         profile = profile_for(identity, args["profile"])
@@ -825,7 +839,14 @@ class Instruments:
                     reply = scpi.query(device.id_query).strip()
                     if reply != device.identity:
                         raise RuntimeError(f"GW Instek: изменился идентификатор прибора · {reply}")
-                    yield gw_action(scpi, action, args, cancel, device.identity)
+                    if action == "sweep":
+                        yield from gw_sweep(args, cancel,
+                                           lambda point: gw_action(scpi, "configure", point, cancel, device.identity),
+                                           lambda: gw_action(scpi, "trigger_read", {
+                                               **args, "trigger_source": "INT", "trigger_timeout": 3.0,
+                                           }, cancel, device.identity))
+                    else:
+                        yield gw_action(scpi, action, args, cancel, device.identity)
                 elif device.kind == "rigol":
                     reply = scpi.query("*IDN?").strip()
                     if reply != device.identity:

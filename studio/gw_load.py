@@ -90,14 +90,14 @@ class LoadReference:
             raise ValueError("Некорректная структура файла LOAD") from error
 
 
-def load_reading(values):
+def load_reading(values, purpose="LOAD"):
     flags = {str(value).upper().strip() for key, value in values.items() if key.startswith("Код результата ")}
     rejected = sorted(flags & REJECTED_FLAGS)
     if rejected:
-        raise ValueError(f"GW Instek отклонил отсчёт LOAD · {', '.join(rejected)}")
+        raise ValueError(f"GW Instek отклонил отсчёт {purpose} · {', '.join(rejected)}")
     real, imag = values.get("R"), values.get("X")
     if not all(type(value) in (float, int) and isfinite(value) for value in (real, imag)):
-        raise ValueError("GW Instek не вернул действительное значение R–X для LOAD")
+        raise ValueError(f"GW Instek не вернул действительное значение R–X для {purpose}")
     return complex(real, imag)
 
 
