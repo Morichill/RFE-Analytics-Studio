@@ -22,11 +22,15 @@ from .localized_widgets import (
 
 from .datasets import atomic_json, file_digest
 from .experiment import CSV_HEADER, LEGACY_CSV_HEADER
+from .localization import tr
+from .trace_windows import WindowBuilder, chunked_rows, csv_reader, window_rows
 from .widgets import button, frame, header, label
 
 
 TABLE_LIMIT = 500
 PLOT_LIMIT = 60_000
+MAX_LAYERS = 8
+LAYER_POINT_BUDGET = 120_000
 TIME, CYCLE, STEP, DEVICE, ADDRESS, ACTION, RECORD, PARAMETER, VALUE, UNIT, X, Y, X_AXIS, Y_AXIS = range(len(LEGACY_CSV_HEADER))
 
 
@@ -82,6 +86,7 @@ class SeriesData:
     maximum: float | None
     mean: float | None
     axis_x: str = ""
+    windows: tuple | None = None
 
 
 def describe_run(directory):
@@ -218,23 +223,54 @@ def describe_associations(directory):
     return summary, "\n".join(details)
 
 
-def read_series(directory, series, cycle, restore_order=False, region=None, *, exact_limit=None, check_cancel=lambda: None):
+def trace_rows(directory, series, cycle, region, builder, windows, check_cancel):
+    with (directory / "results.csv").open("r", encoding="utf-8-sig", newline="") as stream:
+        reader = csv_reader(stream)
+        columns = tuple(next(reader, []))
+        if columns not in (CSV_HEADER, LEGACY_CSV_HEADER):
+            raise ValueError("Формат результатов не распознан")
+        if builder is None:
+            yield from window_rows(stream, columns, windows, region, check_cancel)
+            return
+        expected = str(cycle)
+        for row, valid in chunked_rows(stream, reader, columns, builder, check_cancel):
+            matched = valid and row[CYCLE] == expected and row_series(row) == series
+            x = None
+            if matched:
+                try:
+                    value = float(row[X])
+                    if isfinite(value):
+                        x = value
+                except ValueError:
+                    pass
+            builder.add(x, matched)
+            if matched:
+                yield row
+
+
+def read_series(directory, series, cycle, restore_order=False, region=None, *, exact_limit=None,
+                check_cancel=lambda: None, plot_limit=PLOT_LIMIT, build_windows=False, windows=None):
     indices = cycle_order(directory) if restore_order and not series.trace else {}
     rows, xs, ys = [], [], []
-    total = numeric = 0
-    encountered = 0
+    total = numeric = encountered = 0
     lowest = highest = mean = None
     width = 1
     buckets = []
+    first_point = last_point = None
+    bucket_limit = 4 * ((max(16, plot_limit) - 2) // 4)
+    builder = WindowBuilder() if series.trace and build_windows else None
+    source = (trace_rows(directory, series, cycle, region, builder, windows, check_cancel)
+              if builder is not None or windows is not None and region is not None else result_rows(directory))
 
     def combine(first, second):
-        extrema = (*first, *second)
-        return min(extrema, key=lambda point: point[2]), max(extrema, key=lambda point: point[2])
+        a, b = first
+        c, d = second
+        return (a if a[2] <= c[2] else c), (b if b[2] >= d[2] else d)
 
-    for row_number, row in enumerate(result_rows(directory)):
+    for row_number, row in enumerate(source):
         if row_number % 4096 == 0:
             check_cancel()
-        if row_series(row) != series or (series.trace and row[CYCLE] != str(cycle)):
+        if builder is None and (row_series(row) != series or (series.trace and row[CYCLE] != str(cycle))):
             continue
         encountered += 1
         x = row[X] if series.trace else indices.get(row[CYCLE], encountered)
@@ -255,39 +291,54 @@ def read_series(directory, series, cycle, restore_order=False, region=None, *, e
         if not (isfinite(fx) and isfinite(fy)):
             continue
         numeric += 1
+        lowest = min(lowest, fy) if lowest is not None else fy
+        highest = max(highest, fy) if highest is not None else fy
+        mean = (mean + (fy - mean) / numeric) if mean is not None else fy
         if exact_limit is not None:
             if numeric > exact_limit:
                 raise ValueError(f"В выбранном участке больше {exact_limit} точек · сузьте диапазон X")
             xs.append(fx)
             ys.append(fy)
-        lowest = min(lowest, fy) if lowest is not None else fy
-        highest = max(highest, fy) if highest is not None else fy
-        mean = (mean + (fy - mean) / numeric) if mean is not None else fy
-        if exact_limit is not None:
             continue
         point = numeric, fx, fy
+        if first_point is None:
+            first_point = point
+        last_point = point
         if (numeric - 1) % width == 0:
             buckets.append((point, point))
         else:
             buckets[-1] = combine(buckets[-1], (point, point))
-        if len(buckets) >= PLOT_LIMIT // 2 and numeric % width == 0:
-            buckets = [combine(buckets[index], buckets[index + 1]) for index in range(0, len(buckets), 2)]
+        if len(buckets) >= bucket_limit and numeric % width == 0:
+            buckets = [combine(buckets[index], buckets[index + 1])
+                       for index in range(0, len(buckets) - 1, 2)] + (buckets[-1:] if len(buckets) % 2 else [])
+            if width == 1:
+                bucket_limit = max(2, 2 * ((plot_limit - 2) // 4))
             width *= 2
-    for pair in buckets:
-        for _, x, y in sorted(set(pair)):
-            xs.append(x)
-            ys.append(y)
+    if buckets:
+        if first_point not in buckets[0]:
+            xs.append(first_point[1])
+            ys.append(first_point[2])
+        for pair in buckets:
+            for _, x, y in sorted(set(pair)):
+                xs.append(x)
+                ys.append(y)
+        if last_point not in buckets[-1]:
+            xs.append(last_point[1])
+            ys.append(last_point[2])
     if indices and xs:
         ordered = sorted(zip(xs, ys, strict=True), key=lambda point: point[0])
         xs, ys = map(list, zip(*ordered, strict=True))
-    return SeriesData(rows, xs, ys, total, numeric, lowest, highest, mean, "Исходная точка" if indices else "")
+    check_cancel()
+    return SeriesData(rows, xs, ys, total, numeric, lowest, highest, mean,
+                      "Исходная точка" if indices else "", builder.result() if builder is not None else None)
 
 
 class ResultsPage(QWidget):
     review_requested = Signal(str, object, object, str)
     reference_requested = Signal(str, object, object, int, object, bool, str, object)
     index_requested = Signal(object)
-    series_requested = Signal(object, object, int, object, bool, object)
+    series_requested = Signal(object, object, int, object, bool, object, int)
+    supersede_plot = Signal()
     folder_requested = Signal(object)
     refresh_requested = Signal()
     associations_requested = Signal(object)
@@ -311,6 +362,11 @@ class ResultsPage(QWidget):
         self.has_run = False
         self.runs = []
         self.visible_run = None
+        self.last_baseline = None
+        self.last_other = None
+        self.plot_pending = False
+        self.rendered_region = None
+        self.zoom_enabled = False
         page = QVBoxLayout(self)
         page.setContentsMargins(25, 23, 25, 23)
         page.setSpacing(13)
@@ -353,6 +409,14 @@ class ResultsPage(QWidget):
         self.point_order.addItem("По исходным точкам", True)
         choices.addWidget(self.point_order)
         filters.addLayout(choices)
+        self.detail = QComboBox()
+        self.detail.setAccessibleName("Детализация графика")
+        for value in (4000, 16000, PLOT_LIMIT):
+            self.detail.addItem(str(value), value)
+        self.detail.setCurrentIndex(1)
+        self.detail.currentIndexChanged.connect(self.request_series)
+        choices.addWidget(label("Точек на ряд", "secondary"))
+        choices.addWidget(self.detail)
         page.addWidget(filters_card)
         controls = QHBoxLayout()
         self.summary = label("Выполните эксперимент или загрузите сохранённый прогон", "secondary")
@@ -432,7 +496,7 @@ class ResultsPage(QWidget):
         self.zoom_timer.setSingleShot(True)
         self.zoom_timer.setInterval(300)
         self.zoom_timer.timeout.connect(self.zoom_series)
-        self.plot.getViewBox().sigRangeChangedManually.connect(lambda *_: self.zoom_timer.start())
+        self.plot.getViewBox().sigRangeChangedManually.connect(self.schedule_zoom)
         self.active_annotations = []
         self.current_axis = ""
         self.axis_link = QSettings("RFE", "Analytics Studio").value("results_axis_link", "Отдельные", type=str)
@@ -445,6 +509,7 @@ class ResultsPage(QWidget):
         self.jump_button = button("Перейти к событию…", parent=self)
         self.jump_button.clicked.connect(self.focus_region)
         menu.addAction("Перейти к событию").triggered.connect(self.jump_button.click)
+        menu.addAction("Приблизить длинную трассу…").triggered.connect(self.focus_region)
         for control in (self.associations, self.dataset_info, self.dataset_verify, self.link_button,
                         self.mark_button, self.jump_button):
             control.hide()
@@ -512,11 +577,17 @@ class ResultsPage(QWidget):
             self.set_index(None, {})
 
     def set_index(self, run, index):
+        self.supersede_plot.emit()
+        self.zoom_timer.stop()
+        self.zoom_enabled = False
+        self.last_baseline = self.last_other = None
         self.visible_run = run
         self.active_index = index
         self.has_run = bool(run)
         self.has_plot = False
+        self.plot_pending = False
         self.plot.clear()
+        self.linked_plot.clear()
         self.table.setRowCount(0)
         self.instrument.blockSignals(True)
         self.instrument.clear()
@@ -538,6 +609,7 @@ class ResultsPage(QWidget):
 
     def choose_series(self):
         self.zoom_timer.stop()
+        self.zoom_enabled = False
         self.scope_region = None
         selected = self.series.currentData()
         self.cycle.blockSignals(True)
@@ -555,16 +627,28 @@ class ResultsPage(QWidget):
         run = self.run.currentData()
         series = self.series.currentData()
         if run and series and self.cycle.currentData() is not None:
+            self.zoom_timer.stop()
+            self.plot_pending = True
+            self.export.setEnabled(False)
+            self.mark_button.setEnabled(False)
+            self.summary.setText("Загрузка области графика…")
             self.series_requested.emit(run, series, self.cycle.currentData(), self.compare.currentData(),
-                                       self.point_order.currentData(), self.scope_region)
+                                       self.point_order.currentData(), self.scope_region, self.detail.currentData())
+
+    def schedule_zoom(self, axes):
+        bounds = tuple(self.plot.getViewBox().viewRange()[0])
+        if (axes[0] and self.zoom_enabled and self.run.isEnabled() and bounds != self.scope_region
+                and all(isfinite(value) for value in bounds) and bounds[0] < bounds[1]):
+            self.supersede_plot.emit()
+            self.zoom_timer.start()
+            self.plot_pending = True
+            self.export.setEnabled(False)
+            self.mark_button.setEnabled(False)
+            self.summary.setText("Запрошен новый масштаб…")
 
     def zoom_series(self):
-        baseline = getattr(self, "last_baseline", None)
-        if not (baseline and self.run.isEnabled() and
-                (self.scope_region is not None or baseline.numeric > len(baseline.x))):
-            return
-        bounds = tuple(self.plot.getViewBox().viewRange()[0])
-        if bounds != self.scope_region and all(isfinite(value) for value in bounds) and bounds[0] < bounds[1]:
+        if self.zoom_enabled and self.run.isEnabled():
+            bounds = tuple(self.plot.getViewBox().viewRange()[0])
             self.scope_region = bounds
             self.request_series()
 
@@ -579,6 +663,8 @@ class ResultsPage(QWidget):
             self.request_series()
 
     def focus_region(self):
+        if not self.has_run or not self.run.isEnabled():
+            return
         current = "" if self.scope_region is None else " ".join(map(str, self.scope_region))
         text, accepted = QInputDialog.getText(self, "Перейти к событию", "Границы окна X. Пустое поле возвращает весь ряд.",
                                                text=current)
@@ -661,11 +747,11 @@ class ResultsPage(QWidget):
         for control in (self.refresh, self.browse, self.run):
             control.setEnabled(enabled)
         self.tools.setEnabled(enabled)
-        for control in (self.compare, self.instrument, self.series, self.cycle):
+        for control in (self.compare, self.instrument, self.series, self.cycle, self.detail):
             control.setEnabled(enabled and self.has_run)
         selected = self.series.currentData()
         self.point_order.setEnabled(enabled and bool(selected) and not selected.trace)
-        self.export.setEnabled(enabled and self.has_plot)
+        self.export.setEnabled(enabled and self.has_plot and not self.plot_pending)
         self.open_directory.setEnabled(enabled and self.has_run)
         self.associations.setEnabled(enabled and self.has_run)
         self.dataset_info.setEnabled(enabled and self.has_run)
@@ -674,11 +760,15 @@ class ResultsPage(QWidget):
         self.full_table.setEnabled(enabled and self.has_run)
         self.analysis_button.setEnabled(enabled and self.has_run)
         self.stats_button.setEnabled(enabled and self.has_run)
-        self.mark_button.setEnabled(enabled and self.has_plot)
+        self.mark_button.setEnabled(enabled and self.has_plot and not self.plot_pending)
         self.jump_button.setEnabled(enabled and self.has_run)
 
     def show_series(self, run, series, baseline, comparison, other, note):
-        self.last_baseline = baseline
+        self.last_baseline, self.last_other = baseline, other
+        self.rendered_region = self.scope_region
+        self.plot_pending = False
+        self.zoom_enabled = bool(self.scope_region or any(
+            data and data.numeric > len(data.x) for data in (baseline, other)))
         self.plot.clear()
         self.has_plot = bool(baseline.x or (other and other.x))
         self.current_axis = baseline.axis_x or series.axis_x
@@ -719,6 +809,8 @@ class ResultsPage(QWidget):
             message += f"  ·  график: {len(baseline.x)} точек"
         if comparison:
             message += f"  ·  {note or f'сравнение: {other.total} записей'}"
+        if self.rendered_region:
+            message += f"  ·  X: {self.rendered_region[0]:.6g} … {self.rendered_region[1]:.6g}"
         self.summary.setText(message)
         self.summary.setToolTip(message)
 
@@ -750,16 +842,28 @@ class ResultsPage(QWidget):
         action.clicked.connect(dialog.accept)
         layout.addWidget(action)
         if dialog.exec() == QDialog.DialogCode.Accepted:
-            self.layers_requested.emit(run, series, cycle, [choices[index.row()] for index in listing.selectedIndexes()])
+            selected = listing.selectedIndexes()
+            if len(selected) >= MAX_LAYERS:
+                QMessageBox.information(self, "Многорядное сравнение",
+                                        tr("Выберите до {0} дополнительных прогонов.").format(MAX_LAYERS - 1))
+                return
+            self.layers_requested.emit(run, series, cycle, [choices[index.row()] for index in selected])
 
     def show_layers(self, run, series, layers):
+        self.supersede_plot.emit()
+        self.zoom_timer.stop()
+        self.zoom_enabled = self.plot_pending = False
+        self.last_baseline = self.last_other = None
+        self.rendered_region = None
         self.plot.clear()
+        self.linked_plot.clear()
+        self.tabs.setTabVisible(1, False)
         self.plot.setLabel("bottom", series.axis_x)
         self.plot.setLabel("left", series.axis_y)
         for index, (caption, data) in enumerate(layers):
             self.plot.plot(data.x, data.y, name=f"{index + 1} · {caption}", pen=pg.intColor(index, hues=12))
         self.has_plot = bool(layers)
-        self.summary.setText(f"Совместимых слоёв: {len(layers)}")
+        self.summary.setText(tr("Слоёв: {0} · на экране {1} точек").format(len(layers), sum(len(data.x) for _, data in layers)))
         self.draw_annotations()
 
     def save_reference(self):

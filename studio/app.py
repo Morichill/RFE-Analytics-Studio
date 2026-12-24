@@ -48,6 +48,7 @@ from .planning import RunMetadata, parse_column
 from .power import POWER_CHANGES, channel_rule, confirm_channel, enforce_limits, stop_managed_outputs
 from .power_program import ramp, sequence
 from .qualification import stress_recipe
+from .plot_reader import PlotReader, PlotRequest
 from .profiles import DeviceProfiles
 from .project_dialogs import ProjectDialog, ProjectSettingsDialog, open_project_folder
 from .projects import Project, ViewDefaults, effective_view, prepare_project, update_project
@@ -65,7 +66,7 @@ from .telemetry import DISPLAY_EVENTS, Telemetry, TelemetrySettings
 from .stand_dialog import StandDialog
 from .sample_dialog import SampleDialog
 from .samples import SampleLibrary
-from .results import ResultsPage, describe_associations, describe_run, discover_runs, index_run, match_series, read_series
+from .results import LAYER_POINT_BUDGET, MAX_LAYERS, ResultsPage, describe_associations, describe_run, discover_runs, index_run, match_series
 from .simulator import Simulator
 from .simulation_tools import VirtualSample
 from .variable_dialog import VariableDialog
@@ -142,6 +143,7 @@ QTabBar::tab:selected { background: #213940; color: #8ae8cd; }
 class JobSignals(QObject):
     event = Signal(str, object)
     finished = Signal(str, object, object)
+    plot_ready = Signal(int, object, object)
 
 
 class Studio(QMainWindow):
@@ -232,10 +234,16 @@ class Studio(QMainWindow):
         self.manual, self.visa_backend = list(self.active_stand.addresses), self.active_stand.visa_backend
         self.last_directory = ""
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="RFE")
+        self.plot_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="RFE-plot")
+        self.plot_reader = PlotReader()
+        self.logged_cache_pressure = 0
+        self.plot_revision = 0
+        self.plot_task = None
         self.emergency_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="RFE-power")
         self.signals = JobSignals(self)
         self.signals.event.connect(self.on_event)
         self.signals.finished.connect(self.finished)
+        self.signals.plot_ready.connect(self.show_archive_series)
         self.hardware = Instruments()
         self.virtual_sample_path = self.state_path / "virtual-sample.json"
         self.virtual_sample_error = ""
@@ -325,6 +333,7 @@ class Studio(QMainWindow):
                 page.folder_requested.connect(self.open_archive_folder)
                 page.index_requested.connect(self.load_archive_index)
                 page.series_requested.connect(self.load_archive_series)
+                page.supersede_plot.connect(self.cancel_plot)
                 page.associations_requested.connect(self.load_associations)
                 page.dataset_requested.connect(self.load_dataset)
                 page.catalog_requested.connect(self.open_catalog)
@@ -756,7 +765,7 @@ class Studio(QMainWindow):
                               ("Просмотреть проблемы…", self.show_crashes),
                               ("Диагностика среды…", self.show_environment),
                               ("Проверить совместимость…", self.show_firmware),
-                              ("Нагрузка экрана…", self.open_performance),
+                              ("Показать нагрузку…", self.open_performance),
                               ("Профиль прогона…", self.open_profile_report),
                               ("Открыть большие записи…", self.open_recording_parts),
                               ("Экспортировать длительную запись…", lambda: self.open_recording_parts(export=True))):
@@ -1080,9 +1089,25 @@ class Studio(QMainWindow):
             QMessageBox.warning(self, "Удержание данных", str(error))
 
     def open_performance(self):
-        if self.telemetry:
-            self.show_json("Нагрузка экрана", {"telemetry": self.telemetry.summary(),
-                                               "processing": self.telemetry.timings.summary()})
+        self.show_json("Нагрузка экрана", {
+            tr("Кеш графиков"): self.plot_reader.cache.report(),
+            tr("Бюджет слоёв"): {"layers": MAX_LAYERS, "points": LAYER_POINT_BUDGET},
+            "telemetry": self.telemetry.summary() if self.telemetry else None,
+            "processing": self.telemetry.timings.summary() if self.telemetry else {},
+        })
+
+    def log_cache_pressure(self):
+        report = self.plot_reader.cache.report()
+        pressure = report["evicted"] + report["oversize"]
+        if pressure == self.logged_cache_pressure:
+            return
+        self.logged_cache_pressure = pressure
+        try:
+            path = self.state_path / "diagnostics" / "plot-cache.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_json(path, {"time": timestamp(), **report})
+        except OSError as error:
+            self.log.appendPlainText(f"{tr('Не удалось записать статистику кеша')} · {error}")
 
     def make_method(self, name):
         from .methods import build_method
@@ -2353,7 +2378,10 @@ class Studio(QMainWindow):
 
     def load_archive_index(self, run):
         if not self.busy:
-            self.start_job("archive_index", lambda: (run, index_run(run.directory)), "Чтение архива…")
+            self.cancel_plot()
+            self.results.zoom_timer.stop()
+            self.start_job("archive_index", lambda: (run, self.plot_reader.index(run.directory, lambda: pause(self.cancel))),
+                           "Чтение архива…")
 
     def load_associations(self, run):
         if not self.busy:
@@ -2414,17 +2442,24 @@ class Studio(QMainWindow):
         self.start_job("archive_analysis", lambda: (prepare_analysis(run, series, cycle, selected, True), series),
                        "Подготовка статистики…")
 
-    def load_layers(self, run, series, cycle, comparisons):
-        if self.busy:
+    def load_layers(self, run, series, cycle, others):
+        if self.busy or len(others) >= MAX_LAYERS:
             return
+        self.cancel_plot()
+        self.results.zoom_timer.stop()
+        points = min(self.results.detail.currentData(), LAYER_POINT_BUDGET // (len(others) + 1))
 
         def work():
-            layers = [(run.title, read_series(run.directory, series, cycle))]
-            for other in comparisons:
-                options = index_run(other.directory)
+            def check():
+                pause(self.cancel)
+
+            layers = [(run.title, self.plot_reader.series(run.directory, series, cycle, False, None, points, check))]
+            for other in others:
+                options = self.plot_reader.index(other.directory, check)
                 compatible = match_series(series, options)
                 if compatible and (not compatible.trace or cycle in options[compatible]):
-                    layers.append((other.title, read_series(other.directory, compatible, cycle)))
+                    data = self.plot_reader.series(other.directory, compatible, cycle, False, None, points, check)
+                    layers.append((other.title, data))
             return run, series, layers
 
         self.start_job("archive_layers", work, "Чтение совместимых слоёв…")
@@ -2585,26 +2620,50 @@ class Studio(QMainWindow):
             lambda done, total: self.signals.event.emit("archive_progress", f"Экспорт {done}/{total}"),
             naming=target_naming), "Экспорт группы…")
 
-    def load_archive_series(self, run, series, cycle, comparison, restore_order=False, region=None):
-        if self.busy:
+    def cancel_plot(self):
+        self.plot_revision += 1
+        if self.plot_task:
+            cancel, future = self.plot_task
+            cancel.set()
+            future.cancel()
+            self.plot_task = None
+
+    def load_archive_series(self, run, series, cycle, comparison, restore_order, region, points):
+        if self.closed_requested:
             return
+        self.cancel_plot()
+        request = PlotRequest(run, series, cycle, comparison, restore_order, region, points)
+        revision = self.plot_revision
+        cancel = Event()
 
         def work():
-            baseline = read_series(run.directory, series, cycle, restore_order, region)
-            other, note = None, ""
-            if comparison:
-                comparison_index = index_run(comparison.directory)
-                compatible = match_series(series, comparison_index)
-                if compatible and (not compatible.trace or cycle in comparison_index[compatible]):
-                    other = read_series(comparison.directory, compatible, cycle, restore_order, region)
-                    if baseline.axis_x != other.axis_x:
-                        other = None
-                        note = "Для сравнения выберите одинаковый порядок точек"
-                else:
-                    note = "Для сравнения нужен ряд с теми же осями и номером цикла"
-            return run, series, baseline, comparison, other, note
+            try:
+                result = self.plot_reader.read(request, lambda: pause(cancel))
+            except Cancelled:
+                return
+            except Exception as error:
+                self.signals.plot_ready.emit(revision, None, error)
+            else:
+                self.signals.plot_ready.emit(revision, result, None)
 
-        self.start_job("archive_series", work, "Построение ряда…")
+        self.plot_task = cancel, self.plot_pool.submit(work)
+
+    def show_archive_series(self, revision, result, error):
+        if revision != self.plot_revision or self.closed_requested:
+            return
+        self.plot_task = None
+        if error:
+            self.results.summary.setText(f"{tr('Ошибка чтения')} · {tr(str(error))}")
+            self.results.zoom_enabled = False
+            return
+        self.results.show_series(*result)
+        self.log_cache_pressure()
+        run, series, baseline, *_ = result
+        if run.demo and baseline.x:
+            self.note_learning("archive")
+            if series.trace and baseline.numeric >= 3:
+                self.note_learning("trace")
+        self.results.set_available(not self.busy and not self.emergency_running)
 
     def snapshot(self):
         if self.busy or not self.devices:
@@ -3388,14 +3447,6 @@ class Studio(QMainWindow):
             self.log.appendPlainText(str(path))
             if state == "failed":
                 self.present_error(self.job_failure or describe_error(RuntimeError(detail), self.job_operation))
-        elif job == "archive_series":
-            self.results.show_series(*result)
-            run, series, baseline, *_ = result
-            if run.demo and baseline.x:
-                self.note_learning("archive")
-                if series.trace and baseline.numeric >= 3:
-                    self.note_learning("trace")
-            self.status.setText("Ряд загружен")
         elif job == "archive_index":
             self.status.setText("Прогон открыт")
         elif job == "archive_sync":
@@ -3445,6 +3496,7 @@ class Studio(QMainWindow):
                 dialog.show()
         elif job == "archive_layers":
             self.results.show_layers(*result)
+            self.log_cache_pressure()
             self.status.setText("Сравнение построено")
         elif job == "archive_reference_compare":
             self.results.show_reference_comparison(result)
@@ -3522,6 +3574,9 @@ class Studio(QMainWindow):
                 self.stop_job(reason="Приложение закрывается")
             return
         self.scan_timer.stop()
+        self.cancel_plot()
+        self.results.zoom_timer.stop()
+        self.plot_pool.shutdown(wait=True, cancel_futures=True)
         self.toggle_exchange_trace(False)
         self.pool.submit(self.hardware.close).result()
         self.pool.shutdown()
