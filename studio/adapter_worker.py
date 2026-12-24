@@ -13,13 +13,19 @@ def main(request, response):
         if module.API_VERSION != message["api"]:
             raise ValueError("Версия Python-модуля отличается от манифеста")
         adapter = module.Adapter()
+        operation = message["operation"]
         try:
-            identity = adapter.identify()
-            if not isinstance(identity, str) or not identity:
-                raise ValueError("identify() должен вернуть название прибора")
-            result = {"identity": identity}
-            if message["operation"] == "acquire":
+            result = {"closed": True} if operation == "close" else {}
+            if operation != "close":
+                identity = adapter.identify()
+                if not isinstance(identity, str) or not identity:
+                    raise ValueError("identify() должен вернуть название прибора")
+                result["identity"] = identity
+            if operation in {"configure", "acquire"}:
                 adapter.configure(message["args"])
+                if operation == "configure":
+                    result["configured"] = True
+            if operation == "acquire":
                 reading = adapter.acquire()
                 if not isinstance(reading, dict):
                     raise ValueError("acquire() должен вернуть словарь показаний")
