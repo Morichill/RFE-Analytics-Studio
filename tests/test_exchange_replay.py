@@ -1,6 +1,7 @@
 from hashlib import sha256
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from tempfile import TemporaryDirectory
 from threading import Event
 import unittest
@@ -10,6 +11,7 @@ from studio.exchange_replay import ExchangeRecorder, Replay
 from studio.experiment import Recipe, Step, run_recipe
 from studio.flow import Retry
 from studio.model import Cancelled
+from studio.run_repeat import check_simulation_repeat
 from studio.simulation_tools import Fault
 from studio.simulator import Simulator
 
@@ -67,6 +69,18 @@ class ExchangeReplayTests(unittest.TestCase):
             self.assertEqual(replay.index, 0)
             replay.speed = 0
             self.assertEqual(list(backend.execute(scope, "measure", {"channel": 1}, Event()))[0].y, [7])
+
+    def test_archive_with_legacy_replay_snapshot_accepts_same_file_at_from_recorded_speed(self):
+        with TemporaryDirectory() as work:
+            path = Path(work) / "journal.jsonl"
+            original = {"model": "model", "profile": {}, "fault": None, "replay": {"source": "digest", "index": 2}}
+            path.write_text(json.dumps({"event": "start", "simulation": original}) + "\n", encoding="utf-8")
+            recipe = SimpleNamespace(repeat_of=work)
+            replay = {**original["replay"], "schema": 1, "speed": 1, "frames": 5}
+            check_simulation_repeat(recipe, {**original, "replay": replay})
+            for value in ({"speed": 2}, {"source": "different"}, {"index": 1}):
+                with self.assertRaises(ValueError):
+                    check_simulation_repeat(recipe, {**original, "replay": {**replay, **value}})
 
     def test_record_and_replay_retries_and_multiple_responses(self):
         recipe = Recipe("Exchange", 1, (

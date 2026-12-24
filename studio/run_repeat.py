@@ -79,7 +79,18 @@ def check_simulation_repeat(recipe, current):
     if not recipe.repeat_of:
         return
     expected = start_record(recipe.repeat_of).get("simulation")
+    if expected is not None and not isinstance(expected, dict):
+        raise ValueError("Некорректный снимок симулятора в исходном прогоне")
     if expected is not None and current is not None and expected.get("model") != current.get("model"):
         raise ValueError("Исходный прогон создан другой версией симулятора. Для нового прогона отвяжите сценарий от архива")
+    if expected is not None and current is not None:
+        old_replay, replay = expected.get("replay"), current.get("replay")
+        if (isinstance(old_replay, dict) and old_replay.keys() == {"source", "index"}
+                and replay and replay["schema"] == 1 and replay["speed"] == 1):
+            expected = {**expected, "replay": {**replay, **old_replay}}
+        old_fault = expected.get("fault")
+        if (isinstance(old_fault, dict) and "action" not in old_fault and "times" not in old_fault
+                and old_fault.get("kind") != "s100" and old_fault.get("mode") in {"timeout", "disconnect"}):
+            expected = {**expected, "fault": {**old_fault, "action": "", "times": 1}}
     if expected is not None and expected != current:
         raise ValueError("Профиль симуляции, искусственный отказ или позиция записи отличаются от исходного прогона")
