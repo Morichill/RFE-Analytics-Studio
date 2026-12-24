@@ -114,12 +114,14 @@ class AccessibilityTests(unittest.TestCase):
 
     def test_localized_windows_and_visa_codes_survive_reopen(self):
         window = self.studio(language="en")
-        terminal_error = OSError(0, "Указанное устройство не подключено.", None, 1167)
+        terminal_error = OSError("Указанное устройство не подключено.")
+        terminal_error.winerror = 1167
         wrapper = RuntimeError("Сбой открытия последовательного порта")
         wrapper.__cause__ = terminal_error
         details = describe_error(wrapper, "GW Instek", "COM3")
         self.assertEqual(details.code, "WIN32_1167")
-        serial_error = SerialException(f"ClearCommError failed ({terminal_error!r})")
+        # pySerial includes the Windows-specific repr in the message, even when the fixture runs on Linux.
+        serial_error = SerialException("ClearCommError failed (OSError(0, 'Указанное устройство не подключено.', None, 1167))")
         self.assertEqual(describe_error(serial_error, "GW Instek", "COM3").code, "WIN32_1167")
         self.assertEqual(describe_error(VisaIOError(StatusCode.error_timeout), "Rigol").code, "VI_ERROR_TMO")
         window.present_error(details, popup=False)
