@@ -65,14 +65,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python packaging/build_windows_setup.py $bundle $setup --makensis (Join-Path $pack 'nsis-3.11\Bin\makensis.exe')
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $zip = Join-Path $deliver "$stem-Offline"
-          python -c "import shutil,sys; shutil.make_archive(sys.argv[1], 'zip', sys.argv[2])" $zip $bundle
+          $zip = Join-Path $deliver "$stem-Offline.zip"
+          python -m studio.releases archive $bundle $zip
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-ChildItem -LiteralPath $deliver -File | ForEach-Object {
             "$((Get-FileHash -LiteralPath $_.FullName).Hash.ToLowerInvariant())  $($_.Name)"
           } | Set-Content -Encoding ascii -LiteralPath (Join-Path $deliver 'SHA256SUMS.txt')
           "RFE_SETUP=$setup" >> $env:GITHUB_ENV
-          "RFE_OFFLINE_ZIP=$zip.zip" >> $env:GITHUB_ENV
+          "RFE_OFFLINE_ZIP=$zip" >> $env:GITHUB_ENV
       - name: Install, update, launch, roll back and uninstall offline
         shell: pwsh
         run: |

@@ -4,10 +4,11 @@ import struct
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+from zipfile import ZipFile
 
 from studio.file_io import atomic_json
 from studio.project_format import MANIFEST
-from studio.releases import LAUNCHERS, build_id, check_update, install, inventory, read_pointer, rollback, verify_build
+from studio.releases import LAUNCHERS, archive_build, build_id, check_update, install, inventory, read_pointer, rollback, verify_build
 
 
 def bundle(root, version, architecture="win-amd64"):
@@ -34,6 +35,32 @@ def bundle(root, version, architecture="win-amd64"):
 
 
 class WindowsReleaseTests(unittest.TestCase):
+    def test_deterministic_zip_and_same_version_conflict(self):
+        from studio.file_io import file_digest
+
+        with TemporaryDirectory() as work, patch("studio.releases.native_platform", return_value="win-amd64"):
+            root = Path(work)
+            source = bundle(root / "source", "1.9.0")
+            install(source, root / "installed")
+            first = archive_build(source, root / "a.zip")
+            (source / "offline-components.json").touch()
+            second = archive_build(source, root / "b.zip")
+            self.assertEqual(file_digest(first), file_digest(second))
+            with ZipFile(second) as archive:
+                archive.extractall(root / "expanded")
+                self.assertEqual(archive.testzip(), None)
+            original = verify_build(root / "expanded")
+            self.assertEqual(check_update(root / "expanded", root / "installed")["change"], "same")
+
+            changed = source / "offline-components.json"
+            changed.write_text("changed build", encoding="utf-8")
+            original["files"][changed.name] = file_digest(changed)
+            original["build_id"] = build_id(original)
+            atomic_json(source / "release.json", original)
+            self.assertEqual(check_update(source, root / "installed")["change"], "conflict")
+            with self.assertRaisesRegex(ValueError, "с другим составом"):
+                install(source, root / "installed")
+
     def test_interruption_preserves_old_pointer_and_rollback_checks_project(self):
         with TemporaryDirectory() as work, patch("studio.releases.native_platform", return_value="win-amd64"):
             root = Path(work)

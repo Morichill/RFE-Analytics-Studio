@@ -1,6 +1,6 @@
 # RFE Analytics Studio Operator Guide
 
-Version 1.8.1. Each live or demo bench keeps its own connections, plans and measurements.
+Version 1.9.0. Each live or demo bench keeps its own connections, plans and measurements.
 
 ## Workbench
 
@@ -93,6 +93,26 @@ Restore project can restore selected datasets into the current archive or create
 Move archive relocates a completed long recording according to its minimum age and size. The pointer records the new location and retention date. If the storage is unavailable, Studio reports the expected location. Retry an interrupted switch with the same settings.
 
 Anonymize report previews the replacement categories and writes a separate copy. The export includes status and allowed numerical metrics. It omits free text, identifiers, figures and source links. Retention records the reason and date. An overdue date keeps the transfer restriction in effect. Public report copies include the retention status and date.
+
+## Qualification and commissioning
+
+In Release → View support, open the saved register, import a live scan report or run readback checks after scanning the bench. The register records checked operations, evidence and instruments still awaiting qualification. The commissioning report matches the Studio version, OS, architecture, device identity and address to the saved evidence.
+
+Check build shows its platform, channel, dependencies and build ID. Use `python -m studio.releases archive BUNDLE FILE.zip` to package a verified bundle. Identical bundle content produces the same ZIP in the same packaging environment. Check for updates flags a conflict when the version already installed has a different build ID.
+
+Trial migration checks recipes, resources, the project and an archived run or legacy TXT/CSV files. Save the report to a new file. It records missing adapters and resources, archive integrity and the target version.
+
+In Commissioning readiness, specify the critical instruments. The report lists each criterion, roadmap coverage, changes in this version and open limitations. Rescan and regenerate the report if a critical instrument goes offline. Press F1 for help on the active screen. Select the maintenance role to see diagnostics and commissioning guidance. The guide revision appears below the role selector.
+
+## Research methods
+
+Open Methods, define a profile and review the generated recipe. Enable `drift_percent` to repeat the first voltage at the end of an electro-optical series and compare peak intensity at the same setpoint. Each spectrum records the setpoint, the measured voltage and the related step.
+
+For impedance under illumination, specify the source channel, minimum S-100 intensity, settling delay and frequency range. Select `gw` for the LCR-76100 in INT mode or `e7` for an E7-28 segmented sweep. Studio checks illumination before and after the sweep. The simulator generates the virtual sample spectrum so you can test the threshold. Qualify the complete instrument setup before a live run.
+
+For a supply transient, choose a Rigol DS1202Z-E channel, trigger threshold and `POS` or `NEG` slope. The OWON output must be off at the start. The waveform uses the scope trigger as the time origin. Studio records the end of the switching command separately using the host clock.
+
+For a sample series, enter the measurement order and operator. Confirm repeated sample codes. Archived results retain the position in the series and the repeat number per sample. To compare methods, choose frequency traces in Results, select the cycles, specify a frequency tolerance and choose a metric. The saved JSON includes both steps' settings, their revisions and the matching results.
 
 ## Command line
 

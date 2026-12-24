@@ -13,7 +13,7 @@ import struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from zipfile import ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 from .file_io import atomic_json, file_digest
 from .project_format import MANIFEST, SUPPORTED_SCHEMAS
@@ -22,7 +22,7 @@ from .resource_lock import ResourceBusy, resource_lease
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD_MANIFEST = "release.json"
-VERSION = "1.8.1"
+VERSION = "1.9.0"
 WINDOWS_TARGETS = {"win-amd64": "x86_64-pc-windows-msvc", "win-arm64": "aarch64-pc-windows-msvc"}
 WINDOWS_MACHINES = {0x8664: "win-amd64", 0xAA64: "win-arm64"}
 BUILD_PATTERN = r"[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9.]+)?"
@@ -129,6 +129,8 @@ def verify_build(path, copy_safe=False, check_host=True):
     if not isinstance(data, dict) or type(data.get("schema")) is not int or data["schema"] not in (1, 2):
         raise ValueError("Неизвестный формат комплекта")
     read_version(data.get("version"))
+    if "channel" in data and data["channel"] not in {"preview", "stable"}:
+        raise ValueError("Неизвестный канал комплекта")
     if data.get("build_id") != build_id(data):
         raise ValueError("Манифест сборки изменён")
     target = data.get("platform")
@@ -207,8 +209,13 @@ def build(output, runtime_archive, wheelhouse=None, build_version=VERSION, chann
         dependencies = [uv, "--no-config", "pip", "install", "--only-binary", ":all:", "--target",
                         str(target / "packages"), "--python-platform", WINDOWS_TARGETS[target_platform],
                         "--python-version", python_minor, "-r", str(ROOT / "requirements.txt")]
+        wheel_inputs = {}
         if wheelhouse:
-            dependencies.extend(("--no-index", "--offline", "--find-links", str(Path(wheelhouse).resolve())))
+            wheelhouse = Path(wheelhouse).resolve()
+            wheel_inputs = {wheel.name: file_digest(wheel) for wheel in sorted(wheelhouse.glob("*.whl"))}
+            if not wheel_inputs:
+                raise ValueError("Папка локальных зависимостей не содержит пакетов wheel")
+            dependencies.extend(("--no-index", "--offline", "--find-links", str(wheelhouse)))
         subprocess.run(dependencies, check=True)
         if pe_platform(target / "packages/PySide6/Qt6Core.dll") != target_platform:
             raise ValueError("Архитектура Qt отличается от среды Python")
@@ -219,13 +226,44 @@ def build(output, runtime_archive, wheelhouse=None, build_version=VERSION, chann
         packages = {row.metadata["Name"]: row.version for row in distributions(path=[str(target / "packages")])}
         data = {"schema": 2, "version": build_version, "channel": channel, "platform": target_platform,
                 "project_schema": list(SUPPORTED_SCHEMAS), "runtime_sha256": file_digest(runtime_archive),
-                "python": python_minor, "drivers": COMPONENTS, "packages": packages}
+                "python": python_minor, "drivers": COMPONENTS, "packages": dict(sorted(packages.items())),
+                "wheel_inputs": wheel_inputs}
         atomic_json(target / "offline-components.json", {**data, "offline": True})
         data["files"] = {name: file_digest(path) for name, path in inventory(target)}
         data["build_id"] = build_id(data)
         atomic_json(target / BUILD_MANIFEST, data)
         verify_build(target, copy_safe=True, check_host=False)
         target.rename(output)
+    return output
+
+
+def archive_build(bundle, output):
+    root, output = Path(bundle).resolve(), Path(output).resolve()
+    if output.is_relative_to(root) or output.exists():
+        raise ValueError("Выберите новый ZIP вне папки проверяемого комплекта")
+    data = verify_build(root, copy_safe=True, check_host=False)
+    manifest = (root / BUILD_MANIFEST).read_bytes()
+    if json.loads(manifest.decode("utf-8-sig")) != data:
+        raise ValueError("Манифест изменился при упаковке")
+    with TemporaryDirectory(prefix=".rfe-zip-", dir=output.parent) as temp:
+        staged = Path(temp) / "bundle.zip"
+        with ZipFile(staged, "w") as archive:
+            for name in sorted((*data["files"], BUILD_MANIFEST)):
+                entry = ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+                entry.create_system = 3
+                entry.external_attr = 0o100644 << 16
+                entry.compress_type = ZIP_DEFLATED
+                if name == BUILD_MANIFEST:
+                    archive.writestr(entry, manifest)
+                    continue
+                digest = sha256()
+                with archive.open(entry, "w", force_zip64=True) as target, (root / name).open("rb") as source:
+                    for block in iter(lambda: source.read(1024 * 1024), b""):
+                        digest.update(block)
+                        target.write(block)
+                if digest.hexdigest() != data["files"][name]:
+                    raise ValueError(f"{name} · файл изменился при упаковке")
+        staged.rename(output)
     return output
 
 
@@ -281,9 +319,11 @@ def check_update(source, location, project=None):
     data = verify_build(source, copy_safe=True)
     project_status(location, current, project, data)
     old = current.get("version")
-    change = ("new" if old is None else "same" if old == data["version"] else
+    change = ("new" if old is None else
+              ("same" if current.get("build_id") == data["build_id"] else "conflict") if old == data["version"] else
               "update" if version_order(data["version"]) > version_order(old) else "older")
     return {"current": old, "available": data["version"], "change": change, "platform": data["platform"],
+            "current_build_id": current.get("build_id"), "build_id": data["build_id"], "channel": data.get("channel"),
             "project_schema": data["project_schema"], "packages": data.get("packages", {}),
             "drivers": data.get("drivers", {})}
 
@@ -405,6 +445,9 @@ def main(argv=None):
     verify = sub.add_parser("verify")
     verify.add_argument("bundle", type=Path)
     verify.add_argument("--cross", action="store_true")
+    pack = sub.add_parser("archive")
+    pack.add_argument("bundle", type=Path)
+    pack.add_argument("output", type=Path)
     for action in ("install", "rollback", "check-update"):
         command = sub.add_parser(action)
         if action != "rollback":
@@ -418,6 +461,8 @@ def main(argv=None):
         elif args.action == "verify":
             data = verify_build(args.bundle, copy_safe=True, check_host=not args.cross)
             result = {key: value for key, value in data.items() if key != "files"}
+        elif args.action == "archive":
+            result = archive_build(args.bundle, args.output)
         elif args.action == "install":
             result = install(args.bundle, args.location, args.project)
         elif args.action == "check-update":

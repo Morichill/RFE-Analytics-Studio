@@ -30,7 +30,8 @@ trap 'rm -rf -- "$stage"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 cp -R "$source/studio" "$source/examples" "$stage/"
-cp "$script/Run Studio.pyw" "$source/requirements.txt" "$source/OPERATOR.md" "$source/OPERATOR.en.md" "$stage/"
+cp "$script/Run Studio.pyw" "$source/requirements.txt" "$source/OPERATOR.md" "$source/OPERATOR.en.md" \
+    "$source/ROADMAP-1000.md" "$stage/"
 "$python" -m venv "$stage/.venv"
 "$stage/.venv/bin/python" -m pip --disable-pip-version-check install --only-binary=:all: -r "$stage/requirements.txt"
 mv -T -- "$stage" "$target"
