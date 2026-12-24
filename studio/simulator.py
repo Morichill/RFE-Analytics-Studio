@@ -18,9 +18,11 @@ class Simulator:
     def __init__(self, delay_scale=1.0, profile=None, fault=None, replay=None):
         self.delay_scale = delay_scale
         self.profile = profile or next(iter(PROFILES.values()))
-        self.fault = fault
+        if fault is not None and replay is not None:
+            raise ValueError("Выберите либо имитацию отказа, либо повтор обмена")
+        self.fault = fault.normalized() if fault is not None else None
         self.replay = replay
-        self.calls = {}
+        self.fault_calls = 0
         self.lock = Lock()
         self.output = [False] * 3
         self.volts = [0.0] * 3
@@ -47,24 +49,24 @@ class Simulator:
             profile = asdict(self.profile)
             profile["spectrum_peaks"] = [list(peak) for peak in self.profile.spectrum_peaks]
             return {"model": MODEL_ID, "profile": profile,
-                    "fault": {**asdict(self.fault), "already_called": self.calls.get(self.fault.kind, 0)}
+                    "fault": {**asdict(self.fault), "already_called": self.fault_calls}
                     if self.fault else None,
                     "replay": {"source": self.replay.source, "index": self.replay.index} if self.replay else None}
 
     def execute(self, device, action, args, cancel, register_output=None):
-        with self.lock:
-            self.calls[device.kind] = operation = self.calls.get(device.kind, 0) + 1
-            if self.replay:
-                yield from self.replay.execute(device, action, args, cancel)
-                return
-        if self.fault and self.fault.kind == device.kind and self.fault.after == operation:
-            pause(cancel, self.fault.seconds)
-            if self.fault.mode == "disconnect":
-                raise OSError("Искусственный отказ · соединение разорвано")
-            if self.fault.mode == "timeout":
-                raise TimeoutError("Искусственный отказ · ожидание истекло")
-            yield Result({"Статус": "Перегрузка", "Источник симуляции": "Искусственный отказ"})
+        if device.transport != "demo" and (self.fault is not None or self.replay is not None):
+            raise ValueError("Симулятор принимает только виртуальные приборы")
+        pause(cancel)
+        if self.replay:
+            yield from self.replay.execute(device, action, args, cancel)
             return
+        fault = self.fault
+        if fault and device.kind == fault.kind and (not fault.action or fault.action == action):
+            with self.lock:
+                self.fault_calls += 1
+                occurrence = self.fault_calls
+            if fault.after <= occurrence < fault.after + fault.times:
+                fault.fail(device, action, occurrence, cancel)
         for result in self.generate(device, action, args, cancel, register_output):
             result.values["Источник симуляции"] = self.profile.name
             result.values["Модель симуляции"] = MODEL_ID
@@ -127,7 +129,7 @@ class Simulator:
             if action == "auto_exposure":
                 if args["sync"] != "ПК":
                     raise ValueError("Подбор экспозиции требует запуск от ПК")
-                yield pick_exposure(lambda exposure: next(self.execute(
+                yield pick_exposure(lambda exposure: next(self.generate(
                     device, "capture", {**args, "exposure_ms": exposure, "subtract": "Выкл", "roi": "", "averages": 1}, cancel)),
                     args["exposure_min"], args["exposure_max"], args["peak_target"], args["noise_floor"])
                 return

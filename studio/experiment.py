@@ -839,7 +839,7 @@ def run_recipe(recipe, devices, instruments, directory, cancel, events, stand=No
                         if timer:
                             timers[key] = timer
 
-                    def acquire():
+                    def acquire_exchange():
                         if parallel_read:
                             if parallel_read[2] is not None:
                                 raise parallel_read[2]
@@ -855,6 +855,14 @@ def run_recipe(recipe, devices, instruments, directory, cancel, events, stand=No
                                 return
                             timings.add("exchange", monotonic() - began)
                             yield acquired
+
+                    def acquire():
+                        try:
+                            yield from acquire_exchange()
+                        except Exception as error:
+                            if issue := getattr(error, "simulation_event", None):
+                                flow_event("simulation_issue", {"step": index, **issue})
+                            raise
 
                     for measurement, result in enumerate(step_results(step, acquire, cancel, flow_event, index), 1):
                         _, now = (parallel_read[1][measurement - 1][1:] if parallel_read else clock.mark())

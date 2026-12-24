@@ -68,6 +68,14 @@ def identify(error):
 
 def describe_error(error, operation, resource="", detail=None):
     code, kind = identify(error)
+    if issue := getattr(error, "simulation_event", None):
+        source = issue["source"]
+        if source == "fault":
+            return ErrorDetails(code, "Искусственный отказ", str(error) if detail is None else detail,
+                                "Проверьте условия имитации отказа перед повтором.", operation, resource)
+        if source == "replay":
+            return ErrorDetails(code, "Повтор записанного обмена", str(error) if detail is None else detail,
+                                "Сверьте операцию и её параметры с текущим кадром записи.", operation, resource)
     if resource.startswith(("COM", "USB", "TCPIP", "ASRL")) and code in {"WIN32_2", "WIN32_3"}:
         kind = "disconnected"
     title, action = REMEDIES[kind]

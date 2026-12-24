@@ -238,6 +238,9 @@ def run_recording(recipe, plan, devices, backend, root, cancel, events, stand, r
         state, detail = "cancelled", str(error)
     except Exception as error:
         state, detail = "failed", str(error)
+        if issue := getattr(error, "simulation_event", None):
+            manifest["simulation_issue"] = issue
+            events("simulation_issue", (index, {"step": step_index, **issue}))
         manifest["error"] = asdict(describe_error(error, operation, resource))
         events("failure_details", manifest["error"])
     finally:

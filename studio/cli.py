@@ -26,7 +26,7 @@ from .model import Cancelled, pause
 from .projects import MANIFEST, load_project, project_root_for
 from .recovery import DiskGuard
 from .simulator import Simulator
-from .simulation_tools import VirtualSample
+from .simulation_tools import Fault, VirtualSample
 from .stands import Stand, StandStore
 
 
@@ -159,6 +159,7 @@ def parser():
         mode.add_argument("--demo", action="store_true", help="Использовать виртуальные приборы")
         sub.add_argument("--params", type=Path, help="Файл JSON с параметрами запуска")
         sub.add_argument("--sample-profile", type=Path, help="JSON виртуального образца для режима --demo")
+        sub.add_argument("--fault", type=Path, help="JSON искусственного отказа для режима --demo")
         sub.add_argument("--set", dest="assignments", metavar="NAME=VALUE", action="append", default=[],
                          help="Переопределить значение из плана или файла --params")
         sub.add_argument("--format", choices=FORMATS, default="json")
@@ -331,6 +332,8 @@ class Scenario:
         except ValueError as error:
             raise CliError("override_conflict", str(error)) from error
         validate_resources(recipe)
+        if args.fault and not args.demo:
+            raise CliError("fault_requires_demo", "Искусственный отказ доступен только с --demo")
         if args.sample_profile and not args.demo:
             raise CliError("sample_requires_demo", "Виртуальный образец применяется только с --demo")
         changes = changing_steps(recipe)
@@ -357,7 +360,11 @@ class Scenario:
                 profile = VirtualSample.load(path) if path and (args.sample_profile or path.is_file()) else None
             except (OSError, ValueError) as error:
                 raise CliError("sample_invalid", str(error), path=str(path)) from error
-            backend = Simulator(delay_scale=0, profile=profile)
+            try:
+                fault = Fault.load(args.fault) if args.fault else None
+            except (OSError, ValueError) as error:
+                raise CliError("fault_invalid", str(error), path=str(args.fault)) from error
+            backend = Simulator(delay_scale=0, profile=profile, fault=fault)
             self.devices, _ = backend.discover(())
         elif args.stand:
             try:
@@ -411,6 +418,9 @@ class Scenario:
             self.emit.progress(event, data=data, cycle=cycle, step=step)
         elif event == "failure_details":
             self.failure = data
+        elif event == "simulation_issue":
+            cycle, detail = data
+            self.emit.progress(event, cycle=cycle, **detail)
 
     def result(self, stack):
         recipe, backend, directory, stand, summary = self.prepare(stack)

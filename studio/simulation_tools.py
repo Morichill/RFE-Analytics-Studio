@@ -4,7 +4,7 @@ from math import isfinite, sqrt, tau
 from pathlib import Path
 
 from .datasets import atomic_json, file_digest
-from .model import Result, pause
+from .model import ACTIONS, Result, pause
 from .quantities import parse_setting
 
 
@@ -111,13 +111,48 @@ class Fault:
     after: int
     mode: str
     seconds: float = 0.0
+    action: str = ""
+    times: int = 1
 
     def normalized(self):
         if self.kind not in {"e7", "gw", "owon", "s100", "rigol"} or self.mode not in {
             "disconnect", "overload", "timeout"
-        } or type(self.after) is not int or self.after < 1 or not 0 <= self.seconds <= 60:
-            raise ValueError("Укажите прибор, порядковый номер операции и тип отказа")
+        } or (type(self.after) is not int or not 1 <= self.after <= 20_000
+              or type(self.seconds) not in (int, float) or not 0 <= self.seconds <= 60
+              or type(self.times) is not int or not 1 <= self.times <= 100
+              or not isinstance(self.action, str) or self.action and self.action not in ACTIONS[self.kind]):
+            raise ValueError("Укажите существующую операцию, номер до 20 000, до 100 повторов и задержку до 60 с")
         return self
+
+    @classmethod
+    def load(cls, path):
+        data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+        if not isinstance(data, dict) or type(data.get("schema")) is not int or data["schema"] != 1:
+            raise ValueError("Требуется описание отказа версии 1")
+        try:
+            return cls(**{key: value for key, value in data.items() if key != "schema"}).normalized()
+        except TypeError as error:
+            raise ValueError("Неизвестные или отсутствующие поля отказа") from error
+
+    def fail(self, device, action, occurrence, cancel):
+        pause(cancel, self.seconds)
+        error = fault_error(self.mode)
+        error.simulation_event = {"source": "fault", "mode": self.mode, "kind": device.kind,
+                                  "address": device.address, "action": action, "occurrence": occurrence,
+                                  "seconds": self.seconds}
+        raise error
+
+
+FAULT_ERRORS = {
+    "disconnect": (ConnectionError, "соединение разорвано"),
+    "overload": (RuntimeError, "перегрузка виртуального входа"),
+    "timeout": (TimeoutError, "время ожидания истекло"),
+}
+
+
+def fault_error(mode, detail=None):
+    kind, message = FAULT_ERRORS.get(mode, (RuntimeError, "операция завершилась ошибкой"))
+    return kind(detail if detail is not None else f"Искусственный отказ · {message}")
 
 
 class Replay:

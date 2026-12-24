@@ -737,6 +737,7 @@ class Studio(QMainWindow):
         simulation = self.menuBar().addMenu("Симуляция")
         for title, action in (("Выбрать виртуальный образец…", self.choose_virtual_sample),
                               ("Внести отказ…", self.inject_fault), ("Открыть запись обмена…", self.open_replay),
+                              ("Отключить отказ или повтор", self.reset_simulation_source),
                               ("Учебный сеанс…", self.tutorial)):
             simulation.addAction(title).triggered.connect(action)
         support = self.menuBar().addMenu("Диагностика")
@@ -1181,21 +1182,34 @@ class Studio(QMainWindow):
             self.status.setText(f"{tr('Виртуальный образец')} · {dialog.selected.name}")
 
     def inject_fault(self):
-        from .simulation_tools import Fault
         if not self.simulation_available():
             return
-        raw, accepted = QInputDialog.getText(self, "Искусственный отказ",
-                                             "Прибор, номер операции, disconnect/overload/timeout и задержка в секундах",
-                                             text="rigol 2 timeout 1")
-        if accepted:
-            try:
-                kind, index, mode, seconds = raw.split()
-                fault = Fault(kind, int(index), mode, float(seconds)).normalized()
-            except ValueError as error:
-                QMessageBox.warning(self, "Симуляция", str(error))
-                return
+        from .fault_dialog import FAULT_CAPTIONS, FaultDialog
+        dialog = FaultDialog(self, self.simulation.fault)
+        if dialog.exec():
+            fault = dialog.fault()
             self.simulation = Simulator(profile=self.simulation.profile, fault=fault)
-            self.status.setText(f"Искусственный отказ · {kind} · операция {index}")
+            self.preview_on_scan = False
+            self.update_simulation_mode()
+            self.status.setText(f"{tr('Искусственный отказ')} · {tr(NAMES[fault.kind])} · "
+                                f"{tr(FAULT_CAPTIONS[fault.mode])} · {fault.after} × {fault.times}")
+
+    def reset_simulation_source(self):
+        if self.simulation_available():
+            self.simulation = Simulator(profile=self.simulation.profile)
+            self.update_simulation_mode()
+            self.status.setText("Источник данных · виртуальный образец")
+
+    def update_simulation_mode(self):
+        if not self.demo:
+            title = "РЕАЛЬНЫЕ ПРИБОРЫ"
+        elif self.simulation.replay:
+            title = "ПОВТОР ОБМЕНА"
+        elif self.simulation.fault:
+            title = "ДЕМО · ОТКАЗ"
+        else:
+            title = "ДЕМОНСТРАЦИЯ"
+        self.mode.setText(f"●  {tr(title)}")
 
     def open_replay(self):
         from .simulation_tools import Replay
@@ -1414,7 +1428,7 @@ class Studio(QMainWindow):
             self.device_count.setText(f"Видны по USB: {len(usb)}  ·  Протокол подтверждён: {count}")
         else:
             self.device_count.setText(f"Обнаружено приборов: {count}" if count else "Приборы не обнаружены")
-        self.mode.setText("●  ДЕМОНСТРАЦИЯ" if self.demo else "●  РЕАЛЬНЫЕ ПРИБОРЫ")
+        self.update_simulation_mode()
         self.mode.setStyleSheet("color: #ffbd73;" if self.demo else "")
         for kind, panel in self.panels.items():
             panel.set_devices(devices)
@@ -1489,7 +1503,7 @@ class Studio(QMainWindow):
         if self.busy:
             return
         self.demo = not self.demo
-        self.preview_on_scan = self.demo
+        self.preview_on_scan = self.demo and not (self.simulation.fault or self.simulation.replay)
         self.toggle.setText("Реальные приборы" if self.demo else "Демо-режим")
         self.records.clear()
         self.snapshot_records.clear()
@@ -3043,6 +3057,10 @@ class Studio(QMainWindow):
     def on_event(self, event, data):
         if event == "failure_details":
             self.job_failure = ErrorDetails(**data)
+        elif event == "simulation_issue":
+            cycle, issue = data
+            self.log.appendPlainText(f"{tr('Событие симуляции')} · {cycle}:{issue['step']} · "
+                                     f"{issue['source']} · {issue.get('mode', issue.get('code', ''))}")
         elif event == "directory":
             self.last_directory = data
             self.log.appendPlainText(f"Каталог  {data}")
