@@ -117,7 +117,9 @@
 - [Rigol DS1000Z-E Programming Guide](https://www.manualshelf.com/manual/rigol/ds1202z-e/1-instructions-english.html)
 - [Rigol DS1000 / DS1000CA Programming Guide](https://beyondmeasure.rigoltech.com/acton/attachment/1579/f-003e/0/-/-/-/-/file.pdf)
 
-Проверки протокольных форматов и сценария можно запустить командой `.studio-env\Scripts\python.exe -m unittest discover -s tests -v`. Снимок подключённых USB-устройств сохранён в [отчёте диагностики](verification/connections-current.json).
+Проверки протокольных форматов и сценария можно запустить командой `.studio-env\Scripts\python.exe -m unittest discover -s tests -v`. SDK производителя, реальные измерения, отчёты диагностики и переносимые сборки хранятся локально. Автотесты используют синтетические данные.
+
+Для внешних приборов доступен [SDK адаптеров Studio](examples/sdk/README.md) с манифестом и учебными модулями API 1 и 2.
 ## Возможности текущей сборки
 
 В версии **1.0.0** язык выбирается в меню «Интерфейс → Язык интерфейса» и применяется при следующем запуске. Для разового запуска можно передать `--language en` или `--language ru`. Формат чисел и дат настраивается отдельно.

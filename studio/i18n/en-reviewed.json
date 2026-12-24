@@ -1,5 +1,12 @@
 {
   "Рабочий стол": "Workbench",
+  "Матрица функций": "Capability matrix",
+  "Настроить адаптер": "Configure adapter",
+  "Проверить закрытие адаптера": "Check adapter shutdown",
+  "Перезапустить адаптер": "Restart adapter",
+  "Остановить адаптер": "Stop adapter",
+  "Прошивка не указана": "Firmware unspecified",
+  "Повторить последнюю операцию в новом процессе?": "Repeat the last operation in a new process?",
   "Просмотреть миграцию…": "Preview migration…",
   "Пустой проект": "Blank project",
   "Электрические измерения · OWON, GW Instek и Rigol": "Electrical measurements · OWON, GW Instek and Rigol",
