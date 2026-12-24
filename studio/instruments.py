@@ -599,10 +599,27 @@ def gw_action(scpi, action, args, cancel, identity=""):
     return Result({**values, "Ответ": response})
 
 
+def rigol_auto_setup(scpi, channel, command):
+    if scpi.query(":SYST:AUT?").strip().upper() not in {"1", "+1", "ON"}:
+        raise ValueError("Rigol · функция AUTO отключена на приборе")
+    scpi.write(command)
+    if scpi.query("*OPC?").strip() not in {"1", "+1"}:
+        raise ValueError("Rigol · завершение автонастройки не подтверждено")
+    gain = reading(scpi.query(f":CHAN{channel}:SCAL?"))
+    timebase = reading(scpi.query(":TIM:MAIN:SCAL?"))
+    if min(gain, timebase) <= 0:
+        raise ValueError("Rigol · прибор вернул неверную шкалу")
+    return Result({"Канал": channel, "В/дел": gain, "с/дел": timebase})
+
+
 def rigol_action(scpi, identity, action, args, cancel=None):
     model = scope_model(identity)
     z_series, ca_series = model == "DS1202Z-E", model == "DS1202CA"
     channel = f"CHAN{args.get('channel', 1)}"
+    if action == "auto_setup":
+        if not z_series:
+            raise ValueError("Автонастройка доступна для DS1202Z-E")
+        return rigol_auto_setup(scpi, args["channel"], ":AUToscale")
     if action == "profile":
         return Result({"Модель": model, "Идентификатор": identity, "Формат кадра": "Время и напряжение" if z_series else "Коды АЦП",
                        "Два канала и RAW": "Поддерживаются" if z_series else "Профиль CA"})
@@ -745,6 +762,11 @@ def scpi_action(scpi, device, action, args):
         if args["channel"] > profile.channels:
             raise ValueError(f"{profile.model} · доступно каналов: {profile.channels}")
         return rigol_z_trace(scpi, args["channel"], stop=None if profile.dialect == "rigol_dho" else 1200)
+    if action == "auto_setup":
+        if profile.dialect not in {"rigol", "rigol_dho"} or args["channel"] > profile.channels:
+            raise ValueError("Для выбранного осциллографа или канала автонастройка недоступна")
+        command = ":AUToset" if profile.dialect == "rigol_dho" else ":AUToscale"
+        return rigol_auto_setup(scpi, args["channel"], command)
     if action == "configure":
         values, units = generator_commands(profile, args, scpi.query, scpi.write)
         return Result(values, units)

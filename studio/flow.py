@@ -24,12 +24,16 @@ class Threshold:
             raise ValueError("Укажите оператор и конечное числовое значение порога")
         return replace(self, parameter=source.parameter, unit=source.unit)
 
-    def matches(self, values, units):
+    def reading(self, values, units):
         value = values.get(self.parameter)
         if type(value) not in (int, float) or not isfinite(value):
             raise ValueError(f"«{self.parameter}» не содержит числового значения")
         if units.get(self.parameter, "") != self.unit:
             raise ValueError(f"«{self.parameter}» · требуется единица «{self.unit or 'без единицы'}»")
+        return value
+
+    def matches(self, values, units):
+        value = self.reading(values, units)
         return COMPARISONS[self.comparison](value, self.value), value
 
 
@@ -53,6 +57,7 @@ class Monitor:
     interval: float = 0.3
     timeout: float = 15
     confirmations: int = 1
+    mode: str = "threshold"
 
     @classmethod
     def from_data(cls, data):
@@ -63,7 +68,12 @@ class Monitor:
                 or not 0.05 <= self.interval <= self.timeout <= 3600
                 or type(self.confirmations) is not int or not 1 <= self.confirmations <= 100):
             raise ValueError("Укажите интервал от 0,05 с, тайм-аут до 3600 с и от 1 до 100 совпадений")
-        return replace(self, condition=self.condition.normalized())
+        condition = self.condition.normalized()
+        if self.mode not in {"threshold", "stable"}:
+            raise ValueError("Неизвестный ждущий режим")
+        if self.mode == "stable" and (condition.value < 0 or self.confirmations < 2):
+            raise ValueError("Для стабилизации задайте неотрицательный разброс и минимум два отсчёта")
+        return replace(self, condition=condition)
 
 
 @dataclass(frozen=True)

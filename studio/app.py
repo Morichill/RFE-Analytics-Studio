@@ -2142,7 +2142,8 @@ class Studio(QMainWindow):
         self.table.setAcceptDrops(enabled)
         for panel in self.panels.values():
             panel.run_button.setEnabled(enabled and bool(panel.devices))
-            for control in (panel.parameters, panel.target, panel.action, panel.add_button, panel.live):
+            for control in (panel.parameters, panel.target, panel.action, panel.add_button, panel.live,
+                            panel.auto_range, panel.wait_settings, panel.apply_exposure, panel.trigger_wait):
                 control.setEnabled(enabled)
 
     def stop_job(self, *, reason="Остановлено оператором"):
@@ -2341,7 +2342,7 @@ class Studio(QMainWindow):
         if step.calculations:
             fields.append("Расчёт: " + ", ".join(item.name for item in step.calculations))
         if step.monitor:
-            fields.append("До порога")
+            fields.append("До стабилизации" if step.monitor.mode == "stable" else "До порога")
         if step.retry:
             fields.append(f"Попыток: {step.retry.attempts}")
         target = f"Роль · {step.target[5:]}" if step.target.startswith("role:") else step.target or "Автовыбор"
@@ -2569,11 +2570,11 @@ class Studio(QMainWindow):
             panel = self.panels[kind]
             step = panel.get_step()
             if len(panel.devices) < 2:
-                step = Step(step.kind, step.action, step.args)
+                step = replace(step, target="")
             else:
                 selected = step.bind(self.devices)
                 if selected.stable_id:
-                    step = Step(step.kind, step.action, step.args, selected.stable_id)
+                    step = replace(step, target=selected.stable_id)
         except ValueError as error:
             QMessageBox.warning(self, "Настройки прибора", str(error))
             return
@@ -3206,7 +3207,9 @@ class Studio(QMainWindow):
         if any(step.kind == "e7" and step.action == "bias" for step in steps):
             messages.append("Е7-28 · изменение постоянного смещения")
         for step in steps:
-            if step.kind == "dmm" and step.action == "measure":
+            if step.action == "auto_setup":
+                messages.append(tr("Осциллограф · изменение шкал и триггера"))
+            elif step.kind == "dmm" and step.action == "measure":
                 messages.append(f"{tr('Мультиметр · переключение режима')} {step.args['mode']}")
             elif "request" in step.args and step.args["request"].upper() != "*IDN?":
                 messages.append(f"SCPI · {step.args['request']}")
@@ -3228,6 +3231,8 @@ class Studio(QMainWindow):
         ) == QMessageBox.StandardButton.Yes
 
     def run_manual(self, kind):
+        from .experiment import step_results
+
         if self.busy:
             return
         panel = self.panels[kind]
@@ -3260,9 +3265,14 @@ class Studio(QMainWindow):
 
         def measure():
             count = 0
+
+            def acquire():
+                return backend.execute(device, step.action, step.args, self.cancel,
+                                       lambda channel: self.manual_power.own_output((device, channel)))
+
             while True:
-                for result in backend.execute(device, step.action, step.args, self.cancel,
-                                              lambda channel: self.manual_power.own_output((device, channel))):
+                for result in step_results(step, acquire, self.cancel,
+                                           lambda event, data: self.signals.event.emit(event, (1, data)), 1):
                     count += 1
                     context = (timestamp(), 1, 1, NAMES[kind], device.address, step.label, count)
                     self.signals.event.emit("manual_result", (kind, step.action, count, context, result))
@@ -3794,12 +3804,15 @@ class Studio(QMainWindow):
                 text = f"Блок со строки {detail['block']} · повтор {detail['iteration']}"
             elif event == "monitor":
                 text = f"Шаг {detail['step']} · {detail['elapsed_s']:g} с · значение {detail['value']:g}"
+                if detail.get("mode") == "stable":
+                    text += f" · {tr('Разброс')} {detail['spread']:g} · {tr('Отсчётов подряд')} {detail['matched']}"
+                self.status.setText(text)
             else:
                 text = f"Шаг {detail['step']} · попытка {detail['attempt']} · {detail.get('error', 'получен ответ')}"
             self.log.appendPlainText(f"Цикл {cycle} · {text}")
         elif event == "result":
             kind, action, measurement, result, address, time = data
-            self.panels[kind].update_result(action, measurement, result)
+            self.panels[kind].update_result(action, measurement, result, address)
             self.bench.show_result(kind, result, address, time)
             if measurement == 1:
                 self.log.appendPlainText("    " + "   ·   ".join(
@@ -3818,7 +3831,7 @@ class Studio(QMainWindow):
             else:
                 self.records[kind].append((context, result))
             panel = self.panels[kind]
-            panel.update_result(action, measurement, result)
+            panel.update_result(action, measurement, result, context[4])
             panel.export_button.setEnabled(True)
             self.bench.show_result(kind, result, context[4], context[0])
 

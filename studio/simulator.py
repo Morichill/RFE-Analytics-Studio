@@ -3,11 +3,11 @@ from math import atan2, cos, degrees, exp, sin, tau
 from threading import Lock
 
 from .instruments import gw_sweep, impedance_result, owon_panel, sweep_frequencies
-from .e7_status import E7Frame, E7_STATUS_UNITS, segment_frequencies
+from .e7_status import E7Frame, E7_STATUS_UNITS, RANGES, segment_frequencies
 from .gw_lcr import decoded_reading
 from .gw_load import LoadConditions, UNITS as LOAD_UNITS, parse_pair, process_load
 from .scope_tools import waveform_metrics
-from .scpi_profiles import DEMO_IDENTITIES, DMM_MODES, WAVEFORMS, scpi_profile
+from .scpi_profiles import DEMO_IDENTITIES, DMM_MODES, WAVEFORMS, measurements as scpi_measurements, scpi_profile
 from .services import record_exchange
 from .model import Device, NAMES, Result, pause
 from .power import active_limits, check_setpoint
@@ -30,6 +30,8 @@ class Simulator:
         self.volts = [0.0] * 3
         self.amps = [0.01] * 3
         self.frequency = 1000
+        self.e7_range = 3
+        self.e7_auto_range = False
         self.bias = 0.0
         self.gw_frequency = 1000.0
         self.gw_level = 1.0
@@ -107,6 +109,16 @@ class Simulator:
     def generate(self, device, action, args, cancel, register_output=None):
         pause(cancel, 0.12 * self.delay_scale)
         kind = device.kind
+        if kind in {"rigol", "scope"} and action == "auto_setup":
+            selected = args["channel"]
+            if kind == "scope":
+                profile = scpi_profile(device.identity)
+                if profile.dialect not in {"rigol", "rigol_dho"} or selected > profile.channels:
+                    raise ValueError("Для выбранного осциллографа или канала автонастройка недоступна")
+            self.scope_volts = max(0.001, abs(self.profile.signal_peak_v) / 3)
+            self.scope_time = 1 / max(1, self.profile.signal_hz) / 2
+            yield Result({"Канал": selected, "В/дел": self.scope_volts, "с/дел": self.scope_time})
+            return
         if kind in DEMO_IDENTITIES:
             yield self.extra_scpi(device, action, args)
             return
@@ -118,9 +130,15 @@ class Simulator:
                 return
             if action == "status":
                 z = self.profile.impedance(self.frequency)
-                frame = E7Frame(self.frequency, abs(z), atan2(z.imag, z.real), self.bias, 0x81, 0, 1, 3)
+                frame = E7Frame(self.frequency, abs(z), atan2(z.imag, z.real), self.bias,
+                                0x80 | self.e7_auto_range, 0, 1, self.e7_range)
                 yield Result({"Статус": "Готово", **frame.values()}, E7_STATUS_UNITS)
                 return
+            range_setting = args.get("range", "Текущий")
+            if range_setting != "Текущий":
+                self.e7_auto_range = range_setting == "Авто"
+                if not self.e7_auto_range:
+                    self.e7_range = RANGES.index(range_setting)
             frequencies = (segment_frequencies(args["segments"]) if action == "segments"
                            else sweep_frequencies(args) if action == "sweep"
                            else [args["frequency"] or self.frequency])
@@ -128,8 +146,13 @@ class Simulator:
                 pause(cancel, args["settle"] * self.delay_scale)
                 self.frequency = frequency
                 impedance = self.profile.impedance(frequency)
-                frame = frequency, abs(impedance), atan2(impedance.imag, impedance.real), self.bias, 128
-                result = impedance_result(frame, args["pair"], args["circuit"])
+                magnitude = abs(impedance)
+                if self.e7_auto_range:
+                    self.e7_range = next((index for index in reversed(range(len(RANGES)))
+                                          if magnitude <= 10 ** (len(RANGES) - 1 - index)), 0)
+                frame = frequency, magnitude, atan2(impedance.imag, impedance.real), self.bias, 0x80 | self.e7_auto_range
+                result = impedance_result(frame, args["pair"], args["circuit"],
+                                          E7Frame(*frame, 0, 0, self.e7_range))
                 if action in ("sweep", "segments") and result.values[next(iter(result.values))] is not None:
                     key = next(iter(result.values))
                     result.x, result.y = [frequency], [result.values[key]]
@@ -334,6 +357,11 @@ class Simulator:
                      "RES": resistance, "FRES": resistance, "FREQ": self.profile.signal_hz}[mode]
             if action == "fetch":
                 return Result({"Отсчёт": value})
+            if args.get("range_mode") == "auto":
+                replies = {"FUNC1?": {"VDC": "VOLT", "VAC": "VOLT AC", "IDC": "CURR", "IAC": "CURR AC"}.get(mode, mode),
+                           "AUTO?": "1", "MEAS1?": str(value), f"MEAS:{DMM_MODES[mode][0]}? AUTO": str(value)}
+                values, units = scpi_measurements(profile, action, args, replies.__getitem__, lambda command: None)
+                return Result(values, units)
             return Result({label: value, "Режим": mode}, {label: unit})
         if device.kind == "scope":
             times = [(i - 600) * self.scope_time / 100 for i in range(1200)]

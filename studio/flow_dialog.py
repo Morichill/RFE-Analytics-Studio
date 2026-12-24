@@ -15,6 +15,7 @@ class ThresholdFields(QWidget):
     def __init__(self, value=None, parent=None):
         super().__init__(parent)
         layout = QFormLayout(self)
+        self.form = layout
         self.parameter = QLineEdit(value.parameter if value else "")
         self.operator = QComboBox()
         self.operator.addItems(COMPARISONS)
@@ -168,8 +169,9 @@ class ReactionDialog(QDialog):
         monitor_page = QWidget()
         monitor_layout = QVBoxLayout(monitor_page)
         self.wait_mode = QComboBox()
-        self.wait_mode.addItems(("Одиночное чтение", "Ждать стабилизации"))
-        self.wait_mode.setCurrentIndex(int(monitor is not None))
+        for caption, mode in (("Одиночное чтение", ""), ("Ждать порога", "threshold"), ("Ждать стабилизации", "stable")):
+            self.wait_mode.addItem(caption, mode)
+        self.wait_mode.setCurrentIndex(self.wait_mode.findData(monitor.mode if monitor else ""))
         monitor_layout.addWidget(self.wait_mode)
         self.threshold = ThresholdFields(monitor.condition if monitor else None)
         monitor_layout.addWidget(self.threshold)
@@ -186,6 +188,7 @@ class ReactionDialog(QDialog):
         durations.addRow("Интервал", self.interval)
         durations.addRow("Тайм-аут", self.timeout)
         durations.addRow("Совпадений подряд", self.confirmations)
+        self.durations = durations
         monitor_layout.addLayout(durations)
         pages.addTab(monitor_page, "Ожидание условия")
         retry_page = QWidget()
@@ -210,11 +213,27 @@ class ReactionDialog(QDialog):
         save = button("Применить", "primary")
         save.clicked.connect(self.apply)
         layout.addWidget(save)
+        self.wait_mode.currentIndexChanged.connect(self.update_wait)
+        self.update_wait()
+
+    def update_wait(self):
+        from .localization import tr
+
+        mode = self.wait_mode.currentData()
+        stable = mode == "stable"
+        self.threshold.setVisible(bool(mode))
+        self.threshold.form.setRowVisible(self.threshold.operator, not stable)
+        self.threshold.form.labelForField(self.threshold.value).setText(tr("Допустимый разброс" if stable else "Порог"))
+        self.durations.labelForField(self.confirmations).setText(tr("Отсчётов подряд" if stable else "Совпадений подряд"))
+        self.confirmations.setMinimum(2 if stable else 1)
+        for editor in (self.interval, self.timeout, self.confirmations):
+            editor.setEnabled(bool(mode))
 
     def apply(self):
         try:
+            mode = self.wait_mode.currentData()
             self.monitor = Monitor(self.threshold.condition(), self.interval.value(), self.timeout.value(),
-                                   self.confirmations.value()).normalized() if self.wait_mode.currentIndex() else None
+                                   self.confirmations.value(), mode).normalized() if mode else None
             self.retry = Retry(self.attempts.value(), self.delay.value(), self.error.currentData()).normalized() if self.attempts.value() > 1 else None
         except ValueError as error:
             QMessageBox.warning(self, self.windowTitle(), str(error))

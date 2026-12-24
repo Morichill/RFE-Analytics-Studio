@@ -241,6 +241,7 @@ ACTIONS = {
             scope_channel, Parameter("volt_div", "Вольт на деление", 1.0, (0.00001, 10000)),
             Parameter("time_div", "Секунд на деление", 0.001, (0.000000001, 50)),
         )),
+        "auto_setup": Action("Автонастройка осциллографа", (scope_channel,)),
         "run": Action("Run"),
         "stop": Action("Stop"),
         "single": Action("Single"),
@@ -251,7 +252,8 @@ ACTIONS = {
             Parameter("trigger_timeout", "Ожидание кадра, с", 3.0, (0.2, 60)))),
     },
     "dmm": {
-        "measure": Action("Измерить мультиметром", (Parameter("mode", "Режим мультиметра", "VDC", choices=tuple(DMM_MODES)),)),
+        "measure": Action("Измерить мультиметром", (Parameter("mode", "Режим мультиметра", "VDC", choices=tuple(DMM_MODES)),
+                          Parameter("range_mode", "Диапазон мультиметра", "default", choices=("default", "auto")))),
         "fetch": Action("Считать готовый отсчёт"),
         "profile": Action("Сведения о профиле SCPI"),
         "query": single_scpi_query,
@@ -259,6 +261,7 @@ ACTIONS = {
     "scope": {
         "measure": Action("Прочитать Vpp и частоту", (generic_scope_channel,)),
         "capture": Action("Считать осциллограмму SCPI", (generic_scope_channel,)),
+        "auto_setup": Action("Автонастройка осциллографа", (generic_scope_channel,)),
         "profile": Action("Сведения о профиле SCPI"),
         "query": single_scpi_query,
     },

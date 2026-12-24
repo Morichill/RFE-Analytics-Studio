@@ -30,6 +30,7 @@ DMM_MODES = {
     "FRES": ("FRES", "R", "Ом"),
     "FREQ": ("FREQ", "f", "Гц"),
 }
+EXPLICIT_AUTO_RANGE = {"XDM1041", "XDM2041", "DM858", "DM858E", "UT8805E", "34465A"}
 OWON_DMM_FUNCTIONS = {"VDC": "VOLT", "VAC": "VOLT AC", "IDC": "CURR", "IAC": "CURR AC",
                       "RES": "RES", "FRES": "FRES", "FREQ": "FREQ"}
 OWON_AG_FUNCTIONS = {"SINE": "SINE", "SQU": "SQU", "SQUARE": "SQU", "RAMP": "RAMP",
@@ -174,19 +175,32 @@ def generator_commands(profile, args, query, write):
 def measurements(profile, action, args, query, write=None):
     if profile.kind == "dmm":
         mode, label, unit = DMM_MODES[args.get("mode", "VDC")]
+        automatic = args.get("range_mode") == "auto"
+        if automatic and (profile.model not in EXPLICIT_AUTO_RANGE or args["mode"] == "FREQ"):
+            raise ValueError(f"{profile.model} · явный автодиапазон для этого режима не предусмотрен в профиле")
         if profile.dialect == "owon_xdm":
             if action == "fetch":
                 return {"Отсчёт": number(query("MEAS1?"))}, {}
             write(f"CONF:{mode}")
+            if automatic:
+                write("AUTO")
+                if query("AUTO?").strip() not in {"1", "+1", "ON"}:
+                    raise ValueError("OWON XDM · прибор не подтвердил автодиапазон")
             actual = query("FUNC1?").strip().strip('"').upper()
             if actual != OWON_DMM_FUNCTIONS[args["mode"]]:
                 raise ValueError(f"OWON XDM · режим {args['mode']} не подтверждён · {actual}")
-            return {label: number(query("MEAS1?")), "Режим": args["mode"]}, {label: unit}
+            values = {label: number(query("MEAS1?")), "Режим": args["mode"]}
+            if automatic:
+                values["Диапазон"] = "Авто"
+            return values, {label: unit}
         if action == "fetch":
             # FETCh? returns the instrument's current function and unit implicitly.
             value = number(query("VAL1?" if profile.dialect == "rigol_3058" else "FETC?"))
             return {"Отсчёт": value}, {}
-        return {label: number(query(f"MEAS:{mode}?")), "Режим": args["mode"]}, {label: unit}
+        values = {label: number(query(f"MEAS:{mode}?" + (" AUTO" if automatic else ""))), "Режим": args["mode"]}
+        if automatic:
+            values["Диапазон"] = "Авто"
+        return values, {label: unit}
     channel = args["channel"]
     if channel > profile.channels:
         raise ValueError(f"{profile.model} · доступно каналов: {profile.channels}")

@@ -224,6 +224,8 @@ class Parameters(QWidget):
                 for choice in parameter.choices:
                     captions = {"log": "Логарифмическая", "linear": "Линейная",
                                 "S": "Последовательная", "P": "Параллельная"}
+                    if parameter.key == "range_mode":
+                        captions = {"default": "По профилю", "auto": "Авто"}
                     if parameter.key == "correction":
                         captions = {"open": "OPEN", "short": "SHORT", "load": "LOAD · Studio"}
                     editor.addItem(captions.get(choice, str(choice)), choice)
@@ -632,6 +634,8 @@ class InstrumentPanel(QWidget):
         self.plot_log = False
         self.last = None
         self.action_values = {}
+        self.reactions = {}
+        self.exposure_suggestion = None
         self.previous_action = None
         self.layouts(kind)
 
@@ -653,7 +657,7 @@ class InstrumentPanel(QWidget):
         body = QHBoxLayout()
         body.setSpacing(14)
         controls = frame()
-        controls.setMinimumWidth(290)
+        controls.setMinimumWidth(250)
         controls.setMaximumWidth(375)
         control_layout = QVBoxLayout(controls)
         control_layout.setContentsMargins(16, 15, 16, 15)
@@ -666,6 +670,19 @@ class InstrumentPanel(QWidget):
             control_layout.addWidget(self.live)
         else:
             self.live.hide()
+        self.auto_range = button("Автонастройка…")
+        self.auto_range.clicked.connect(self.select_auto_range)
+        control_layout.addWidget(self.auto_range)
+        self.apply_exposure = button("Применить предложенную выдержку")
+        self.apply_exposure.clicked.connect(self.use_exposure)
+        self.apply_exposure.hide()
+        control_layout.addWidget(self.apply_exposure)
+        self.wait_settings = button("Ждущий режим…")
+        self.wait_settings.clicked.connect(self.edit_wait)
+        control_layout.addWidget(self.wait_settings)
+        self.trigger_wait = button("Ожидание запуска…")
+        self.trigger_wait.clicked.connect(self.select_trigger_wait)
+        control_layout.addWidget(self.trigger_wait)
         self.run_button = button("Выполнить", "primary")
         self.add_button = button("Добавить в эксперимент")
         self.export_button = button("Экспорт CSV")
@@ -708,6 +725,7 @@ class InstrumentPanel(QWidget):
         body.addLayout(right, 1)
         page.addLayout(body, 1)
         self.action.currentIndexChanged.connect(self.change_action)
+        self.target.currentIndexChanged.connect(self.update_modes)
         self.run_button.clicked.connect(lambda: self.run_requested.emit(kind))
         self.add_button.clicked.connect(lambda: self.step_requested.emit(kind))
         self.export_button.clicked.connect(lambda: self.export_requested.emit(kind))
@@ -817,6 +835,7 @@ class InstrumentPanel(QWidget):
             self.target.addItem("Прибор не подключён", "")
         self.target.setCurrentIndex(max(0, self.target.findData(selected)))
         self.run_button.setEnabled(bool(self.devices))
+        self.update_modes()
 
     def change_action(self):
         action = self.action.currentData()
@@ -829,10 +848,60 @@ class InstrumentPanel(QWidget):
         self.live.setVisible(self.kind in ("s100", "rigol", "scope") and action == "capture")
         if action != "capture":
             self.live.setChecked(False)
+        self.update_modes()
 
     def get_step(self):
-        return Step(self.kind, self.action.currentData(), self.parameters.values(),
-                    self.target.currentData() or "").normalized()
+        action = self.action.currentData()
+        monitor, retry = self.reactions.get(action, (None, None))
+        return Step(self.kind, action, self.parameters.values(),
+                    self.target.currentData() or "", monitor=monitor, retry=retry).normalized()
+
+    def update_modes(self):
+        from .scpi_profiles import EXPLICIT_AUTO_RANGE, scpi_profile
+
+        action = self.action.currentData()
+        selected = next((device for device in self.devices if device.address == self.target.currentData()), None)
+        profile = scpi_profile(selected.identity) if selected else None
+        supported = self.kind in {"e7", "s100"}
+        supported |= self.kind == "dmm" and bool(profile and profile.model in EXPLICIT_AUTO_RANGE)
+        rigol_z = self.kind == "rigol" and bool(selected and "DS1202Z-E" in selected.identity.upper())
+        supported |= rigol_z or self.kind == "scope" and bool(profile and profile.dialect in {"rigol", "rigol_dho"})
+        self.auto_range.setVisible(supported)
+        self.trigger_wait.setVisible(self.kind == "s100" or rigol_z)
+        self.wait_settings.setVisible((self.kind, action) in READ_ONLY)
+        monitor, retry = self.reactions.get(action, (None, None))
+        self.wait_settings.setText("До стабилизации…" if monitor and monitor.mode == "stable" else
+                                   "До порога…" if monitor else "Повтор при ошибке…" if retry else "Ждущий режим…")
+        self.apply_exposure.setVisible(bool(self.exposure_suggestion and self.exposure_suggestion[0] == self.target.currentData()))
+
+    def select_auto_range(self):
+        if self.kind == "s100":
+            self.action.setCurrentIndex(self.action.findData("auto_exposure"))
+        elif self.kind in {"rigol", "scope"}:
+            self.action.setCurrentIndex(self.action.findData("auto_setup"))
+        elif self.kind in {"e7", "dmm"}:
+            key = "range" if self.kind == "e7" else "range_mode"
+            if key not in self.parameters.fields:
+                self.action.setCurrentIndex(self.action.findData("measure"))
+            editor = self.parameters.fields[key][1]
+            editor.setCurrentIndex(editor.findData("Авто" if self.kind == "e7" else "auto"))
+
+    def use_exposure(self):
+        if self.exposure_suggestion and self.exposure_suggestion[0] == self.target.currentData():
+            self.action.setCurrentIndex(self.action.findData("capture"))
+            self.parameters.fields["exposure_ms"][1].setText(str(self.exposure_suggestion[1]))
+
+    def select_trigger_wait(self):
+        self.action.setCurrentIndex(self.action.findData("arm" if self.kind == "s100" else "single_ready"))
+
+    def edit_wait(self):
+        from .flow_dialog import ReactionDialog
+
+        action = self.action.currentData()
+        dialog = ReactionDialog(*self.reactions.get(action, (None, None)), self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.reactions[action] = dialog.monitor, dialog.retry
+            self.update_modes()
 
     def reset_series(self):
         self.plot_x, self.plot_y = [], []
@@ -862,7 +931,11 @@ class InstrumentPanel(QWidget):
             return f"{value:.{precision}g} {unit}".strip()
         return str(value)
 
-    def update_result(self, action, measurement, result):
+    def update_result(self, action, measurement, result, address=""):
+        if self.kind == "s100" and action == "auto_exposure":
+            exposure = result.values.get("Рекомендуемая экспозиция")
+            self.exposure_suggestion = (address, exposure) if exposure is not None else None
+            self.update_modes()
         self.last = result
         readings = list(result.values.items())
         if self.kind == "rigol" and "Vpp" in result.values and action == "capture":

@@ -1033,6 +1033,8 @@ class LimitReached(Exception):
 
 
 def step_results(step, acquire, cancel, report, index):
+    from collections import deque
+
     if step.monitor is None and step.retry is None:
         yield from acquire()
         return
@@ -1040,6 +1042,7 @@ def step_results(step, acquire, cancel, report, index):
     started = monotonic()
     deadline = started + monitor.timeout if monitor else float("inf")
     confirmed = 0
+    stable = deque(maxlen=monitor.confirmations) if monitor and monitor.mode == "stable" else None
     while monotonic() < deadline:
         for attempt in range(1, (retry.attempts if retry else 1) + 1):
             pause(cancel)
@@ -1059,12 +1062,25 @@ def step_results(step, acquire, cancel, report, index):
         if monitor is None:
             yield result
             return
-        matched, value = monitor.condition.matches(result.values, result.units)
-        confirmed = confirmed + 1 if matched else 0
+        extra = {}
+        if stable is not None:
+            value = monitor.condition.reading(result.values, result.units)
+            stable.append(value)
+            spread = max(stable) - min(stable)
+            while spread > monitor.condition.value:
+                stable.popleft()
+                spread = max(stable) - min(stable)
+            confirmed = len(stable)
+            extra = {"mode": "stable", "spread": spread, "tolerance": monitor.condition.value}
+        else:
+            matched, value = monitor.condition.matches(result.values, result.units)
+            confirmed = confirmed + 1 if matched else 0
         elapsed = monotonic() - started
-        report("monitor", {"step": index, "value": value, "elapsed_s": round(elapsed, 3), "matched": confirmed})
+        report("monitor", {"step": index, "value": value, "elapsed_s": round(elapsed, 3), "matched": confirmed, **extra})
         if confirmed >= monitor.confirmations and monotonic() <= deadline:
             yield result
             return
         pause(cancel, min(monitor.interval, max(0, deadline - monotonic())))
+    if monitor.mode == "stable":
+        raise TimeoutError(f"Показание «{monitor.condition.parameter}» не стабилизировалось за {monitor.timeout:g} с")
     raise TimeoutError(f"Условие «{monitor.condition.parameter}» не выполнено за {monitor.timeout:g} с")
