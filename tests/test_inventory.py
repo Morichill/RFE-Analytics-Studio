@@ -36,6 +36,12 @@ class InventoryTests(unittest.TestCase):
         endpoint = Device("owon", "USB0::0x5345::0x1235::00000001::INSTR", "OWON,ODP3063,00000001,1", "visa")
         self.assertEqual([item.state for item in correlate(detected, [endpoint], {})], ["visible", "visible"])
 
+    def test_cypress_boot_interface_is_not_a_ready_spectrometer(self):
+        boot = parse_usb(usb_row("0547", "2131", "6&1&0&4",
+                                 reported_name="Cypress USB Generic Driver EEPROM Missing"))
+        self.assertEqual((boot.kind, boot.confidence, boot.state), ("s100", "family", "ccd_boot"))
+        self.assertIsNone(parse_usb(usb_row("0547", "2131", reported_name="Cypress board")))
+
     def test_serial_correlates_com_metadata_and_keeps_stable_binding(self):
         physical = parse_usb(usb_row("2184", "005F", "TESTGWUSB", reported_name="LCR Meter Virtual COM Port"))
         gw = Device("gw", "COM5", "LCR-76100", "serial")

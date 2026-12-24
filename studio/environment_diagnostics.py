@@ -6,7 +6,7 @@ import platform
 import struct
 import sys
 
-from .spectrum import SDK
+from .spectrum import sdk_directory
 from .support import timestamp
 from .support_package import PACKAGES
 
@@ -110,7 +110,7 @@ def environment(visa_backend="auto"):
     python_backend = ("missing_core" if not packages["PyVISA"] else "available"
                       if packages["PyVISA-py"] and find_spec("pyvisa_py") else "missing")
     mode = visa_backend if visa_backend in {"auto", "@ivi", "@py"} else "custom"
-    sdk = library_details(SDK / "CCDUSBDCOM01.dll", "x86")
+    sdk = library_details(sdk_directory() / "CCDUSBDCOM01.dll", "x86")
     if sys.platform != "win32":
         sdk["status"] = "windows_only"
     elif sdk["status"] == "compatible_architecture":

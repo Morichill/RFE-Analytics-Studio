@@ -71,6 +71,7 @@ class UsbInstrument:
             "driver_missing": "Драйвер отсутствует · код 28",
             "windows_problem": f"Проблема Windows · код {self.problem}" if self.problem else "Проблема Windows",
             "mtp": "USB подключён в режиме MTP",
+            "ccd_boot": "Загрузочный интерфейс Cypress · камера не готова к чтению",
             "visible": "USB виден · протокол не подтверждён",
         }[self.state]
 
@@ -133,6 +134,8 @@ def classify(vendor, product, description):
         return "rigol", model, "USB-интерфейс осциллографа Rigol", "model" if exact else "family"
     if vendor in {"0547", "04B4"} and product in {"1002", "5192"}:
         return "s100", "S-100", "USB-интерфейс Ormins CCD из пакета S-100", "family"
+    if (vendor, product) == ("0547", "2131") and "EEPROM MISSING" in family:
+        return "s100", "Cypress EZ-USB", "Загрузочный интерфейс из списка драйверов CCD SDK", "family"
     if vendor == "10C4" and re.search(r"[EЕ]7[- ]?28\b", family):
         return "e7", "Е7-28", "Имя Е7-28 в описании USB-устройства", "model"
     return None
@@ -161,6 +164,8 @@ def parse_usb(row):
         start_state = "windows_problem"
     elif kind == "rigol" and (row.get("device_class") == "WPD" or row.get("service", "") == "WUDFWpdMtp"):
         start_state = "mtp"
+    elif kind == "s100" and (vendor, product) == ("0547", "2131"):
+        start_state = "ccd_boot"
     location = row.get("location") or ()
     if isinstance(location, str):
         location = (location,)
@@ -207,7 +212,7 @@ def correlate(usb, devices, ports):
                 identity_tokens = re.findall(r"[A-Za-z0-9_-]+", f"{device.address} {device.identity}")
                 if port_match or folded in {token.casefold() for token in identity_tokens}:
                     matches.append(device)
-        if len(matches) == 1:
+        if len(matches) == 1 and item.state != "ccd_boot":
             device = matches[0]
             verified = device.identity.split(",")[1].strip() if "," in device.identity and item.kind in {"rigol", "owon"} else device.identity
             item = replace(item, state="ready", confidence="protocol", expected_model=verified,

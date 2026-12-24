@@ -24,7 +24,8 @@ public static class Ccd {
     [DllImport(Library)] public static extern byte CCD_CameraReset(int id);
 }
 '@
-    $sdk = Join-Path $PSScriptRoot 'OLD/#SS1-181/SDK'
+    $sdk = $env:STUDIO_CCD_SDK
+    if (-not $sdk) { $sdk = Join-Path $PSScriptRoot 'OLD/#SS1-181/SDK' }
     if (-not [Ccd]::SetDllDirectory($sdk)) { throw 'Could not set SDK directory.' }
     [int]$startupId = 0
     $initialized = $false
@@ -55,8 +56,18 @@ public static class Ccd {
             if ($selected.Count -ne 1) { throw 'CCD device unavailable or ambiguous.' }
             $id = $selected[0].id
             [float]$pixels = 0
-            if ([Ccd]::CCD_GetParameter($id, 3, [ref]$pixels) -eq 0 -or $pixels -lt 1 -or $pixels -gt 65536) {
-                throw 'CCD pixel count unavailable.'
+            if ([Ccd]::CCD_GetParameter($id, 3, [ref]$pixels) -eq 0 -or $pixels -lt 1) {
+                [float]$columns = 0
+                [float]$rows = 0
+                $hasColumns = [Ccd]::CCD_GetParameter($id, 7, [ref]$columns)
+                $hasRows = [Ccd]::CCD_GetParameter($id, 8, [ref]$rows)
+                if ($hasColumns -eq 0 -or $hasRows -eq 0 -or $columns -lt 1 -or $rows -lt 1) {
+                    throw "CCD SDK detected the sensor but could not read its pixel dimensions ($columns x $rows)."
+                }
+                $pixels = $columns * $rows
+            }
+            if ($pixels -lt 1 -or $pixels -gt 65536 -or $pixels -ne [Math]::Truncate($pixels)) {
+                throw 'CCD SDK reported an invalid pixel count.'
             }
             if ([Ccd]::CCD_SetParameter($id, 4, 1) -eq 0 -or
                 [Ccd]::CCD_SetParameter($id, 5, [float]$request.exposure) -eq 0 -or

@@ -19,6 +19,16 @@ CALIBRATION = SDK.parent / "SS1-181_calibr.txt"
 SYNC = {"ПК": 1, "Внешний фронт": 16, "Выходной импульс": 32}
 
 
+def sdk_directory():
+    if configured := os.environ.get("STUDIO_CCD_SDK"):
+        return Path(configured).expanduser().resolve()
+    if managed := os.environ.get("STUDIO_DATA"):
+        candidate = Path(managed) / "sdk" / "S-100"
+        if candidate.is_dir():
+            return candidate.resolve()
+    return SDK
+
+
 def wavelengths(path):
     rows = {}
     with Path(path).open(encoding="utf-8-sig", errors="replace") as stream:
@@ -88,16 +98,18 @@ class SpectrumBridge:
     def start(self):
         if os.name != "nt":
             raise RuntimeError("SDK спектрометра поддерживает Windows")
-        if not (SDK / "CCDUSBDCOM01.dll").is_file():
-            raise RuntimeError("Не найден CCDUSBDCOM01.dll в OLD/#SS1-181/SDK")
+        sdk = sdk_directory()
+        if not (sdk / "CCDUSBDCOM01.dll").is_file():
+            raise RuntimeError("Укажите папку CCD SDK через STUDIO_CCD_SDK или поместите SDK в Data/sdk/S-100")
         windows = Path(os.environ["SystemRoot"])
         powershell = windows / "SysWOW64/WindowsPowerShell/v1.0/powershell.exe"
         if not powershell.is_file():
             powershell = windows / "System32/WindowsPowerShell/v1.0/powershell.exe"
         self.process = subprocess.Popen(
             [str(powershell), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
-             "& (Join-Path (Get-Location) 'ccd_bridge.ps1')"],
-            cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+             "& $env:RFE_CCD_BRIDGE"],
+            cwd=sdk, env={**os.environ, "STUDIO_CCD_SDK": str(sdk), "RFE_CCD_BRIDGE": str(ROOT / "ccd_bridge.ps1")},
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
