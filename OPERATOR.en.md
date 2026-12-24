@@ -8,6 +8,8 @@ Select the operating mode and scan for instruments. Wait for protocol verificati
 
 In demo mode select Simulation → Virtual sample. The fields accept SI units and prefixes. You can export the profile as JSON. Results record the sample name and the model version. To use the new model with a recipe archived by an older simulator, detach the recipe from its source run.
 
+Simulation → Start a guided session opens the current task. Open task section takes you to the relevant panel. Check task confirms a completed goal. Resetting the selected workflow requires confirmation.
+
 ## Connections
 
 The GW Instek LCR-76100 uses the COM port assigned by Windows. The tested OWON ODP3063 and Rigol DS1202Z-E use USBTMC with NI-VISA. Set USB Device to Computer on the Rigol. The S-100 needs a compatible CCD SDK and a calibration file for the specific spectrometer if the wavelength axis is used.
@@ -27,6 +29,8 @@ Choose a blank template, the current bench with its plans, or the electrical mea
 Use Create copy to select plans, resource files, recipe revisions and individual runs or recording sessions. Store calibration tables, LOAD corrections and reference backgrounds in the project resources folder. When a plan is saved inside the project, Studio stores internal file references relative to the project root. Copying converts existing internal references in selected plans and revisions. External files retain their original paths. Move the entire working folder when relocating a project.
 
 ## Results
+
+Compare simulation with reference calibrates a virtual trace against a compatible series from a second run. For training, you can explicitly select a virtual reference. Save the JSON report for before-and-after metrics, valid bounds and file checksums. Points outside the shared range are excluded from the fit.
 
 Choose a run, instrument and series. The Actions menu includes the bench snapshot, measurement report, data verification, method comparison and export. Report revisions record the source data.
 
