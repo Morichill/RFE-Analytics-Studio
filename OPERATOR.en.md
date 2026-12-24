@@ -74,6 +74,16 @@ Open Build support package, enter a short description and select the logs. Previ
 
 Environment diagnostics checks local components offline, shows the Python and library architectures, and links to documentation. Check compatibility uses the latest instrument scan. Verified firmware versions show their profile and operating limits. The saved report distinguishes unknown and missing versions.
 
+## Long recipes and plots
+
+Diagnostics → Open long recipe loads up to 20,000 steps. Open recipe search and select Go to step to scroll to an exact number. Drag adjacent rows as one block. Studio preserves step IDs, remaps cycle-table parameters and checks dependencies.
+
+In Results, choose the points per series. The default is up to 16,000. Zooming loads the relevant CSV sections and displays the current X window. The overview keeps peaks and endpoints. Select Actions → Zoom into long trace to enter a range. Overlays support up to eight layers and 120,000 display points in total.
+
+Diagnostics → Show load displays cache usage and evictions. Open large recordings accepts a sample range, worker count and prefetch depth. It displays running totals as parts finish. If a source part changes, Studio reports the change before presenting the final summary.
+
+Show bottlenecks reports median, p95 and p99 for exchange, archive writes and UI processing. The default samples every eighth operation in each group. Set the experiment's profiling interval to 0 for timing-sensitive runs.
+
 ## Command line
 
 Use `validate` to check a recipe and `run` to execute it. Add `--demo` for the simulator or use `--stand` to select an instrument bench. Live operations that can change instrument state require `--allow-changes`. You can pass commands to `Start Portable.cmd`, for example `Start Portable.cmd validate examples/demo-1000.json --demo`.

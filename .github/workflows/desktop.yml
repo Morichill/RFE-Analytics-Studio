@@ -52,3 +52,5 @@ jobs:
           python -m unittest discover -s tests -p test_simulation_comparison.py -v
       - name: Test diagnostics and simulator support package
         run: python -m unittest discover -s tests -p test_diagnostics.py -v
+      - name: Test large recipes, plots, and streamed recordings
+        run: python -m unittest discover -s tests -p test_performance_workflows.py -v

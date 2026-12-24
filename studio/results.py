@@ -249,7 +249,7 @@ def trace_rows(directory, series, cycle, region, builder, windows, check_cancel)
 
 
 def read_series(directory, series, cycle, restore_order=False, region=None, *, exact_limit=None,
-                check_cancel=lambda: None, plot_limit=PLOT_LIMIT, build_windows=False, windows=None):
+                check_cancel=lambda: None, plot_limit=None, build_windows=False, windows=None):
     indices = cycle_order(directory) if restore_order and not series.trace else {}
     rows, xs, ys = [], [], []
     total = numeric = encountered = 0
@@ -257,7 +257,8 @@ def read_series(directory, series, cycle, restore_order=False, region=None, *, e
     width = 1
     buckets = []
     first_point = last_point = None
-    bucket_limit = 4 * ((max(16, plot_limit) - 2) // 4)
+    plot_limit = max(6, PLOT_LIMIT if plot_limit is None else plot_limit)
+    bucket_limit = max(2, 4 * ((plot_limit - 2) // 4))
     builder = WindowBuilder() if series.trace and build_windows else None
     source = (trace_rows(directory, series, cycle, region, builder, windows, check_cancel)
               if builder is not None or windows is not None and region is not None else result_rows(directory))
@@ -862,7 +863,8 @@ class ResultsPage(QWidget):
         self.plot.setLabel("left", series.axis_y)
         for index, (caption, data) in enumerate(layers):
             self.plot.plot(data.x, data.y, name=f"{index + 1} · {caption}", pen=pg.intColor(index, hues=12))
-        self.has_plot = bool(layers)
+        self.has_plot = any(data.x for _, data in layers)
+        self.plot.enableAutoRange()
         self.summary.setText(tr("Слоёв: {0} · на экране {1} точек").format(len(layers), sum(len(data.x) for _, data in layers)))
         self.draw_annotations()
 
@@ -895,8 +897,13 @@ class ResultsPage(QWidget):
             QMessageBox.warning(self, "Эталонный ряд", str(error))
 
     def show_reference_comparison(self, comparison):
-        from .localization import tr
-
+        self.supersede_plot.emit()
+        self.zoom_timer.stop()
+        self.zoom_enabled = self.plot_pending = False
+        self.last_baseline = self.last_other = None
+        self.rendered_region = None
+        self.linked_plot.clear()
+        self.tabs.setTabVisible(1, False)
         self.reference_comparison = comparison
         values = comparison.plot_points()
         self.plot.clear()
