@@ -1,6 +1,6 @@
 # RFE Analytics Studio Operator Guide
 
-Version 1.10.0. Each live or demo bench keeps its own connections, plans and measurements.
+Version 1.11.0. Each live or demo bench keeps its own connections, plans and measurements.
 
 ## Workbench
 
@@ -59,6 +59,12 @@ Open the instrument panel and choose an action. Start with reading operations wh
 For LOAD on the LCR-76100, use a passive standard with known R and X at the test frequency. Perform and enable OPEN and SHORT with the same test leads. Select R-X and internal triggering (INT) on the meter's measurement screen. In Studio, select Run compensation → LOAD · Studio, fill in the fixture ID, standard ID and nominal R and X in ohms, then save a new correction file. After fitting the sample, select Measure with LOAD correction and enter the same file and fixture ID. Keep the frequency, signal level and other bench settings unchanged. The correction applies to one frequency and one test fixture. Verify it against an independent standard before using it on a measurement series.
 
 ## Keyboard and appearance
+
+The sidebar search matches page names, instrument models and addresses. Enter opens the first match and selects the corresponding connection when the match is unique. Use the top bar to go back and forward through recently visited pages.
+
+Auto setup selects the supported action for the instrument. The E7-28 uses its internal autorange. Supported multimeter profiles can request autorange explicitly. On supported Rigol scopes, the auto setup command adjusts scales and triggering. The S-100 tests exposures and lets you apply the suggested value to the capture settings.
+
+For supported read actions, open Waiting mode to select a threshold or stability, the polling interval and timeout. Stability uses the difference between the highest and lowest readings in a consecutive window. These settings carry over when you add the action to the recipe. Wait for trigger opens the S-100 external trigger or the Rigol DS1202Z-E Single arming setup.
 
 `Ctrl+Shift+P` opens command search. Enter a command name or shortcut, select a match with the arrow keys, and press Enter. `Ctrl+1`–`Ctrl+9` open the sections. `F6` and `Shift+F6` move between the sidebar, workspace and status bar. Use the arrow keys, Home and End inside the sidebar. Tab and Shift+Tab move between controls. Edit shortcuts under Interface → Configure shortcuts.
 

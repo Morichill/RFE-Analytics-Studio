@@ -22,7 +22,7 @@ from .resource_lock import ResourceBusy, resource_lease
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD_MANIFEST = "release.json"
-VERSION = "1.10.0"
+VERSION = "1.11.0"
 WINDOWS_TARGETS = {"win-amd64": "x86_64-pc-windows-msvc", "win-arm64": "aarch64-pc-windows-msvc"}
 WINDOWS_MACHINES = {0x8664: "win-amd64", 0xAA64: "win-arm64"}
 BUILD_PATTERN = r"[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9.]+)?"

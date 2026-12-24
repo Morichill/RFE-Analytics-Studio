@@ -71,3 +71,7 @@ jobs:
         run: python -c "import sysconfig; target = sysconfig.get_platform().lower(); print(target); assert target.endswith(('arm64', 'aarch64'))"
       - name: Test analysis workbench from simulator archive to export
         run: python -m unittest discover -s tests -p test_lab_workbench.py -v
+      - name: Test desktop navigation, autorange and waiting modes on simulator
+        run: |
+          python -m unittest discover -s tests -p test_accessibility.py -v
+          python -m unittest discover -s tests -p test_operator_workflow.py -v
