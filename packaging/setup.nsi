@@ -97,11 +97,19 @@ installed:
   WriteRegStr HKCU "${KEY}" "DisplayVersion" "${VER}"
   WriteRegStr HKCU "${KEY}" "DisplayIcon" "$INSTDIR\Studio.ico"
   WriteRegStr HKCU "${KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
-  CreateShortcut "$SMPROGRAMS\RFE Analytics Studio.lnk" "$INSTDIR\launcher\pythonw.exe" '"$INSTDIR\Start Installed.pyw"' "$INSTDIR\Studio.ico"
+  nsExec::ExecToLog '"$PLUGINSDIR\bundle\runtime\python.exe" -B -m studio.windows_shortcut create "$INSTDIR" "$SMPROGRAMS\RFE Analytics Studio.lnk"'
+  Pop $0
+  StrCmp $0 "0" +3
+  SetErrorLevel 24
+  Abort
 SectionEnd
 
 Section "$(DesktopShortcut)"
-  CreateShortcut "$DESKTOP\RFE Analytics Studio.lnk" "$INSTDIR\launcher\pythonw.exe" '"$INSTDIR\Start Installed.pyw"' "$INSTDIR\Studio.ico"
+  nsExec::ExecToLog '"$PLUGINSDIR\bundle\runtime\python.exe" -B -m studio.windows_shortcut create "$INSTDIR" "$DESKTOP\RFE Analytics Studio.lnk"'
+  Pop $0
+  StrCmp $0 "0" +3
+  SetErrorLevel 24
+  Abort
 SectionEnd
 
 Section "Uninstall"

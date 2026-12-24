@@ -64,20 +64,12 @@ atomic_json(manifest, data)
     $active = Get-Content -Raw -LiteralPath $pointer | ConvertFrom-Json
     if ($active.version -ne $version -or $active.previous -ne $previous) { throw 'Unexpected active version' }
 
-    $shell = New-Object -ComObject WScript.Shell
     $desktop = Join-Path ([Environment]::GetFolderPath('Desktop')) 'RFE Analytics Studio.lnk'
     $program = Join-Path ([Environment]::GetFolderPath('Programs')) 'RFE Analytics Studio.lnk'
     foreach ($path in @($desktop, $program)) {
         if (-not (Test-Path -LiteralPath $path)) { throw "Shortcut missing: $path" }
-        $link = $shell.CreateShortcut($path)
-        $target = [Environment]::ExpandEnvironmentVariables($link.TargetPath)
-        $argument = [Environment]::ExpandEnvironmentVariables($link.Arguments.Trim('"'))
-        $icon = [Environment]::ExpandEnvironmentVariables(($link.IconLocation -replace ',\s*\d+$', '').Trim('"'))
-        # Windows can expose short or volume-alias paths through WScript.Shell.
-        $pairs = @($target, (Join-Path $Location 'launcher\pythonw.exe'), $argument,
-                   (Join-Path $Location 'Start Installed.pyw'), $icon, (Join-Path $Location 'Studio.ico'))
-        & $runtime -B -c "import os,sys; assert all(os.path.samefile(a,b) for a,b in zip(sys.argv[1::2],sys.argv[2::2],strict=True))" @pairs
-        if ($LASTEXITCODE -ne 0) { throw "Unexpected shortcut: $path, target=$target, argument=$argument, icon=$icon" }
+        & $runtime -B -m studio.windows_shortcut verify $Location $path
+        Assert-NativeExit "Shortcut verification: $path"
     }
 
     $start = Join-Path $Location 'Start Installed.cmd'
