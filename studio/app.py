@@ -243,6 +243,7 @@ class Studio(QMainWindow):
             profile = None
             self.virtual_sample_error = str(error)
         self.simulation = Simulator(profile=profile)
+        self.learning_dialog = None
         self.panels = {}
         self.navigation = {}
         self.cards = {}
@@ -739,7 +740,7 @@ class Studio(QMainWindow):
                               ("Внести отказ…", self.inject_fault), ("Открыть запись обмена…", self.open_replay),
                               ("Начать запись сначала", self.rewind_replay),
                               ("Отключить отказ или повтор", self.reset_simulation_source),
-                              ("Учебный сеанс…", self.tutorial)):
+                              ("Начать учебный сеанс…", self.tutorial)):
             simulation.addAction(title).triggered.connect(action)
         support = self.menuBar().addMenu("Диагностика")
         for title, action in (("Собрать пакет поддержки…", self.collect_support),
@@ -1246,25 +1247,18 @@ class Studio(QMainWindow):
             self.status.setText(f"{tr('Повтор записанного обмена')} · 0/{len(replay.frames)}")
 
     def tutorial(self):
-        from .simulation_tools import TUTORIAL
         if not self.simulation_available():
             return
-        index = max(0, min(len(TUTORIAL), self.settings.value("tutorial_index", 0, type=int)))
-        dialog = QMessageBox(self)
-        dialog.setWindowTitle("Учебный сеанс")
-        dialog.setText(f"{index + 1} / {len(TUTORIAL)} · {TUTORIAL[index][0]}" if index < len(TUTORIAL)
-                       else "Все задания пройдены")
-        if index < len(TUTORIAL):
-            dialog.setInformativeText(TUTORIAL[index][1])
-        next_button = dialog.addButton("Задание выполнено", QMessageBox.ButtonRole.AcceptRole)
-        next_button.setEnabled(index < len(TUTORIAL))
-        restart = dialog.addButton("Сбросить прогресс", QMessageBox.ButtonRole.ResetRole)
-        dialog.addButton(QMessageBox.StandardButton.Close)
-        dialog.exec()
-        if dialog.clickedButton() is next_button:
-            self.settings.setValue("tutorial_index", index + 1)
-        elif dialog.clickedButton() is restart:
-            self.settings.setValue("tutorial_index", 0)
+        from .learning_dialog import LearningDialog
+        if self.learning_dialog is None:
+            self.learning_dialog = LearningDialog(self)
+        self.learning_dialog.show()
+        self.learning_dialog.raise_()
+        self.learning_dialog.activateWindow()
+
+    def note_learning(self, key):
+        if self.demo and self.learning_dialog is not None:
+            self.learning_dialog.note(key)
 
     def open_project(self, checked=False, preview=False):
         folder = QFileDialog.getExistingDirectory(self, "Рабочая папка проекта",
@@ -1524,6 +1518,8 @@ class Studio(QMainWindow):
         if self.busy:
             return
         self.demo = not self.demo
+        if not self.demo and self.learning_dialog is not None:
+            self.learning_dialog.hide()
         self.preview_on_scan = self.demo and not (self.simulation.fault or self.simulation.replay)
         self.toggle.setText("Реальные приборы" if self.demo else "Демо-режим")
         self.records.clear()
@@ -3166,6 +3162,8 @@ class Studio(QMainWindow):
                 ))
         elif event in ("manual_result", "snapshot_result"):
             kind, action, measurement, context, result = data
+            if event == "manual_result" and (kind, action) == ("rigol", "capture") and len(result.x) > 1:
+                self.note_learning("capture")
             if event == "snapshot_result":
                 self.snapshot_records.append((context, result))
                 self.bench.export.setEnabled(True)
@@ -3266,6 +3264,7 @@ class Studio(QMainWindow):
                 self.set_step_status(self.active_step, "Ошибка" if state == "failed" else "Остановлен")
             if state == "completed":
                 self.progress.setValue(self.progress.maximum())
+                self.note_learning("run")
             elif state == "failed":
                 self.present_error(self.job_failure or describe_error(RuntimeError(detail), self.job_operation))
         elif job == "snapshot":
@@ -3291,6 +3290,11 @@ class Studio(QMainWindow):
                 self.present_error(self.job_failure or describe_error(RuntimeError(detail), self.job_operation))
         elif job == "archive_series":
             self.results.show_series(*result)
+            run, series, baseline, *_ = result
+            if run.demo and baseline.x:
+                self.note_learning("archive")
+                if series.trace and baseline.numeric >= 3:
+                    self.note_learning("trace")
             self.status.setText("Ряд загружен")
         elif job == "archive_index":
             self.status.setText("Прогон открыт")
