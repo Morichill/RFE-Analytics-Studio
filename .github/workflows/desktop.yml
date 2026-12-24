@@ -50,3 +50,5 @@ jobs:
         run: |
           python -m unittest discover -s tests -p test_learning_routes.py -v
           python -m unittest discover -s tests -p test_simulation_comparison.py -v
+      - name: Test diagnostics and simulator support package
+        run: python -m unittest discover -s tests -p test_diagnostics.py -v

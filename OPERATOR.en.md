@@ -64,9 +64,15 @@ For LOAD on the LCR-76100, use a passive standard with known R and X at the test
 
 Enable high contrast under Interface → Theme. Plot series use distinct colors and line styles. Contrast ratios shows the ratios for text, focus and plots. Studio remembers the theme and interface scale from 80 to 160% on this workstation. Use the scrollbars on compact displays. Moving to a control with Tab scrolls it into view.
 
-## Errors
+## Diagnostics
 
-Open Interface → Last error details to see the operation, instrument address, technical code and a suggested action. Copy details puts the message on the clipboard. Studio stores the last error in the project's working folder and logs experiment failures in the run journal. Diagnostics includes the exchange log, environment check and support bundle. Review the free-text description and selected files before sharing a bundle.
+Interface → Last error details shows the operation, instrument address, technical code and a suggested action. Diagnostics → View problems groups matching failures and shows the latest occurrence, Studio version and step number. The local history retains up to 200 records. Write errors appear separately.
+
+Enable Diagnostics → Enable exchange log before reproducing an issue. View exchange log shows up to 200 recent events from two 2 MiB files. A record includes direction, time and a recognized command. Command arguments, instrument addresses and response payloads are omitted. Binary responses over 64 KiB are marked `binary_summary`. A `simulate` event represents a simulator operation.
+
+Open Build support package, enter a short description and select the logs. Preview package contents shows the expected ZIP contents and reasons for skipped files. The ZIP uses a fixed set of diagnostic fields. Review the description before saving. Studio saves the package locally.
+
+Environment diagnostics checks local components offline, shows the Python and library architectures, and links to documentation. Check compatibility uses the latest instrument scan. Verified firmware versions show their profile and operating limits. The saved report distinguishes unknown and missing versions.
 
 ## Command line
 

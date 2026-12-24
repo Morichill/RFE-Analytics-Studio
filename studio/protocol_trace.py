@@ -21,6 +21,8 @@ COMMANDS = frozenset("""
     :TIM:MAIN:SCAL :TIM:MAIN:SCAL? :MEAS:ITEM? :MEAS:FREQ? :MEAS:VPP?
     :WAV:PRE? :WAV:STAR? :WAV:STOP? :WAV:FORM :WAV:POIN:MODE :WAV:STAR
     :WAV:STOP :WAV:MODE :WAV:SOUR :WAV:DATA? VOLT VOLT?
+    :TRIG:MODE :TRIG:MODE? :TRIG:EDGE:SOUR :TRIG:EDGE:SOUR? :TRIG:EDGE:SLOP :TRIG:EDGE:SLOP?
+    :TRIG:EDGE:LEV :TRIG:EDGE:LEV? :TRIG:SWE :TRIG:SWE?
 """.split())
 DEMO_COMMANDS = frozenset(f"{kind}.{action}" for kind, actions in ACTIONS.items() for action in actions)
 HIDDEN = "[скрыто]"
