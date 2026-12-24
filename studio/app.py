@@ -831,16 +831,51 @@ class Studio(QMainWindow):
 
     def open_compatibility(self):
         from .commissioning import build_registry
-        from .datasets import atomic_json
-        source, _ = QFileDialog.getOpenFileName(self, "Отчёт живого опроса", str(ROOT / "verification"), "JSON (*.json)")
-        if source:
-            try:
-                report = build_registry(source, self.devices)
-                self.state_path.mkdir(parents=True, exist_ok=True)
-                atomic_json(self.state_path / "qualification.json", report)
+        from .live_check import qualification_evidence
+
+        if self.busy:
+            return
+        path = self.state_path / "qualification.json"
+        choices = ["Открыть сохранённый реестр", "Импортировать отчёт опроса"]
+        if not self.demo and self.inventory is not None:
+            choices.append("Проверить показания подключённых приборов")
+        choice, accepted = QInputDialog.getItem(self, "Реестр совместимости", "Действие", choices, 0, False)
+        if not accepted:
+            return
+        try:
+            if choice == choices[0]:
+                if path.is_file():
+                    report = json.loads(path.read_text(encoding="utf-8-sig"))
+                else:
+                    inventory = self.inventory or Inventory(timestamp(), [], [], [])
+                    report = build_registry(qualification_evidence(inventory, []), self.devices)
+                connected = {(device.kind, device.identity, device.address) for device in self.devices
+                             if device.transport != "demo"}
+                for row in report.get("devices", []):
+                    row["current"] = (row["kind"], row["identity"], row.get("address")) in connected
                 self.show_json("Реестр совместимости", report)
-            except (OSError, ValueError, KeyError) as error:
-                QMessageBox.warning(self, "Реестр совместимости", str(error))
+            elif choice == choices[1]:
+                source, _ = QFileDialog.getOpenFileName(self, "Отчёт живого опроса", str(ROOT / "verification"),
+                                                        "JSON (*.json)")
+                if source:
+                    self.save_qualification(build_registry(source, self.devices))
+            else:
+                backend, inventory, devices = self.instruments, self.inventory, self.devices.copy()
+
+                def qualify():
+                    checks = verify_live(backend, inventory, cancel=self.cancel, include_sensors=True)
+                    pause(self.cancel)
+                    return build_registry(qualification_evidence(inventory, checks), devices)
+
+                self.start_job("release_qualification", qualify, "Квалификация подключений…")
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            QMessageBox.warning(self, "Реестр совместимости", str(error))
+
+    def save_qualification(self, report):
+        self.state_path.mkdir(parents=True, exist_ok=True)
+        path = self.state_path / "qualification.json"
+        atomic_json(path, report)
+        self.show_json("Реестр совместимости", report)
 
     def check_release(self):
         from .releases import verify_build
@@ -910,45 +945,82 @@ class Studio(QMainWindow):
             QMessageBox.warning(self, "Журнал установки", str(error))
 
     def screen_help(self):
+        from PySide6.QtWidgets import QTextBrowser
+        from .operator_help import operator_section
         from .releases import VERSION
-        titles = {"bench": "Рабочий стол", "devices": "Подключения", "recipe": "Эксперимент", "results": "Результаты"}
-        active = list(self.navigation)[self.pages.currentIndex()]
-        heading = titles.get(active, "Прибор")
-        path = ROOT / ("OPERATOR.en.md" if language() == "en" else "OPERATOR.md")
-        try:
-            guide = path.read_text(encoding="utf-8")
-            if f"{VERSION}." not in guide:
-                raise ValueError("Редакция руководства отличается от версии программы")
-            lesson = guide.split(f"## {tr(heading)}\n", 1)[1].split("\n## ", 1)[0].strip()
-            QMessageBox.information(self, f"{heading} · {VERSION}", lesson)
-        except (OSError, ValueError, IndexError) as error:
-            QMessageBox.warning(self, "Справка", str(error))
+
+        page = list(self.navigation)[self.pages.currentIndex()]
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Справка по экрану")
+        dialog.resize(780, 600)
+        layout = QVBoxLayout(dialog)
+        mode = label("Симулятор" if self.demo else "Реальный стенд")
+        layout.addWidget(mode)
+        roles = QComboBox()
+        roles.addItem("Оператор", "operator")
+        roles.addItem("Обслуживание стенда", "maintenance")
+        layout.addWidget(roles)
+        revision = label("")
+        layout.addWidget(revision)
+        help_text = QTextBrowser()
+        layout.addWidget(help_text, 1)
+
+        def display():
+            try:
+                section = operator_section(ROOT, language(), page, roles.currentData(), VERSION)
+                message = f"{section['title']} · {section['version']}"
+                if section["stale"]:
+                    message += f" · {tr('Редакция руководства отличается от версии программы')} {VERSION}"
+                revision.setText(message)
+                help_text.setMarkdown(f"## {section['title']}\n\n{section['text']}")
+            except (OSError, ValueError) as error:
+                revision.setText(tr("Справка недоступна"))
+                help_text.setPlainText(str(error))
+
+        roles.currentIndexChanged.connect(display)
+        display()
+        dialog.exec()
 
     def trial_migration(self):
         from .commissioning import migration_trial
-        from .datasets import atomic_json
+        if self.busy:
+            return
         files, _ = QFileDialog.getOpenFileNames(self, "Исходные сценарии", str(ROOT / "examples"), "JSON (*.json)")
-        folder = QFileDialog.getExistingDirectory(self, "Папка сохранённого прогона", str(self.archive_path))
-        report = migration_trial(self.project.root if self.project else None, files, (folder,) if folder else ())
-        target, _ = QFileDialog.getSaveFileName(self, "Сохранить отчёт переноса", "migration.json", "JSON (*.json)")
-        if target:
-            try:
-                atomic_json(Path(target), report)
-            except OSError as error:
-                QMessageBox.warning(self, "Пробный перенос", str(error))
-                return
-        self.show_json("Пробный перенос", report)
+        source, accepted = QInputDialog.getItem(self, "Пробный перенос", "Источник архива",
+                                                ["Папка сохранённого прогона", "Старые файлы измерений", "Пропустить"],
+                                                0, False)
+        if not accepted:
+            return
+        archives = []
+        if source == "Папка сохранённого прогона":
+            folder = QFileDialog.getExistingDirectory(self, source, str(self.archive_path))
+            archives = [folder] if folder else []
+        elif source == "Старые файлы измерений":
+            archives, _ = QFileDialog.getOpenFileNames(self, source, str(self.archive_path), "TXT / CSV (*.txt *.csv)")
+        project = self.project.root if self.project else None
+        if not (project or files or archives):
+            return
+        self.start_job("release_migration", lambda: migration_trial(project, files, archives,
+                       check_cancel=lambda: pause(self.cancel)), "Проверка переноса…")
 
     def commission_release(self):
-        from .commissioning import readiness, save_readiness
+        from .commissioning import CRITICAL, readiness, save_readiness
+        if self.busy:
+            return
+        selection, accepted = QInputDialog.getText(self, "Готовность к вводу",
+                                                   "Коды критичных приборов: owon, gw, rigol, s100, e7",
+                                                   text=", ".join(CRITICAL))
+        if not accepted:
+            return
         path = self.state_path / "qualification.json"
         try:
             registry = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
-            report = readiness(ROOT / "ROADMAP-1000.md", registry, self.devices)
+            required = [code.strip().lower() for code in selection.split(",") if code.strip()]
+            report = readiness(ROOT / "ROADMAP-1000.md", registry, self.devices, required)
             target, _ = QFileDialog.getSaveFileName(self, "Отчёт готовности", "readiness.json", "JSON (*.json)")
             if target:
                 save_readiness(target, report)
-            title = {"critical_unavailable": "Критичный прибор недоступен", "pilot": "Пилотная версия",
+            title = {"critical_unavailable": "Критичный прибор недоступен или не квалифицирован", "pilot": "Пилотная версия",
                      "ready": "Готовность подтверждена"}[report["status"]]
             self.show_json(title, report)
         except (OSError, ValueError, KeyError) as error:
@@ -3814,6 +3886,21 @@ class Studio(QMainWindow):
                 self.show_json("Перенос записи", result)
         elif job == "release_verify":
             self.show_json("Проверенная сборка", result)
+        elif job == "release_qualification" and not self.closed_requested:
+            try:
+                self.save_qualification(result)
+            except OSError as error:
+                QMessageBox.warning(self, "Реестр совместимости", str(error))
+        elif job == "release_migration" and not self.closed_requested:
+            self.show_json("Пробный перенос", result)
+            target, _ = QFileDialog.getSaveFileName(self, "Сохранить отчёт переноса", "migration.json", "JSON (*.json)")
+            if target:
+                try:
+                    if Path(target).exists():
+                        raise ValueError("Для отчёта переноса выберите новый файл")
+                    atomic_json(Path(target), result)
+                except (OSError, ValueError) as error:
+                    QMessageBox.warning(self, "Пробный перенос", str(error))
         elif job == "release_update_check":
             if not self.closed_requested:
                 self.show_json("Локальное обновление", result,

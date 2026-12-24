@@ -1,9 +1,12 @@
 from dataclasses import asdict, dataclass
 import json
 from pathlib import Path
+import platform
+from threading import Event
 
 from .experiment import timestamp
 from .instruments import gw_action, owon_measurements, reading, rigol_action
+from .model import ACTIONS, Cancelled, NAMES, pause
 
 
 TARGETS = {"owon": "OWON ODP3063", "gw": "GW Instek LCR", "rigol": "Rigol DS1202"}
@@ -20,6 +23,7 @@ class Check:
     readings: dict
     units: dict
     detail: str = ""
+    scenario: str = "read"
 
 
 def owon_readings(scpi):
@@ -49,16 +53,37 @@ def gw_readings(scpi):
     return values, units, measured
 
 
-def verify_live(instruments, inventory):
+def verify_live(instruments, inventory, *, cancel=None, include_sensors=False):
+    cancel = cancel if cancel is not None else Event()
     checks = []
-    for kind, name in TARGETS.items():
+    targets = {**TARGETS, **{kind: NAMES[kind] for kind in ("e7", "s100")}} if include_sensors else TARGETS
+    for kind, name in targets.items():
+        pause(cancel)
         devices = [item for item in inventory.ready if item.kind == kind and item.transport != "demo"]
         if not devices:
             found = [item for item in inventory.usb if item.kind == kind]
             detail = " · ".join(item.status for item in found) or "Рабочий интерфейс не обнаружен"
             checks.append(Check(name, "", "", "unavailable", {}, {}, detail))
         for device in devices:
+            pause(cancel)
             try:
+                if kind in {"e7", "s100"}:
+                    action, options = ("capture", {"x_axis": "канал"}) if kind == "s100" else (
+                        "measure", {"frequency": 0}
+                    )
+                    args = ACTIONS[kind][action].parse(options)
+                    results = instruments.execute(device, action, args, cancel)
+                    try:
+                        result = next(results)
+                    finally:
+                        results.close()
+                    sensor_ok = (bool(result.x) if kind == "s100" else
+                                 type(result.values.get("|Z|")) in (float, int))
+                    checks.append(Check(name, device.address, device.identity,
+                                        "read" if sensor_ok else "invalid_measurement", result.values, result.units,
+                                        "" if sensor_ok else "Кадр или отсчёт отсутствует",
+                                        scenario="capture" if kind == "s100" else "read"))
+                    continue
                 with instruments.scpi(device) as scpi:
                     reply = scpi.query(device.id_query).strip()
                     if reply != device.identity:
@@ -83,11 +108,20 @@ def verify_live(instruments, inventory):
                     if rejected:
                         detail = "Получен числовой ответ с флагами прибора · " + ", ".join(rejected)
                 checks.append(Check(name, device.address, device.identity, status, values, units, detail))
+            except Cancelled:
+                raise
             except Exception as error:
                 checks.append(Check(name, device.address, device.identity, "error", {}, {}, str(error)))
     return checks
 
 
 def save_checks(path, inventory, checks):
-    data = {"captured_at": timestamp(), "inventory": asdict(inventory), "checks": [asdict(check) for check in checks]}
+    data = qualification_evidence(inventory, checks)
     Path(path).write_text(json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+
+
+def qualification_evidence(inventory, checks):
+    from .releases import VERSION
+
+    return {"captured_at": timestamp(), "operating_system": platform.platform(), "architecture": platform.machine(),
+            "studio_version": VERSION, "inventory": asdict(inventory), "checks": [asdict(check) for check in checks]}

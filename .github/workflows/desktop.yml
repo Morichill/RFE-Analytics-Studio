@@ -58,3 +58,7 @@ jobs:
         run: |
           python -m unittest discover -s tests -p test_archive_lifecycle.py -v
           python -m unittest discover -s tests -p test_project_workflows.py -v
+      - name: Test research methods and commissioning on simulator
+        run: |
+          python -m unittest discover -s tests -p test_research_methods.py -v
+          python -m unittest discover -s tests -p test_commissioning.py -v

@@ -1019,9 +1019,21 @@ class ResultsPage(QWidget):
                 steps = document.get("steps", ())
                 number = int(series.step)
                 step = steps[number - 1] if 1 <= number <= len(steps) else {}
+                runtime = None
+                journal = item.directory / "journal.jsonl"
+                if journal.is_file():
+                    with journal.open(encoding="utf-8-sig") as stream:
+                        for line in stream:
+                            event = json.loads(line)
+                            if event.get("event") == "step" and (event.get("cycle"), event.get("step")) == (
+                                selected_cycle, number
+                            ):
+                                runtime = event.get("args")
+                                break
                 sources.append({"run": item.title, "archive": item.directory.name, "cycle": selected_cycle,
                                 "step": number, "revision": document.get("revision") or None,
-                                "method_version": step.get("origin") or None, "settings": step.get("args"),
+                                "method_version": step.get("origin") or None,
+                                "settings": runtime if runtime is not None else step.get("args"),
                                 "recipe_sha256": file_digest(recipe) if recipe.is_file() else None,
                                 "results_sha256": file_digest(item.directory / "results.csv")})
             report.update(x_axis=first.axis_x, y_axis=first.axis_y, sources=sources)

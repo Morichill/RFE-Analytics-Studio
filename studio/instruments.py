@@ -473,7 +473,7 @@ def gw_sweep(args, cancel, configure_point, read_point):
         impedance = load_reading(result.values, "развёртки")
         actual = result.values["Частота теста"]
         result.x, result.y = [actual], [abs(impedance)]
-        result.x_label, result.y_label = "Частота, Гц", "Z, Ом"
+        result.x_label, result.y_label = "Частота, Гц", "|Z|, Ом"
         result.x_log = args["scale"] == "log"
         yield result
 
