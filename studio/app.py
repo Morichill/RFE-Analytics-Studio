@@ -750,7 +750,7 @@ class Studio(QMainWindow):
                               ("Просмотреть журнал обмена…", self.show_exchange_trace),
                               ("Просмотреть проблемы…", self.show_crashes),
                               ("Диагностика среды…", self.show_environment),
-                              ("Проверить прошивки…", self.show_firmware),
+                              ("Проверить совместимость…", self.show_firmware),
                               ("Нагрузка экрана…", self.open_performance),
                               ("Профиль прогона…", self.open_profile_report),
                               ("Открыть большие записи…", self.open_recording_parts),
@@ -926,12 +926,23 @@ class Studio(QMainWindow):
                        links=SOURCES)
 
     def show_firmware(self):
-        from .support import firmware_status
-        if self.demo:
-            QMessageBox.information(self, "Прошивки", "В демо-режиме используются виртуальные идентификаторы.")
+        from .firmware_diagnostics import firmware_report
+
+        details = firmware_report(self.devices)
+        if not details["devices"]:
+            QMessageBox.information(self, "Совместимость", "Сначала выполните опрос приборов.")
             return
-        details = [asdict(firmware_status(device)) for device in self.devices]
-        self.show_json("Совместимость", details)
+        path = self.state_path / "diagnostics" / "firmware.json"
+        notice = "Профили выбраны по результатам последнего опроса."
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_json(path, details)
+        except (OSError, ValueError):
+            notice = "Не удалось сохранить отчёт о совместимости."
+        for row in details["devices"]:
+            row["warning"] = tr(row["warning"])
+            row["limits"] = [tr(item) for item in row["limits"]]
+        self.show_json("Совместимость", details, notice=notice)
 
     def show_crashes(self):
         groups, unreadable = self.problems.snapshot()

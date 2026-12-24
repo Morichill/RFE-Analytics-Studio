@@ -10,7 +10,7 @@ from .experiment import Recipe
 from .model import Device, NAMES
 from .projects import migration
 from .results import describe_run, index_run
-from .support import firmware_status
+from .firmware_diagnostics import firmware_status
 
 
 ROOT = Path(__file__).resolve().parents[1]
