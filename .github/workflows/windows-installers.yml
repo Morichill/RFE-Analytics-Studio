@@ -32,6 +32,8 @@ jobs:
         with:
           python-version: '3.13'
           architecture: ${{ matrix.arch }}
+      - name: Verify interrupted installs and rollback safeguards
+        run: python -m unittest discover -s tests -p test_windows_releases.py -v
       - name: Fetch and verify packaging tools
         shell: pwsh
         run: |

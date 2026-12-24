@@ -1,6 +1,7 @@
 Unicode true
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
+!include "x64.nsh"
 !define KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Morichill.RFEAnalyticsStudio"
 Name "RFE Analytics Studio ${VER} (${ARCH})"
 OutFile "${OUTPUT}"
@@ -39,12 +40,9 @@ LangString InstallFailed ${LANG_ENGLISH} "Installation stopped. See install-log.
 
 Function .onInit
   SetShellVarContext current
-  System::Call 'kernel32::IsWow64Process2(p -1, *i2 .r0, *i2 .r1)i.r2'
-  IntOp $1 $1 & 0xFFFF
-  ${If} $2 == 0
-  ${OrIf} $1 != ${CPU}
+  ${IfNot} ${IsNativeMachineArchitecture} ${CPU}
     MessageBox MB_ICONSTOP "$(WrongArch)" /SD IDOK
-    SetErrorLevel 2
+    SetErrorLevel 20
     Abort
   ${EndIf}
 FunctionEnd
@@ -68,7 +66,7 @@ Section "RFE Analytics Studio" Application
   Goto install
 blocked:
   MessageBox MB_ICONSTOP "$(Occupied)" /SD IDOK
-  SetErrorLevel 2
+  SetErrorLevel 21
   Abort
 install:
   InitPluginsDir
@@ -82,11 +80,11 @@ install:
   Pop $0
   StrCmp $0 "0" installed
   MessageBox MB_ICONSTOP "$(InstallFailed)" /SD IDOK
-  SetErrorLevel 2
+  SetErrorLevel 23
   Abort
 unpack_failed:
   MessageBox MB_ICONSTOP "$(UnpackFailed)" /SD IDOK
-  SetErrorLevel 2
+  SetErrorLevel 22
   Abort
 installed:
   SetOutPath "$INSTDIR"

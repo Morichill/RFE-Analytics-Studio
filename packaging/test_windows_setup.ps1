@@ -2,8 +2,10 @@ param([string]$Bundle, [string]$Setup, [string]$Location)
 
 $ErrorActionPreference = 'Stop'
 $runtime = Join-Path $Bundle 'runtime\python.exe'
-$plan = Join-Path $Bundle 'examples\demo-1000.json'
 $work = Split-Path -Parent $Location
+$plan = Join-Path $work 'launcher-smoke.json'
+'{"version":1,"name":"Offline launcher smoke","repeats":1,"steps":[{"kind":"rigol","action":"capture","args":{}},{"kind":"gw","action":"measure","args":{}}]}' |
+    Set-Content -Encoding utf8 -LiteralPath $plan
 $previous = '1.8.0-ci'
 $version = (Get-Content -Raw -LiteralPath (Join-Path $Bundle 'release.json') | ConvertFrom-Json).version
 $oldPath = $env:PATH

@@ -4,6 +4,7 @@ from datetime import datetime
 from hashlib import sha256
 from importlib.metadata import distributions
 import json
+import ntpath
 import os
 from pathlib import Path, PureWindowsPath
 import re
@@ -68,6 +69,11 @@ def link(path):
     return path.is_symlink() or path.is_junction()
 
 
+def reserved_windows_name(name):
+    checker = getattr(ntpath, "isreserved", None)
+    return checker(name) if checker else PureWindowsPath(name).is_reserved()
+
+
 def inventory(root):
     for directory, folders, names in os.walk(root):
         folder = Path(directory)
@@ -91,7 +97,7 @@ def local_file(root, name):
     parts = name.split("/")
     if (parts[0].casefold() == "data" or name == BUILD_MANIFEST
             or any(not part or part in {".", ".."} or part.rstrip(" .") != part
-                   or PureWindowsPath(part).is_reserved() or re.search(r'[<>:"|?*\x00-\x1f]', part)
+                   or reserved_windows_name(part) or re.search(r'[<>:"|?*\x00-\x1f]', part)
                    for part in parts)):
         raise ValueError(f"Некорректный путь в манифесте · {name}")
     path = root.joinpath(*parts)
@@ -159,8 +165,8 @@ def prepare_runtime(archive, directory):
         seen = set()
         for item in source.infolist():
             name = item.filename
-            if (not re.fullmatch(r"[a-zA-Z0-9_.-]+", name) or name in {".", ".."}
-                    or PureWindowsPath(name).is_reserved() or name.casefold() in seen):
+            if (not re.fullmatch(r"[a-zA-Z0-9_.-]+", name) or name.endswith(".")
+                    or reserved_windows_name(name) or name.casefold() in seen):
                 raise ValueError("Неожиданный путь во встроенном Python")
             seen.add(name.casefold())
         source.extractall(directory)
