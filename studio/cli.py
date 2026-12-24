@@ -1,0 +1,497 @@
+import argparse
+from contextlib import ExitStack, contextmanager
+from dataclasses import asdict, replace
+import json
+import os
+from pathlib import Path
+import signal
+import sqlite3
+import sys
+from tempfile import TemporaryFile
+from threading import Event
+from time import monotonic
+
+from pyvisa.errors import VisaIOError
+
+from .cli_output import EventOutput
+from .data_export import batch_export
+from .datasets import atomic_json
+from .error_details import describe_error
+from .experiment import DeviceBindingError, Recipe, bind_recipe, run_recipe
+from .gw_load import file_path as load_file_path
+from .instruments import Instruments
+from .inventory import scan_inventory
+from .legacy_import import LegacyOptions, read_legacy, save_legacy
+from .model import Cancelled, pause
+from .projects import MANIFEST, load_project, project_root_for
+from .recovery import DiskGuard
+from .simulator import Simulator
+from .stands import Stand, StandStore
+
+
+ROOT = Path(__file__).resolve().parents[1]
+EXIT = {"completed": 0, "failed": 1, "invalid": 2, "out_of_limit": 3, "cancelled": 130}
+OUTCOME_CODES = {"completed": "ok", "failed": "execution_failed", "invalid": "invalid_request",
+                 "out_of_limit": "tolerance_exceeded", "cancelled": "cancelled"}
+OPERATION_ERRORS = (OSError, ValueError, RuntimeError, sqlite3.Error, VisaIOError)
+FORMATS = ("json", "events", "text")
+READ_OPERATIONS = {
+    "e7": {"status"},
+    "owon": {"measure", "channels", "power", "modes"},
+    "gw": {"measure", "profile", "typed", "load_measure"},
+    "rigol": {"measure", "profile"},
+    "wait": {"wait", "operator"},
+}
+
+
+class CliError(ValueError):
+    def __init__(self, code, message, **context):
+        super().__init__(message)
+        self.code, self.context = code, context
+
+
+class SignalEvent(Event):
+    def wait(self, timeout=None):
+        # On Windows a long native wait delays delivery of Python's signal handler.
+        deadline = monotonic() + timeout if timeout is not None else None
+        while not self.is_set():
+            remaining = deadline - monotonic() if deadline is not None else 0.1
+            if remaining <= 0:
+                break
+            super().wait(min(remaining, 0.1))
+        return self.is_set()
+
+
+def diagnostic(code, message, **context):
+    return {"level": "error", "code": code, "message": message, **context}
+
+
+def finish(emit, event, status, *, code=None, diagnostics=(), **data):
+    exit_code = EXIT[status]
+    emit.finish(event, status=status, exit_code=exit_code, code=code or OUTCOME_CODES[status],
+                diagnostics=list(diagnostics), **data)
+    return exit_code
+
+
+def unique_object(pairs):
+    values = {}
+    for key, value in pairs:
+        if key in values:
+            raise CliError("duplicate_parameter", f"Параметр задан дважды · {key}", parameter=key)
+        values[key] = value
+    return values
+
+
+def parse_assignments(recipe, assignments, parameter_file=None):
+    variables = {variable.name: variable for variable in recipe.variables}
+    external = {}
+    if parameter_file:
+        try:
+            external = json.loads(parameter_file.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_object)
+        except CliError:
+            raise
+        except (OSError, ValueError) as error:
+            raise CliError("parameters_file_invalid", str(error), path=str(parameter_file)) from error
+        if not isinstance(external, dict):
+            raise CliError("parameters_file_invalid", "Файл параметров должен содержать объект JSON",
+                           path=str(parameter_file))
+    command_line = {}
+    for item in assignments:
+        name, sep, value = item.partition("=")
+        if not sep or not name:
+            raise CliError("invalid_parameter", f"Ожидается NAME=VALUE · {item}")
+        if name in command_line:
+            raise CliError("duplicate_parameter", f"Параметр запуска задан дважды · {name}", parameter=name)
+        command_line[name] = value
+    overrides, origins = {}, {}
+    for name, value in (external | command_line).items():
+        source = "command_line" if name in command_line else "file"
+        if name not in variables:
+            raise CliError("unknown_parameter", f"Неизвестный параметр запуска · {name}", parameter=name, source=source)
+        try:
+            overrides[name] = replace(variables[name], value=value).normalized()
+        except ValueError as error:
+            raise CliError("invalid_parameter", str(error), parameter=name, source=source) from error
+        origins[name] = source
+    result = replace(recipe, variables=tuple(overrides.get(key, variable) for key, variable in variables.items()))
+    return result.normalized(), {key: asdict(value) for key, value in overrides.items()}, origins
+
+
+def load_stand(project, name):
+    store = StandStore((project.state if project else ROOT / ".studio-state") / "stands.json")
+    try:
+        stands, active = store.load(Stand("default", "Основной стенд"))
+    except (OSError, ValueError) as error:
+        raise CliError("stand_invalid", str(error), stand=name) from error
+    matches = [stand for stand in stands if (name or active) in (stand.id, stand.name)]
+    if len(matches) != 1:
+        raise CliError("stand_not_found", f"Стенд не найден или неоднозначен · {name}", stand=name)
+    return matches[0]
+
+
+def changing_steps(recipe):
+    return [{"step": index, "kind": step.kind, "action": step.action}
+            for index, step in enumerate(recipe.steps, 1)
+            if step.enabled and step.action not in READ_OPERATIONS.get(step.kind, ())]
+
+
+class CommandParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise CliError("usage_error", message)
+
+
+def stand_name(value):
+    if not value.strip():
+        raise argparse.ArgumentTypeError("Укажите имя или ID стенда")
+    return value
+
+
+def parser():
+    root = CommandParser(prog="python -m studio", description="Проверка, запуск и экспорт измерений")
+    commands = root.add_subparsers(dest="command", required=True)
+    for command in ("validate", "run"):
+        sub = commands.add_parser(command)
+        sub.add_argument("recipe", type=Path)
+        sub.add_argument("--project", type=Path)
+        mode = sub.add_mutually_exclusive_group(required=command == "run")
+        mode.add_argument("--stand", type=stand_name, help="Явно выбранный стенд для реального опроса")
+        mode.add_argument("--demo", action="store_true", help="Использовать виртуальные приборы")
+        sub.add_argument("--params", type=Path, help="Файл JSON с параметрами запуска")
+        sub.add_argument("--set", dest="assignments", metavar="NAME=VALUE", action="append", default=[],
+                         help="Переопределить значение из плана или файла --params")
+        sub.add_argument("--format", choices=FORMATS, default="json")
+        if command == "run":
+            sub.add_argument("--output", type=Path)
+            sub.add_argument("--allow-changes", action="store_true",
+                             help="Разрешить действия, которые могут менять состояние приборов")
+    export = commands.add_parser("export")
+    export.add_argument("runs", type=Path, nargs="+")
+    export.add_argument("--output", type=Path, required=True)
+    export.add_argument("--kind", choices=("xlsx", "parquet"), action="append", required=True)
+    export.add_argument("--naming", choices=("archive-title", "title"), default="archive-title")
+    export.add_argument("--format", choices=FORMATS, default="json")
+    legacy = commands.add_parser("import-legacy")
+    legacy.add_argument("sources", type=Path, nargs="+")
+    legacy.add_argument("--output", type=Path, required=True)
+    legacy.add_argument("--kind", choices=("auto", "e7", "ccd_nm", "ccd_pixel"), default="auto")
+    legacy.add_argument("--encoding", choices=("auto", "utf-8", "cp1251", "utf-16"), default="auto")
+    legacy.add_argument("--delimiter", choices=("auto", "comma"), default="auto")
+    legacy.add_argument("--format", choices=FORMATS, default="json")
+    return root
+
+
+def requested_format(argv):
+    choice = "json"
+    for index, argument in enumerate(argv):
+        if argument == "--":
+            break
+        if argument.startswith("--format="):
+            value = argument.partition("=")[2]
+        elif argument == "--format" and index + 1 < len(argv):
+            value = argv[index + 1]
+        else:
+            continue
+        if value in FORMATS:
+            choice = value
+    return choice
+
+
+@contextmanager
+def cancellation_signal(session):
+    def cancel(signum, _):
+        session.interruption = signal.Signals(signum).name
+        session.cancel.set()
+
+    with ExitStack() as restore:
+        for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+            if (signum := getattr(signal, name, None)) is not None:
+                previous = signal.signal(signum, cancel)
+                restore.callback(signal.signal, signum, previous)
+        yield
+
+
+def confirm(message, cancel):
+    pause(cancel)
+    print(message, file=sys.stderr, flush=True)
+    if not sys.stdin.isatty():
+        return False
+    print("Подтвердите словом yes: ", end="", file=sys.stderr, flush=True)
+    if os.name == "nt":
+        from msvcrt import getwch, kbhit
+        chars = []
+        while True:
+            pause(cancel, 0.05)
+            if not kbhit():
+                continue
+            char = getwch()
+            if char in "\r\n":
+                print(file=sys.stderr, flush=True)
+                return "".join(chars).strip().lower() == "yes"
+            if char in ("\x00", "\xe0"):
+                getwch()
+            elif char == "\b" and chars:
+                chars.pop()
+                print("\b \b", end="", file=sys.stderr, flush=True)
+            elif char.isprintable() and len(chars) < 80:
+                chars.append(char)
+                print(char, end="", file=sys.stderr, flush=True)
+    else:
+        from select import select
+        while not select([sys.stdin], [], [], 0.1)[0]:
+            pause(cancel)
+        pause(cancel)
+        return sys.stdin.readline().strip().lower() == "yes"
+
+
+def device_info(device):
+    return {"kind": device.kind, "address": device.address, "identity": device.identity,
+            "transport": device.transport, "stable_id": device.stable_id}
+
+
+def validate_resources(recipe):
+    planned_outputs = set()
+    for index, step in enumerate(recipe.steps, 1):
+        if not step.enabled:
+            continue
+        options = step.resolve(recipe.variables).args
+        paths = []
+        if step.kind == "s100":
+            if options.get("x_axis") == "нм":
+                paths.append(("calibration", False))
+            if step.action == "background" or options.get("subtract") == "Вкл":
+                paths.append(("dark_file", step.action == "background"))
+        elif step.kind == "gw":
+            if step.action == "load_measure":
+                paths.append(("load_file", False))
+            elif step.action == "correction" and options.get("correction") == "load":
+                paths.append(("load_file", True))
+        for key, output in paths:
+            if not (value := options.get(key)):
+                if key == "load_file":
+                    raise CliError("resource_missing", f"Шаг {index} · укажите файл поправки LOAD",
+                                   step=index, parameter=key)
+                continue
+            try:
+                path = load_file_path(value) if key == "load_file" else Path(value).resolve()
+            except (OSError, ValueError) as error:
+                raise CliError("resource_invalid", f"Шаг {index} · {error}",
+                               step=index, parameter=key, path=value) from error
+            if not output and not path.is_file() and path not in planned_outputs:
+                raise CliError("resource_missing", f"Шаг {index} · файл недоступен · {value}",
+                               step=index, parameter=key, path=str(path))
+            if output:
+                if not path.parent.is_dir() or path.is_dir() or (key == "load_file" and path.exists()):
+                    raise CliError("resource_output_unavailable", f"Шаг {index} · проверьте путь вывода · {value}",
+                                   step=index, parameter=key, path=str(path))
+                planned_outputs.add(path)
+
+
+def check_output(directory, recipe):
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        DiskGuard(directory, recipe.disk_reserve_mib).check(directory)
+        with TemporaryFile(dir=directory):
+            pass
+    except OSError as error:
+        raise CliError("output_unavailable", f"Каталог результатов · {error}", path=str(directory)) from error
+
+
+class Scenario:
+    def __init__(self, args, emit):
+        self.args, self.emit = args, emit
+        self.cancel = SignalEvent()
+        self.interruption = None
+        self.archive = None
+        self.executing = False
+        self.devices = None
+        self.inventory_notes = []
+        self.unavailable_devices = []
+        self.failure = None
+        self.mode = "demo" if args.demo else "stand" if args.stand else "offline"
+
+    def prepare(self, stack):
+        args = self.args
+        managed_data = os.environ.get("STUDIO_DATA")
+        managed_project = Path(managed_data) if managed_data and (Path(managed_data) / MANIFEST).is_file() else None
+        project_root = args.project or project_root_for(args.recipe) or managed_project
+        try:
+            project = load_project(project_root) if project_root else None
+        except (OSError, ValueError) as error:
+            raise CliError("project_invalid", str(error), path=str(project_root)) from error
+        try:
+            original = Recipe.load(args.recipe)
+        except (OSError, ValueError) as error:
+            raise CliError("recipe_invalid", str(error), path=str(args.recipe)) from error
+        try:
+            recipe, overrides, origins = parse_assignments(original, args.assignments, args.params)
+        except CliError:
+            raise
+        except ValueError as error:
+            raise CliError("override_conflict", str(error)) from error
+        validate_resources(recipe)
+        changes = changing_steps(recipe)
+        is_run = args.command == "run"
+        allowed = getattr(args, "allow_changes", False)
+        if is_run and args.stand:
+            if changes and not allowed:
+                raise CliError("changes_not_allowed", "Для этих действий требуется --allow-changes",
+                               operations=changes)
+            if any(step.enabled and step.action == "operator" for step in recipe.steps) and not sys.stdin.isatty():
+                raise CliError("operator_input_required", "Для подтверждения шага нужен интерактивный терминал")
+        stand = load_stand(project, args.stand) if args.stand or (args.demo and project) else None
+        default_output = Path(managed_data).resolve() / "runs" if managed_data else ROOT / "runs"
+        directory = None
+        if is_run:
+            directory = (args.output or (project.archive if project else default_output)).resolve()
+            if args.demo:
+                directory /= "demo"
+        pause(self.cancel)
+        backend, bound = None, None
+        if args.demo:
+            backend = Simulator(delay_scale=0)
+            self.devices, _ = backend.discover(())
+        elif args.stand:
+            try:
+                backend = Instruments(stand.visa_backend)
+                stack.callback(backend.close)
+                inventory = scan_inventory(backend, stand.addresses)
+                self.devices, self.inventory_notes = inventory.ready, list(inventory.notes)
+                self.unavailable_devices = [
+                    {"kind": item.kind, "model": item.model, "state": item.state,
+                     "endpoint": item.endpoint, "hint": item.hint}
+                    for item in inventory.usb if item.state != "ready"
+                ]
+            except OPERATION_ERRORS as error:
+                raise CliError("inventory_failed", str(error), stand=stand.id) from error
+        pause(self.cancel)
+        if self.devices is not None:
+            try:
+                bound = bind_recipe(recipe, self.devices, stand)
+            except DeviceBindingError as error:
+                raise CliError(error.code, str(error), step=error.step, kind=error.kind, target=error.target) from error
+            except (OSError, ValueError) as error:
+                raise CliError("binding_invalid", str(error)) from error
+        if directory is not None:
+            check_output(directory, recipe)
+        pause(self.cancel)
+        self.invocation = {
+            "schema": 1, "source": str(args.recipe.resolve()), "mode": self.mode,
+            "project": str(project.root) if project else None, "stand": args.stand,
+            "stand_id": stand.id if stand else None, "allow_changes": allowed,
+            "overrides": overrides, "override_sources": origins,
+        }
+        summary = {
+            "recipe": recipe.name, "repeats": recipe.repeats, "steps": len(recipe.steps), "mode": self.mode,
+            "devices_checked": bound is not None, "overrides": overrides, "override_sources": origins,
+            "requires_allow_changes": bool(changes), "changing_steps": changes,
+            "stand_id": stand.id if stand else None,
+            "bindings": [{"step": index, **device_info(device)} for index, device in enumerate(bound or (), 1) if device],
+        }
+        return recipe, backend, directory, stand, summary
+
+    def progress(self, event, data):
+        if event == "directory":
+            self.archive = Path(data)
+            atomic_json(self.archive / "invocation.json", self.invocation)
+            self.emit.progress(event, data=data, archive=data)
+        elif event == "cycle":
+            self.emit.progress(event, data=data, cycle=data)
+        elif event in {"step", "step_done", "step_limit", "step_skipped"}:
+            cycle, step = data[:2]
+            self.emit.progress(event, data=data, cycle=cycle, step=step)
+        elif event == "failure_details":
+            self.failure = data
+
+    def result(self, stack):
+        recipe, backend, directory, stand, summary = self.prepare(stack)
+        if self.args.command == "validate":
+            return "validate", "completed", summary
+        self.emit.progress("preflight", status="completed", **summary)
+        self.executing = True
+        state, detail, location = run_recipe(recipe, self.devices, backend, directory, self.cancel, self.progress,
+                                             stand, (lambda *_: True) if self.args.demo else confirm,
+                                             invocation=self.invocation)
+        outcome = {"detail": detail, "archive": str(location), "mode": self.mode,
+                   "journal": str(location / "journal.jsonl"), "invocation": str(location / "invocation.json"),
+                   "signal": self.interruption}
+        if self.failure:
+            outcome["technical"] = self.failure
+        return "finish", state, outcome
+
+
+def scenario_command(args, emit):
+    session = Scenario(args, emit)
+    try:
+        with cancellation_signal(session), ExitStack() as stack:
+            event, status, result = session.result(stack)
+    except (Cancelled, KeyboardInterrupt) as error:
+        event, status = "finish", "cancelled"
+        result = {"detail": str(error) or "Остановлено оператором", "signal": session.interruption,
+                  "mode": session.mode, "archive": str(session.archive) if session.archive else None}
+    except OPERATION_ERRORS as error:
+        status = "failed" if session.executing else "invalid"
+        event = "finish" if session.executing else args.command
+        details = describe_error(error, args.command)
+        code = error.code if isinstance(error, CliError) else OUTCOME_CODES[status]
+        context = error.context if isinstance(error, CliError) else {}
+        result = {"code": code, "error": str(error), "detail": str(error), "mode": session.mode,
+                  "diagnostics": [diagnostic(code, str(error), **context)],
+                  "technical_code": details.code, "archive": str(session.archive) if session.archive else None}
+    if "diagnostics" not in result and status in {"failed", "out_of_limit", "cancelled"}:
+        result["diagnostics"] = [diagnostic(OUTCOME_CODES[status], result["detail"])]
+    result["inventory"] = [device_info(device) for device in session.devices or ()]
+    result["inventory_notes"] = session.inventory_notes
+    result["unavailable_devices"] = session.unavailable_devices
+    return finish(emit, event, status, **result)
+
+
+def export_command(args, emit):
+    entries, manifests, diagnostics = [], [], []
+    root = args.output.resolve()
+    for kind in dict.fromkeys(args.kind):
+        def progress(index, total):
+            emit.progress("export_progress", kind=kind, current=index, total=total)
+
+        try:
+            manifest = batch_export(args.runs, root, kind, progress, naming=args.naming)
+            manifests.append(str(manifest))
+            rows = json.loads(manifest.read_text(encoding="utf-8"))["entries"]
+            entries.extend({"kind": kind, **row} for row in rows)
+            diagnostics.extend(diagnostic("export_item_failed", row["error"], kind=kind, source=row["source"])
+                               for row in rows if row["error"])
+        except OPERATION_ERRORS as error:
+            diagnostics.append(diagnostic("export_format_failed", str(error), kind=kind))
+    status = "failed" if diagnostics else "completed"
+    files = [str(root / row["output"]) for row in entries if row["output"]]
+    return finish(emit, "export", status, code="export_failed" if diagnostics else None, diagnostics=diagnostics,
+                  manifest=manifests[0] if manifests else None, manifests=manifests, files=files, entries=entries)
+
+
+def import_command(args, emit):
+    entries = []
+    options = LegacyOptions(args.kind, args.encoding, args.delimiter)
+    for source in args.sources:
+        try:
+            data = read_legacy(source, options)
+            output = save_legacy(data, args.output)
+            entries.append({"source": str(source), "archive": str(output), "error": "", **data.metadata})
+        except (OSError, ValueError) as error:
+            entries.append({"source": str(source), "archive": None, "error": str(error)})
+    diagnostics = [diagnostic("import_failed", item["error"], source=item["source"]) for item in entries if item["error"]]
+    status = "failed" if diagnostics else "completed"
+    return finish(emit, "import-legacy", status, diagnostics=diagnostics, entries=entries)
+
+
+def main(argv):
+    try:
+        args = parser().parse_args(argv)
+    except CliError as error:
+        command = argv[0] if argv and argv[0] in {"validate", "run", "export", "import-legacy"} else "cli"
+        return finish(EventOutput(requested_format(argv)), command, "invalid", code=error.code,
+                      diagnostics=[diagnostic(error.code, str(error))], error=str(error))
+    emit = EventOutput(args.format)
+    if args.command == "export":
+        return export_command(args, emit)
+    if args.command == "import-legacy":
+        return import_command(args, emit)
+    return scenario_command(args, emit)

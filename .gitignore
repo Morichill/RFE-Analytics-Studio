@@ -1,0 +1,16 @@
+.venv/
+.studio-env/
+__pycache__/
+*.pyc
+runs/
+.studio-state/
+/OLD/
+/verification/*
+!/verification/qualification-1000.csv
+.project-locks/
+studio-project.json
+studio-project.json.v*.backup
+.env
+.env.*
+*.pem
+*.key

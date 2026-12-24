@@ -1,0 +1,11 @@
+{
+  "id": "rfe.virtual-temperature",
+  "title": "Учебный термометр",
+  "entry": "virtual.py",
+  "permissions": "Виртуальное измерение без аппаратного доступа",
+  "firmware_notes": "Все параметры доступны в версии API 1",
+  "api": 1,
+  "parameters": {
+    "zero": {"label": "Сдвиг нуля, °C", "type": "number", "default": 0.0, "min": -10, "max": 10}
+  }
+}

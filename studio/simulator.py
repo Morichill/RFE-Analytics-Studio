@@ -1,0 +1,271 @@
+from dataclasses import asdict
+from math import atan2, cos, exp, log, pi, sin, tau
+from threading import Lock
+
+from .instruments import impedance_result, owon_panel, sweep_frequencies
+from .e7_status import E7Frame, E7_STATUS_UNITS, segment_frequencies
+from .gw_lcr import decoded_reading
+from .gw_load import LoadConditions, UNITS as LOAD_UNITS, parse_pair, process_load
+from .scope_tools import waveform_metrics
+from .model import Device, NAMES, Result, pause
+from .power import active_limits, check_setpoint
+from .spectrum import CALIBRATION, apply_background, apply_dark_file, spectrum_result, wavelengths
+from .spectrum_processing import pick_exposure, spectrum_roi, wavelength_profile
+from .simulation_tools import PROFILES
+
+
+class Simulator:
+    def __init__(self, delay_scale=1.0, profile=None, fault=None, replay=None):
+        self.delay_scale = delay_scale
+        self.profile = profile or next(iter(PROFILES.values()))
+        self.fault = fault
+        self.replay = replay
+        self.calls = {}
+        self.lock = Lock()
+        self.output = [False] * 3
+        self.volts = [0.0] * 3
+        self.amps = [0.01] * 3
+        self.frequency = 1000
+        self.bias = 0.0
+        self.gw_frequency = 1000.0
+        self.gw_level = 1.0
+        self.gw_pair = "Cp-D"
+        self.gw_trigger = "INT"
+        self.scope_volts = 1.0
+        self.scope_time = 0.001
+        self.armed = False
+        self.backgrounds = {}
+
+    def discover(self, manual):
+        return [
+            Device(kind, f"DEMO::{kind.upper()}", NAMES[kind] + ("Z-E" if kind == "rigol" else ""), "demo")
+            for kind in NAMES if kind != "wait"
+        ], []
+
+    def repeat_context(self):
+        with self.lock:
+            return {"profile": asdict(self.profile),
+                    "fault": {**asdict(self.fault), "already_called": self.calls.get(self.fault.kind, 0)}
+                    if self.fault else None,
+                    "replay": {"source": self.replay.source, "index": self.replay.index} if self.replay else None}
+
+    def execute(self, device, action, args, cancel, register_output=None):
+        with self.lock:
+            self.calls[device.kind] = operation = self.calls.get(device.kind, 0) + 1
+            if self.replay:
+                yield from self.replay.execute(device, action, args, cancel)
+                return
+        if self.fault and self.fault.kind == device.kind and self.fault.after == operation:
+            pause(cancel, self.fault.seconds)
+            if self.fault.mode == "disconnect":
+                raise OSError("Искусственный отказ · соединение разорвано")
+            if self.fault.mode == "timeout":
+                raise TimeoutError("Искусственный отказ · ожидание истекло")
+            yield Result({"Статус": "Перегрузка", "Источник симуляции": "Искусственный отказ"})
+            return
+        for result in self.generate(device, action, args, cancel, register_output):
+            result.values["Источник симуляции"] = self.profile.name
+            yield result
+
+    def generate(self, device, action, args, cancel, register_output=None):
+        pause(cancel, 0.12 * self.delay_scale)
+        kind = device.kind
+        if kind == "e7":
+            if action == "bias":
+                before, self.bias = self.bias, args["bias"]
+                yield Result({"Смещение задано": self.bias, "Смещение до": before, "Смещение считано": self.bias,
+                              "Статус": "Демо"}, {key: "В" for key in ("Смещение задано", "Смещение до", "Смещение считано")})
+                return
+            if action == "status":
+                frame = E7Frame(self.frequency, 180.0, -0.5, self.bias, 0x81, 0, 1, 3)
+                yield Result({"Статус": "Готово", **frame.values()}, E7_STATUS_UNITS)
+                return
+            frequencies = (segment_frequencies(args["segments"]) if action == "segments"
+                           else sweep_frequencies(args) if action == "sweep"
+                           else [args["frequency"] or self.frequency])
+            for frequency in frequencies:
+                pause(cancel, args["settle"] * self.delay_scale)
+                self.frequency = frequency
+                reactance = -1 / (tau * frequency * self.profile.capacitance_f)
+                resistance = self.profile.series_ohm + 2 * log(frequency)
+                impedance = complex(resistance, reactance)
+                frame = frequency, abs(impedance), atan2(reactance, resistance), self.bias, 128
+                result = impedance_result(frame, args["pair"], args["circuit"])
+                if action in ("sweep", "segments") and result.values[next(iter(result.values))] is not None:
+                    key = next(iter(result.values))
+                    result.x, result.y = [frequency], [result.values[key]]
+                    result.x_label, result.y_label = "Частота, Гц", f"{key}, {result.units[key]}"
+                    result.x_log = args.get("scale") == "log"
+                yield result
+            return
+        if kind == "s100":
+            if action == "auto_exposure":
+                if args["sync"] != "ПК":
+                    raise ValueError("Подбор экспозиции требует запуск от ПК")
+                yield pick_exposure(lambda exposure: next(self.execute(
+                    device, "capture", {**args, "exposure_ms": exposure, "subtract": "Выкл", "roi": "", "averages": 1}, cancel)),
+                    args["exposure_min"], args["exposure_max"], args["peak_target"], args["noise_floor"])
+                return
+            metadata, bounds = {}, None
+            if args["x_axis"] == "нм":
+                if args["calibration"]:
+                    x, metadata, bounds = wavelength_profile(args["calibration"], device.address.split("::")[-1], wavelengths)
+                elif CALIBRATION.is_file():
+                    x = wavelengths(CALIBRATION)
+                else:
+                    x = [350 + index * 0.18 for index in range(3648)]
+                axis = "λ, нм"
+            else:
+                x, axis = list(range(3648)), "Канал"
+            dark = [210 + 22 * cos(i / 12) for i in range(len(x))]
+            y = dark if action == "background" else [dark[i] + sum(
+                height * exp(-((i - center) / width) ** 2)
+                for center, height, width in ((510, 4200, 38), (1040, 6800, 70), (1680, 2500, 53), (2510, 3700, 118))
+            ) * args["exposure_ms"] / 100 * self.profile.spectrum_scale for i in range(len(x))]
+            if args.get("dark_file"):
+                y, details = apply_dark_file(device, action, args, y)
+                metadata.update(details)
+            else:
+                y = apply_background(self.backgrounds, device, action, args, y)
+            if args.get("roi"):
+                metadata.update(spectrum_roi(x, y, args["roi"], bounds))
+            if action == "arm":
+                metadata.update({"Режим": "Внешний фронт (демо)", "Статус запуска": "Кадр получен"})
+            result = spectrum_result(x, y, axis, args)
+            result.values.update(metadata)
+            yield result
+            return
+        if kind == "owon":
+            if action == "modes":
+                yield Result({"Последовательно": "ВЫКЛ", "Параллельно": "ВЫКЛ", "Tracking": "ВЫКЛ"})
+                return
+            if action in ("channels", "power"):
+                samples = []
+                for volts, amps, output in zip(self.volts, self.amps, self.output, strict=True):
+                    actual = volts if output else 0
+                    samples.append((actual, min(amps, actual / self.profile.load_ohm), output))
+                yield owon_panel(samples, tuple(zip(self.volts, self.amps, strict=True)), args.get("channel"))
+                return
+            index = args["channel"] - 1
+            limits = active_limits.get()
+            if action == "set":
+                if limits and limits.configured:
+                    check_setpoint(limits, args)
+                self.volts[index], self.amps[index] = args["volts"], args["amps"]
+            if action == "output_on":
+                if limits and limits.configured:
+                    limits.check(index + 1, self.volts[index], self.amps[index])
+                if not self.output[index] and register_output:
+                    register_output(index + 1)
+                self.output[index] = True
+            elif action == "output_off":
+                self.output[index] = False
+            volts = self.volts[index] if self.output[index] else 0
+            amps = min(self.amps[index], volts / self.profile.load_ohm)
+            yield Result({"U": volts, "I": amps, "Канал": index + 1,
+                          "Выход": "ВКЛ" if self.output[index] else "ВЫКЛ",
+                          "U зад.": self.volts[index], "I зад.": self.amps[index]},
+                         {"U": "В", "I": "А", "U зад.": "В", "I зад.": "А"})
+            return
+        if kind == "gw":
+            if action == "load_measure" or action == "correction" and args["correction"] == "load":
+                if self.gw_pair != "R-X" or self.gw_trigger != "INT":
+                    raise ValueError("Для LOAD выберите на GW Instek пару R-X и внутренний запуск INT")
+                conditions = LoadConditions(device.identity, self.gw_frequency, self.gw_level,
+                                            args["load_fixture"].strip(), self.gw_trigger, simulation=True)
+                impedance = (parse_pair(args["load_nominal"]) if action == "correction" else
+                             complex(self.profile.series_ohm, -1 / (tau * self.gw_frequency * self.profile.capacitance_f)))
+                yield Result(process_load(action, args, conditions, lambda count: [impedance * (1.012 + 0.009j)] * count),
+                             LOAD_UNITS)
+                return
+            if action in ("profile", "configure", "trigger_setup", "trigger_read", "typed", "correction"):
+                if action == "configure":
+                    self.gw_frequency, self.gw_level, self.gw_pair = args["frequency"], args["test_level"], args["pair"]
+                if action == "trigger_setup":
+                    self.gw_trigger = args["trigger_source"]
+                if action == "trigger_read" and args["trigger_source"] != self.gw_trigger:
+                    raise ValueError(f"В демо-стенде выбран источник {self.gw_trigger}")
+                values = {"Профиль SCPI": "LCR-76100 · REV E8.12 (демо)", "Режим": self.gw_pair,
+                          "Частота теста": self.gw_frequency, "Уровень теста": self.gw_level,
+                          "Источник запуска": self.gw_trigger}
+                units = {"Частота теста": "Гц", "Уровень теста": "В"}
+                if action in ("typed", "trigger_read"):
+                    impedance = complex(self.profile.series_ohm, -1 / (tau * self.gw_frequency * self.profile.capacitance_f))
+                    pairs = {"Cp-D": (self.profile.capacitance_f, 0.0143),
+                             "Cs-D": (self.profile.capacitance_f, 0.0143),
+                             "Z-θ": (abs(impedance), atan2(impedance.imag, impedance.real) * 180 / pi),
+                             "R-X": (impedance.real, impedance.imag)}
+                    first, second = pairs.get(self.gw_pair, (self.profile.capacitance_f, 0.0143))
+                    measured, measured_units = decoded_reading(f"{first},{second},OK", self.gw_pair)
+                    values.update(measured)
+                    units.update(measured_units)
+                if action == "correction":
+                    values.update({"Компенсация": args["correction"], "Итог": "PASS", "Ответ": "Демо"})
+                yield Result(values, units)
+                return
+            capacitance = self.profile.capacitance_f * (47.15 / 47)
+            yield Result({"Параметр 1": capacitance, "Параметр 2": 0.0143,
+                          "Ответ": f"{capacitance:.5E},1.43000E-02,OK"})
+            return
+        if action == "profile":
+            yield Result({"Модель": "DS1202Z-E (демо)", "Идентификатор": device.identity, "Два канала и RAW": "Поддерживаются"})
+        elif action == "trigger":
+            yield Result({"Источник триггера": f"CHAN{args['channel']}", "Фронт": args["slope"],
+                          "Развёртка": args["trigger_mode"], "Порог задан": args["trigger_level"],
+                          "Порог считан": args["trigger_level"]}, {"Порог задан": "В", "Порог считан": "В"})
+        elif action == "memory":
+            first, count = args["first_point"], args["point_count"]
+            if first + count - 1 > 24_000_000:
+                raise ValueError("Диапазон превышает демо-память")
+            for start in range(first, first + count, args["block_points"]):
+                pause(cancel)
+                end = min(first + count, start + args["block_points"])
+                x = [(index - 1) * self.scope_time / 100 for index in range(start, end)]
+                y = [self.profile.signal_peak_v * sin(t * tau * self.profile.signal_hz) for t in x]
+                yield Result({"Идентификатор": device.identity, "Формат": "Демо RAW/BYTE", "Первый отсчёт": start,
+                              "Последний отсчёт": end - 1}, {}, x, y, "Время, с", "Напряжение, В")
+        elif action == "single_ready":
+            self.armed = True
+            yield Result({"Триггер": "WAIT"})
+        elif action in ("capture", "dual", "metrics", "trigger_capture"):
+            if action == "trigger_capture" and not self.armed:
+                raise TimeoutError("Демо · триггер не взведён")
+            self.armed = False
+            x = [(i - 600) * self.scope_time / 100 for i in range(1200)]
+            selected = args.get("channel", 1)
+            factor = 1 if selected == 1 else 0.6
+            y = [factor * self.profile.signal_peak_v * sin(t * tau * self.profile.signal_hz +
+                                                         (selected - 1) * pi / 3) for t in x]
+            if action == "trigger_capture":
+                y = [0 if t < 0 else self.profile.signal_peak_v * (1 - exp(-t / 0.00015)) for t in x]
+            if action == "metrics":
+                yield waveform_metrics(x, y)
+            else:
+                alternate = {"CH2, В": [0.6 * self.profile.signal_peak_v * sin(t * tau * self.profile.signal_hz +
+                                                                              pi / 3) for t in x]} if action == "dual" else {}
+                values = {"Канал": selected, "Точек": len(x), "Vpp": max(y) - min(y), "Идентификатор": device.identity}
+                if action == "trigger_capture":
+                    values["Триггер"] = "STOP"
+                yield Result(values,
+                             {"Vpp": "В"}, x, y, "Время, с", "CH1, В" if alternate else "Напряжение, В", traces=alternate)
+        elif action == "measure":
+            yield Result({"Vpp": (2.0 if args["channel"] == 1 else 1.2) * self.profile.signal_peak_v,
+                          "f": self.profile.signal_hz},
+                         {"Vpp": "В", "f": "Гц"})
+        elif action == "setup":
+            self.scope_volts, self.scope_time = args["volt_div"], args["time_div"]
+            yield Result({"В/дел": self.scope_volts, "с/дел": self.scope_time})
+        else:
+            yield Result({"Команда": action})
+
+    def disable_output(self, device, channel):
+        self.output[channel - 1] = False
+
+    def power_snapshot(self, device):
+        return list(self.output)
+
+    def ready_for_read(self, device):
+        return device in self.discover(())[0]
+
+    def close(self):
+        pass

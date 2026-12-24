@@ -1,0 +1,3407 @@
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, replace
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+from threading import Event
+
+from PySide6.QtCore import QItemSelectionModel, QObject, QProcess, QSettings, QSignalBlocker, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QActionGroup, QDesktopServices, QFont, QKeySequence, QShortcut
+from PySide6.QtWidgets import (
+    QApplication, QGridLayout, QHBoxLayout, QHeaderView, QProgressBar,
+    QSizePolicy, QStackedWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+)
+from .localized_widgets import (
+    QCheckBox, QComboBox, QDialog, QFileDialog, QInputDialog,
+    QLineEdit, QMainWindow, QMenuBar, QMessageBox, QPlainTextEdit, QSpinBox,
+    QTableWidget, PlotWidget,
+)
+
+from .blocks import BlockLibrary
+from .archive_catalog import ArchiveCatalog, TraceTable
+from .archive_dialog import BigTableDialog, CatalogDialog
+from .analysis_dialog import AnalysisDialog, prepare_analysis
+from .accessibility import (
+    COMMANDS, FOCUS_GROUPS, FOCUS_KEYS, PAGE_COMMANDS, CommandDialog, NavigationKeys,
+    ShortcutDialog, ViewScale, focus_first, keymap, set_locale, show_contrast, show_error, ui_style,
+)
+from .error_details import ErrorDetails, describe_error
+from .localization import LANGUAGES, language, tr
+from .connection_dialog import ConnectionDialog
+from .edit_history import EditHistory, EditState
+from .experiment import MAX_RECIPE_STEPS, Recipe, Step, bind_recipe, export_results, json_line, run_recipe, timestamp
+from .datasets import atomic_json, inspect_dataset
+from .data_export import ExportSelection, batch_export, export_run
+from .legacy_import import LegacyOptions, read_legacy, save_legacy
+from .flow import compile_flow
+from .instruments import Instruments
+from .inventory import Inventory, scan_inventory, targeted_scan
+from .inventory_dialog import DeviceHistoryDialog, InventoryDialog
+from .live_check import save_checks, verify_live
+from .load_estimate import estimate_load
+from .model import ACTIONS, Cancelled, NAMES, pause
+from .plan_dialog import PlanOptions
+from .planning import RunMetadata, parse_column
+from .power import POWER_CHANGES, channel_rule, confirm_channel, enforce_limits, stop_managed_outputs
+from .power_program import ramp, sequence
+from .qualification import stress_recipe
+from .profiles import DeviceProfiles
+from .project_dialogs import ProjectDialog, ProjectSettingsDialog, open_project_folder
+from .projects import Project, ViewDefaults, effective_view, prepare_project, update_project
+from .resource_lock import ResourceBusy
+from .recovery import Checkpoint, DiskGuard, resume_position, verify_checkpoint
+from .recording import RecordingPlan, run_recording, verify_recording
+from .revisions import RevisionLibrary, describe_changes
+from .services import ServiceMonitor, ServiceSettings
+from .run_dialogs import QueueDialog, TimelineDialog
+from .run_queue import RunControl, RunQueue
+from .stands import Stand, StandStore
+from .synchronization import SyncSettings
+from .telemetry import DISPLAY_EVENTS, Telemetry, TelemetrySettings
+from .stand_dialog import StandDialog
+from .sample_dialog import SampleDialog
+from .samples import SampleLibrary
+from .results import ResultsPage, describe_associations, describe_run, discover_runs, index_run, match_series, read_series
+from .simulator import Simulator
+from .variable_dialog import VariableDialog
+from .widgets import (
+    ACCENTS, GLYPHS, SUBTITLES, InstrumentPanel, StepDialog, StepTable, button, frame, header, label, scroll,
+)
+from .workbench import Workbench
+
+
+ROOT = Path(__file__).resolve().parents[1]
+STYLE = """
+QWidget { color: #e7eef8; font-size: 13px; font-family: "Segoe UI"; }
+QMainWindow, QStackedWidget, QDialog, QScrollArea, QWidget#workspacePage { background: #101721; }
+QWidget#sidebar { background: #141d2a; border-right: 1px solid #253448; }
+QFrame#card, QFrame#readout, QFrame#summary {
+    background: #172230; border: 1px solid #2a3a50; border-radius: 12px;
+}
+QFrame#readout { background: #111c28; }
+QFrame#summary { background: #182b36; border-color: #30515b; }
+QFrame#footer { background: #141d2a; border-top: 1px solid #253448; }
+QLabel#brand { font-size: 21px; font-weight: 750; color: #f3f8ff; }
+QLabel#brandDetail { color: #6bd8bc; font-size: 11px; font-weight: 700; }
+QLabel#pageTitle { font-size: 30px; font-weight: 750; color: #f3f8ff; }
+QLabel#sectionTitle { font-size: 15px; font-weight: 650; color: #eaf3ff; }
+QLabel#secondary { color: #a9bbcf; }
+QLabel#deviceIcon { font-size: 24px; font-weight: 700; }
+QLabel#connection { font-size: 12px; color: #a9bbcf; }
+QLabel#mode { color: #79e1c4; font-weight: 700; }
+QLabel#measurement { font-size: 32px; font-family: Consolas; font-weight: 650; }
+QLabel#benchValue { font-size: 16px; font-family: Consolas; font-weight: 650; }
+QPushButton, QComboBox, QLineEdit, QSpinBox {
+    padding: 6px 10px; min-height: 20px; border-radius: 6px;
+    background: #1d2b3c; border: 1px solid #354960; color: #e7eef8;
+}
+QComboBox, QLineEdit, QSpinBox { background: #121b28; }
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus { border-color: #51cbae; }
+QPushButton:hover { background: #283d52; border-color: #546f89; }
+QPushButton:pressed { background: #111c28; }
+QPushButton#primary {
+    background: #65dec0; color: #0c2622; border-color: #65dec0; font-weight: 700;
+}
+QPushButton#primary:hover { background: #96ecd6; border-color: #96ecd6; }
+QPushButton#stop { color: #ffc0c5; background: #392733; border-color: #653e52; }
+QPushButton#stop:hover { background: #583246; }
+QPushButton#subtle { background: transparent; padding: 2px 9px; color: #b7c8da; }
+QPushButton#subtle:hover { background: #283d52; color: #f3f8ff; }
+QPushButton:disabled, QPushButton#primary:disabled, QPushButton#stop:disabled {
+    background: #1a2533; border-color: #29394b; color: #76899e;
+}
+QPushButton#navigation {
+    text-align: left; padding-left: 12px; border: 1px solid transparent;
+    background: transparent; color: #b7c8da;
+}
+QPushButton#navigation:hover { background: #1e2d3e; }
+QPushButton#navigation:checked { color: #8ae8cd; background: #213940; border-color: #365761; }
+QComboBox QAbstractItemView { background: #172230; color: #e7eef8; selection-background-color: #2a4b59; }
+QPlainTextEdit, QTableWidget {
+    background: #101721; border: 1px solid #2a3a50; border-radius: 8px; gridline-color: #2a3a50;
+    alternate-background-color: #172230; selection-background-color: #264852;
+}
+QHeaderView::section {
+    background: #1a293a; color: #ccd9e9; padding: 7px; border: none; border-bottom: 1px solid #344962;
+}
+QProgressBar { background: #24354a; border: none; border-radius: 3px; max-height: 5px; }
+QProgressBar::chunk { background: #65dec0; border-radius: 3px; }
+QToolTip { color: #e7eef8; background: #213345; border: 1px solid #45617a; }
+QTabWidget::pane { border: 1px solid #2a3a50; border-radius: 7px; background: #101721; }
+QTabBar::tab { background: #172230; color: #afc0d3; padding: 8px 18px; border: 1px solid #2a3a50; }
+QTabBar::tab:selected { background: #213940; color: #8ae8cd; }
+"""
+
+
+class JobSignals(QObject):
+    event = Signal(str, object)
+    finished = Signal(str, object, object)
+
+
+class Studio(QMainWindow):
+    def __init__(self, demo=False, initial_scan=True, project=None, ui_language=None):
+        super().__init__()
+        self.settings = QSettings("RFE", "Analytics Studio")
+        selected = ui_language or self.settings.value("ui_language", "ru", type=str)
+        regional = self.settings.value("locale", selected, type=str)
+        set_locale(selected if selected in LANGUAGES else "ru", regional if regional in LANGUAGES else None)
+        self.project = project
+        self.state_path = project.state if project else ROOT / ".studio-state"
+        self.archive_path = project.archive if project else ROOT / "runs"
+        self.setWindowTitle(f"{project.title} · RFE Analytics Studio" if project else "RFE Analytics Studio")
+        self.resize(1240, 850)
+        self.setMinimumSize(560, 440)
+        self.demo = demo
+        self.devices = []
+        self.inventory = None
+        self.usb_dialog = None
+        self.profiles = DeviceProfiles(self.state_path / "devices.sqlite3")
+        self.steps = []
+        self.edits = EditHistory()
+        self.saved_draft = None
+        self.revision = ""
+        self.variables = ()
+        self.plan_metadata = RunMetadata()
+        self.sample = None
+        self.sample_library = SampleLibrary(self.state_path / "samples.json")
+        self.block_library = BlockLibrary(self.state_path / "blocks.json")
+        self.revision_library = RevisionLibrary(self.state_path / "revisions", project.root if project else None)
+        self.cycle_table = ()
+        self.sweep_plan = None
+        self.flow = ()
+        self.parallel = ()
+        self.sync_settings = SyncSettings()
+        self.calibrations, self.uncertainty = (), None
+        self.storage_mode = "both"
+        self.repeat_of = ""
+        self.catalog_search = ""
+        self.disk_reserve_mib = 64
+        self.telemetry_settings = TelemetrySettings()
+        self.service_settings = ServiceSettings()
+        self.service_monitor = None
+        self.last_service_diagnostic = None
+        self.telemetry = None
+        self.telemetry_dialog = None
+        self.run_foreign = False
+        self.pending_operator = None
+        self.run_queue = RunQueue(self.state_path / "run-queue.sqlite3")
+        self.queue_dialog = None
+        self.timeline_dialog = None
+        self.queue_active = False
+        self.active_queue_job = None
+        self.run_control = None
+        self.manual_power = RunControl()
+        self.emergency_running = False
+        self.records = {}
+        self.snapshot_records = []
+        self.external_runs = {}
+        self.preview_on_scan = demo
+        self.busy = ""
+        self.closed_requested = False
+        self.cancel = Event()
+        self.error_path = self.state_path / "last-error.json"
+        try:
+            saved_error = json.loads(self.error_path.read_text(encoding="utf-8"))
+            self.details = ErrorDetails(**{key: value for key, value in saved_error.items() if key != "time"})
+            if not all(isinstance(value, str) for value in asdict(self.details).values()):
+                self.details = None
+        except (OSError, ValueError, TypeError, AttributeError):
+            self.details = None
+        self.job_operation = ""
+        self.job_resource = ""
+        self.job_failure = None
+        self.manual = [] if project else self.settings.value("addresses", [], type=list) or []
+        self.visa_backend = "auto" if project else self.settings.value("visa_backend", "auto", type=str)
+        default = Stand("default", "Основной стенд", tuple(self.manual), self.visa_backend)
+        self.stand_store = StandStore(self.state_path / "stands.json")
+        self.stand_error = ""
+        try:
+            self.stands, self.stand_id = self.stand_store.load(default)
+        except (OSError, ValueError) as error:
+            self.stand_error = str(error)
+            self.stands, self.stand_id = (default,), default.id
+        self.active_stand = next(stand for stand in self.stands if stand.id == self.stand_id)
+        self.manual, self.visa_backend = list(self.active_stand.addresses), self.active_stand.visa_backend
+        self.last_directory = ""
+        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="RFE")
+        self.emergency_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="RFE-power")
+        self.signals = JobSignals(self)
+        self.signals.event.connect(self.on_event)
+        self.signals.finished.connect(self.finished)
+        self.hardware = Instruments()
+        self.simulation = Simulator()
+        self.panels = {}
+        self.navigation = {}
+        self.cards = {}
+        self.build()
+        self.build_preferences()
+        self.telemetry_timer = QTimer(self)
+        self.telemetry_timer.timeout.connect(self.show_pending_telemetry)
+        self.saved_draft = self.draft_signature()
+        self.refresh_plan_info()
+        self.switch_page("bench")
+        self.update_devices([])
+        if project and project.plan:
+            try:
+                self.apply_recipe(Recipe.load(project.plan))
+            except (OSError, ValueError) as error:
+                self.status.setText(f"{tr('Не удалось открыть стартовый план')} · {error}")
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.draw)
+        self.timer.start(80)
+        self.scan_timer = QTimer(self)
+        self.scan_timer.timeout.connect(self.periodic_scan)
+        self.scan_timer.start(30000)
+        self.backup_timer = QTimer(self)
+        self.backup_timer.timeout.connect(self.check_backup_schedule)
+        self.backup_timer.start(60000)
+        if initial_scan:
+            QTimer.singleShot(100, self.detect)
+
+    @property
+    def instruments(self):
+        return self.simulation if self.demo else self.hardware
+
+    def build(self):
+        root = QWidget()
+        self.setCentralWidget(root)
+        arrangement = QHBoxLayout(root)
+        arrangement.setContentsMargins(0, 0, 0, 0)
+        arrangement.setSpacing(0)
+        sidebar = QWidget()
+        sidebar.setObjectName("sidebar")
+        self.screen_layout = None
+        side = QVBoxLayout(sidebar)
+        side.setContentsMargins(14, 24, 14, 16)
+        side.setSpacing(7)
+        side.addWidget(label("RFE Analytics", "brand"))
+        side.addWidget(label("STUDIO", "brandDetail"))
+        side.addSpacing(15)
+        self.pages = QStackedWidget()
+        for key, title in (("bench", "Рабочий стол"), ("devices", "Подключения"),
+                           ("recipe", "Эксперимент"), ("results", "Результаты"),
+                           *((kind, NAMES[kind]) for kind in SUBTITLES)):
+            nav = button(title, "navigation")
+            nav.setCheckable(True)
+            nav.clicked.connect(lambda checked=False, page=key: self.switch_page(page))
+            self.navigation[key] = nav
+            side.addWidget(nav)
+            if key == "bench":
+                self.bench = page = Workbench(self.state_path / "workbench.json")
+                page.panel_requested.connect(self.switch_page)
+                page.sample_requested.connect(self.snapshot)
+                page.demo_recipe_requested.connect(self.demo_recipe)
+                page.demo_stress_requested.connect(self.demo_stress)
+                page.export_requested.connect(self.export_snapshot)
+            elif key == "devices":
+                page = self.overview()
+            elif key == "recipe":
+                page = self.recipe_page()
+            elif key == "results":
+                self.results = page = ResultsPage()
+                page.report_templates = self.state_path / "report-templates.json"
+                page.refresh_requested.connect(self.refresh_archive)
+                page.folder_requested.connect(self.open_archive_folder)
+                page.index_requested.connect(self.load_archive_index)
+                page.series_requested.connect(self.load_archive_series)
+                page.associations_requested.connect(self.load_associations)
+                page.dataset_requested.connect(self.load_dataset)
+                page.catalog_requested.connect(self.open_catalog)
+                page.full_table_requested.connect(self.open_full_table)
+                page.analysis_requested.connect(self.open_analysis)
+                page.statistics_requested.connect(self.open_statistics)
+                page.layers_requested.connect(self.load_layers)
+                page.repeat_requested.connect(self.repeat_configuration)
+                page.legacy_requested.connect(self.open_legacy)
+                page.export_runs_requested.connect(self.export_runs)
+                page.export_one_requested.connect(self.export_one_run)
+                page.reference_requested.connect(self.reference_job)
+                page.review_requested.connect(self.review_job)
+            else:
+                page = InstrumentPanel(key)
+                self.panels[key] = page
+                page.run_requested.connect(self.run_manual)
+                page.step_requested.connect(self.add_current)
+                page.export_requested.connect(self.export_manual)
+            page.setObjectName("workspacePage")
+            self.pages.addWidget(scroll(page))
+        side.addStretch()
+        self.stand_button = button(self.active_stand.name, "navigation")
+        self.stand_button.setToolTip("Выбрать лабораторный стенд и назначить роли приборов")
+        self.stand_button.clicked.connect(self.open_stands)
+        side.addWidget(self.stand_button)
+        self.mode = label("", "mode")
+        side.addWidget(self.mode)
+        self.toggle = button("Демо-режим" if not self.demo else "Реальные приборы")
+        self.toggle.clicked.connect(self.toggle_demo)
+        side.addWidget(self.toggle)
+        self.sidebar_scroll = scroll(sidebar)
+        self.sidebar_scroll.setAccessibleName(tr(FOCUS_GROUPS[0]))
+        arrangement.addWidget(self.sidebar_scroll)
+        self.navigation_keys = NavigationKeys(list(self.navigation.values()))
+        self.pages.setAccessibleName(tr(FOCUS_GROUPS[1]))
+        workspace = QVBoxLayout()
+        workspace.setContentsMargins(0, 0, 0, 0)
+        workspace.setSpacing(0)
+        arrangement.addLayout(workspace, 1)
+        workspace.addWidget(self.pages, 1)
+        footer = frame("footer")
+        footer_row = QHBoxLayout(footer)
+        footer_row.setContentsMargins(23, 8, 24, 8)
+        self.status = label("Готово", "secondary")
+        self.status.setWordWrap(True)
+        self.status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        footer_row.addWidget(self.status)
+        controls = QWidget()
+        controls_row = QHBoxLayout(controls)
+        controls_row.setContentsMargins(0, 0, 0, 0)
+        self.stop = button("Остановить", "stop")
+        self.stop.setEnabled(False)
+        self.stop.clicked.connect(self.stop_job)
+        self.pause_run = button("Пауза после действия")
+        self.pause_run.setEnabled(False)
+        self.pause_run.clicked.connect(self.toggle_run_pause)
+        controls_row.addWidget(self.pause_run)
+        self.recording_pause = button("Приостановить монитор")
+        self.recording_pause.setEnabled(False)
+        self.recording_pause.clicked.connect(lambda: self.stop_job(reason="Монитор приостановлен"))
+        controls_row.addWidget(self.recording_pause)
+        self.power_stop_button = button("Остановить управляемые выходы", "stop")
+        self.power_stop_button.clicked.connect(self.stop_power_outputs)
+        controls_row.addWidget(self.power_stop_button)
+        controls_row.addWidget(self.stop)
+        self.footer_scroll = scroll(controls)
+        self.footer_scroll.setAccessibleName(tr(FOCUS_GROUPS[2]))
+        self.footer_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        footer_row.addWidget(self.footer_scroll, 3)
+        workspace.addWidget(footer)
+        QApplication.instance().focusChanged.connect(self.reveal_focus)
+
+    def reveal_focus(self, previous, current):
+        if current is None or not self.isAncestorOf(current):
+            return
+        for area in (self.sidebar_scroll, self.pages.currentWidget(), self.footer_scroll):
+            if area.isAncestorOf(current):
+                area.ensureWidgetVisible(current, 8, 8)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self.screen_layout is None:
+            handle = self.windowHandle()
+            handle.screenChanged.connect(self.use_screen)
+            self.use_screen(handle.screen())
+
+    def use_screen(self, screen):
+        if screen is None:
+            return
+        if self.screen_layout is not None:
+            try:
+                self.screen_layout.availableGeometryChanged.disconnect(self.fit_screen)
+            except (RuntimeError, TypeError):
+                pass
+        self.screen_layout = screen
+        screen.availableGeometryChanged.connect(self.fit_screen)
+        self.fit_screen(screen.availableGeometry())
+
+    def fit_screen(self, available):
+        self.setMinimumSize(min(560, available.width()), min(440, available.height()))
+        self.sidebar_scroll.setFixedWidth(self.view_scale.sidebar_width(available.width()))
+        if not (self.isFullScreen() or self.isMaximized()):
+            frame = self.frameGeometry().size() - self.size()
+            self.resize(min(self.width(), available.width() - max(0, frame.width())),
+                        min(self.height(), available.height() - max(0, frame.height())))
+
+    def overview(self):
+        widget = QWidget()
+        page = QVBoxLayout(widget)
+        page.setContentsMargins(25, 23, 25, 23)
+        page.setSpacing(15)
+        page.addLayout(header("Подключения", "Поиск приборов и доступ к панелям управления"))
+        summary = frame("summary")
+        bar = QVBoxLayout(summary)
+        bar.setContentsMargins(17, 11, 17, 11)
+        bar.setSpacing(8)
+        overview_text = QHBoxLayout()
+        self.device_count = label("Приборы не обнаружены", "sectionTitle")
+        self.scan_label = label("Готово к опросу", "secondary")
+        overview_text.addWidget(self.device_count, 1)
+        overview_text.addWidget(self.scan_label)
+        bar.addLayout(overview_text)
+        self.auto = QCheckBox("Автоопрос")
+        self.auto.setToolTip("Обновлять подключения каждые 30 секунд, пока приложение свободно")
+        self.addresses = button("Связь…")
+        self.addresses.clicked.connect(self.change_addresses)
+        self.usb_details = button("USB-диагностика…")
+        self.usb_details.clicked.connect(self.open_usb_details)
+        self.usb_details.setEnabled(False)
+        self.power_state_button = button("Исходное питание…")
+        self.power_state_button.clicked.connect(self.show_power_state)
+        self.scan = button("Опросить приборы", "primary")
+        self.scan.clicked.connect(self.detect)
+        controls = QHBoxLayout()
+        controls.addWidget(self.auto)
+        controls.addStretch()
+        for control in (self.addresses, self.usb_details, self.power_state_button, self.scan):
+            controls.addWidget(control)
+        bar.addLayout(controls)
+        page.addWidget(summary)
+        cards = QGridLayout()
+        cards.setSpacing(11)
+        for index, (kind, subtitle) in enumerate(SUBTITLES.items()):
+            card = frame()
+            line = QHBoxLayout(card)
+            line.setContentsMargins(14, 14, 14, 14)
+            line.setSpacing(14)
+            icon = label(GLYPHS[kind], "deviceIcon")
+            icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            icon.setFixedSize(44, 44)
+            icon.setStyleSheet(f"background: #223247; border-radius: 9px; color: {ACCENTS[kind]};")
+            line.addWidget(icon)
+            text = QVBoxLayout()
+            text.setSpacing(3)
+            text.addWidget(label(NAMES[kind], "sectionTitle"))
+            interface = label(subtitle, "secondary")
+            interface.setWordWrap(True)
+            interface.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            text.addWidget(interface)
+            state = label("Не подключён", "connection")
+            state.setWordWrap(True)
+            state.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            text.addWidget(state)
+            line.addLayout(text, 1)
+            open_panel = button("Открыть")
+            open_panel.clicked.connect(lambda checked=False, page=kind: self.switch_page(page))
+            line.addWidget(open_panel)
+            cards.addWidget(card, index // 2, index % 2)
+            self.cards[kind] = state
+        page.addLayout(cards)
+        page.addWidget(label("Диагностика подключения", "sectionTitle"))
+        self.diagnostics = QPlainTextEdit()
+        self.diagnostics.setReadOnly(True)
+        self.diagnostics.setPlaceholderText("Результаты опроса появятся здесь")
+        self.diagnostics.setMinimumHeight(105)
+        page.addWidget(self.diagnostics, 1)
+        return widget
+
+    def recipe_page(self):
+        widget = QWidget()
+        page = QVBoxLayout(widget)
+        page.setContentsMargins(25, 23, 25, 23)
+        page.setSpacing(13)
+        page.addLayout(header("Эксперимент", "Соберите последовательность действий для одного или нескольких приборов"))
+        setup = QHBoxLayout()
+        self.recipe_name = QLineEdit("Новый эксперимент")
+        self.recipe_name.setPlaceholderText("Название")
+        self.repeats = QSpinBox()
+        self.repeats.setRange(1, 10000)
+        setup.addWidget(self.recipe_name, 1)
+        setup.addWidget(label("Циклы", "secondary"))
+        setup.addWidget(self.repeats)
+        self.load_button = button("Открыть JSON")
+        self.save_button = button("Сохранить JSON")
+        self.plan_button = button("Настройки…")
+        self.plan_button.clicked.connect(self.plan_options)
+        self.sample_button = button("Образец…")
+        self.sample_button.clicked.connect(self.select_sample)
+        self.load_button.clicked.connect(self.load_recipe)
+        self.save_button.clicked.connect(self.save_recipe)
+        setup.addWidget(self.load_button)
+        setup.addWidget(self.save_button)
+        setup.addWidget(self.plan_button)
+        setup.addWidget(self.sample_button)
+        page.addLayout(setup)
+        sweep = QHBoxLayout()
+        self.frequency_plan = QCheckBox("Развёртка Е7-28 по циклам")
+        self.frequency_plan.setToolTip("Частота шагов «Е7-28 / Измерить» меняется от цикла к циклу")
+        self.frequency_from = QSpinBox()
+        self.frequency_to = QSpinBox()
+        for control, value in ((self.frequency_from, 100), (self.frequency_to, 10000)):
+            control.setRange(25, 10_000_000)
+            control.setValue(value)
+            control.setSuffix(" Гц")
+        self.frequency_scale = QComboBox()
+        self.frequency_scale.addItem("Логарифмическая", "log")
+        self.frequency_scale.addItem("Линейная", "linear")
+        self.frequency_controls = QWidget()
+        frequencies = QHBoxLayout(self.frequency_controls)
+        frequencies.setContentsMargins(0, 0, 0, 0)
+        frequencies.addWidget(self.frequency_from)
+        frequencies.addWidget(label("→", "secondary"))
+        frequencies.addWidget(self.frequency_to)
+        frequencies.addWidget(self.frequency_scale)
+        self.frequency_controls.hide()
+        self.frequency_plan.toggled.connect(self.frequency_controls.setVisible)
+        sweep.addWidget(self.frequency_plan)
+        sweep.addWidget(self.frequency_controls)
+        sweep.addStretch()
+        page.addLayout(sweep)
+        changes = QHBoxLayout()
+        self.edit_buttons = []
+        for text, callback in (
+            ("Добавить шаг", self.add_step), ("Изменить", self.edit_step),
+            ("Дублировать", self.duplicate_step), ("Удалить", self.remove_step),
+            ("↑", lambda: self.move_step(-1)), ("↓", lambda: self.move_step(1)),
+        ):
+            control = button(text)
+            control.clicked.connect(callback)
+            self.edit_buttons.append(control)
+            changes.addWidget(control)
+        self.undo_button = button("↶")
+        self.undo_button.setToolTip("Отменить правку шагов")
+        self.undo_button.clicked.connect(self.undo_steps)
+        changes.addWidget(self.undo_button)
+        self.redo_button = button("↷")
+        self.redo_button.setToolTip("Повторить правку шагов")
+        self.redo_button.clicked.connect(self.redo_steps)
+        changes.addWidget(self.redo_button)
+        changes.addStretch()
+        self.validate_button = button("Проверить")
+        self.validate_button.clicked.connect(self.validate_plan)
+        changes.addWidget(self.validate_button)
+        self.start_button = button("Запустить эксперимент", "primary")
+        self.start_button.clicked.connect(self.run_experiment)
+        changes.addWidget(self.start_button)
+        self.recording_button = button("Запись по расписанию…")
+        self.recording_button.clicked.connect(self.open_recording)
+        changes.addWidget(self.recording_button)
+        page.addLayout(changes)
+        self.plan_info = label("Строк сценария: 0", "secondary")
+        details = QHBoxLayout()
+        details.addWidget(self.plan_info, 1)
+        self.blocks_button = button("Библиотека блоков…")
+        self.blocks_button.clicked.connect(self.open_blocks)
+        details.addWidget(self.blocks_button)
+        self.power_program = button("Программа OWON…")
+        self.power_program.clicked.connect(self.add_power_program)
+        details.addWidget(self.power_program)
+        self.revisions_button = button("Версии…")
+        self.revisions_button.clicked.connect(self.open_revisions)
+        details.addWidget(self.revisions_button)
+        telemetry = button("Поток и интерфейсы…")
+        telemetry.clicked.connect(self.open_telemetry)
+        details.addWidget(telemetry)
+        self.variables_button = button("Параметры проекта…")
+        self.variables_button.clicked.connect(self.edit_variables)
+        details.addWidget(self.variables_button)
+        find = button("Найти шаг")
+        find.clicked.connect(self.toggle_step_search)
+        details.addWidget(find)
+        page.addLayout(details)
+        self.step_search = QWidget()
+        search_controls = QHBoxLayout(self.step_search)
+        search_controls.setContentsMargins(0, 0, 0, 0)
+        self.step_text = QLineEdit()
+        self.step_text.setPlaceholderText("Текст, роль или настройка")
+        self.step_kind = QComboBox()
+        self.step_kind.addItem("Все приборы", "")
+        for kind, name in NAMES.items():
+            self.step_kind.addItem(name, kind)
+        self.step_action = QComboBox()
+        self.step_kind.currentIndexChanged.connect(self.update_step_actions)
+        self.update_step_actions()
+        self.search_status = label("", "secondary")
+        previous = button("←")
+        previous.setToolTip("Предыдущее совпадение")
+        previous.clicked.connect(lambda: self.find_step(-1))
+        following = button("→")
+        following.setToolTip("Следующее совпадение")
+        following.clicked.connect(lambda: self.find_step(1))
+        self.step_text.returnPressed.connect(lambda: self.find_step(1))
+        search_controls.addWidget(self.step_text, 1)
+        for control in (self.step_kind, self.step_action, previous, following, self.search_status):
+            search_controls.addWidget(control)
+        self.step_search.hide()
+        page.addWidget(self.step_search)
+        self.table = StepTable()
+        self.table.verticalHeader().setDefaultSectionSize(34)
+        self.table.setAlternatingRowColors(True)
+        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QTableWidget.SelectionMode.ExtendedSelection)
+        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        columns = self.table.horizontalHeader()
+        columns.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        columns.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        for column, width in ((0, 147), (1, 150), (2, 112), (4, 111)):
+            columns.resizeSection(column, width)
+        self.table.doubleClicked.connect(lambda item: self.edit_step())
+        self.table.reordered.connect(self.reorder_step)
+        self.frequency_plan.toggled.connect(lambda: self.redraw_steps(self.table.currentRow()))
+        shortcut = QShortcut(QKeySequence.StandardKey.Undo, self.table)
+        shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
+        shortcut.activated.connect(self.undo_steps)
+        shortcut = QShortcut(QKeySequence.StandardKey.Redo, self.table)
+        shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
+        shortcut.activated.connect(self.redo_steps)
+        shortcut = QShortcut(QKeySequence.StandardKey.Find, self.table)
+        shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
+        shortcut.activated.connect(self.toggle_step_search)
+        self.recipe_name.textChanged.connect(self.refresh_plan_info)
+        self.repeats.valueChanged.connect(self.refresh_plan_info)
+        self.frequency_from.valueChanged.connect(self.refresh_plan_info)
+        self.frequency_to.valueChanged.connect(self.refresh_plan_info)
+        self.frequency_scale.currentIndexChanged.connect(self.refresh_plan_info)
+        page.addWidget(self.table, 3)
+        output = QHBoxLayout()
+        output.addWidget(label("Результаты", "sectionTitle"))
+        self.output = QLineEdit(str(self.archive_path if self.project else
+                                    self.settings.value("output", str(self.archive_path))))
+        self.output.setPlaceholderText("Каталог результатов")
+        output.addWidget(self.output, 1)
+        self.choose_output = button("Обзор…")
+        self.choose_output.clicked.connect(self.pick_output)
+        self.open_output = button("Открыть папку")
+        self.open_output.clicked.connect(self.show_output)
+        self.view_results = button("К результатам")
+        self.view_results.clicked.connect(lambda: self.switch_page("results"))
+        self.queue_add = button("В очередь")
+        self.queue_add.clicked.connect(self.enqueue_recipe)
+        self.queue_open = button("Очередь…")
+        self.queue_open.clicked.connect(self.open_queue)
+        self.estimate_button = button("Оценка…")
+        self.estimate_button.clicked.connect(self.show_estimate)
+        self.timeline_button = button("Диаграмма…")
+        self.timeline_button.clicked.connect(self.open_timeline)
+        self.recovery_button = button("Восстановление…")
+        self.recovery_button.clicked.connect(self.open_recovery)
+        output.addWidget(self.choose_output)
+        output.addWidget(self.estimate_button)
+        output.addWidget(self.queue_add)
+        output.addWidget(self.queue_open)
+        output.addWidget(self.timeline_button)
+        output.addWidget(self.recovery_button)
+        output.addWidget(self.open_output)
+        output.addWidget(self.view_results)
+        page.addLayout(output)
+        self.progress = QProgressBar()
+        self.progress.setTextVisible(False)
+        page.addWidget(self.progress)
+        self.log = QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setMaximumBlockCount(700)
+        self.log.setPlaceholderText("Здесь появится журнал выполнения")
+        self.log.setMinimumHeight(105)
+        page.addWidget(self.log, 1)
+        return widget
+
+    def build_preferences(self):
+        self.setMenuBar(QMenuBar(self))
+        project = self.menuBar().addMenu("Проект")
+        for title, action in (("Открыть проект…", self.open_project),
+                              ("Просмотреть миграцию…", lambda: self.open_project(preview=True)),
+                              ("Новый проект из шаблона…", self.new_project),
+                              ("Создать копию…", lambda: self.new_project(copy=True)),
+                              ("Общие и личные настройки…", self.project_parameters)):
+            project.addAction(title).triggered.connect(action)
+        project.addAction("Локальные адаптеры…").triggered.connect(self.open_adapters)
+        project.addAction("Отвязать сценарий от исходного прогона").triggered.connect(self.detach_repeat)
+        archive = self.menuBar().addMenu("Архив")
+        for title, action in (("Создать резервную копию…", self.backup_archive),
+                              ("Восстановить из копии…", self.restore_archive),
+                              ("Перенести длительную запись…", self.relocate_recording),
+                              ("Обезличить протокол…", self.redact_report),
+                              ("Закрепить на хранение…", self.hold_data)):
+            archive.addAction(title).triggered.connect(action)
+        methods = self.menuBar().addMenu("Методики")
+        for key, title in (("electro_optical", "Электрооптическая серия"),
+                           ("light_impedance", "Импеданс при освещении"),
+                           ("supply_transient", "Переходный процесс питания")):
+            methods.addAction(title + "…").triggered.connect(lambda checked=False, method=key: self.make_method(method))
+        methods.addAction("Серия образцов…").triggered.connect(self.enqueue_samples)
+        release = self.menuBar().addMenu("Выпуск")
+        for title, action in (("Посмотреть поддержку…", self.open_compatibility),
+                              ("Проверить сборку…", self.check_release),
+                              ("Пробный перенос…", self.trial_migration),
+                              ("Готовность к вводу…", self.commission_release)):
+            release.addAction(title).triggered.connect(action)
+        help_action = release.addAction("Справка по экрану")
+        help_action.setShortcut(QKeySequence("F1"))
+        help_action.triggered.connect(self.screen_help)
+        simulation = self.menuBar().addMenu("Симуляция")
+        for title, action in (("Выбрать виртуальный образец…", self.choose_virtual_sample),
+                              ("Внести отказ…", self.inject_fault), ("Открыть запись обмена…", self.open_replay),
+                              ("Учебный сеанс…", self.tutorial)):
+            simulation.addAction(title).triggered.connect(action)
+        support = self.menuBar().addMenu("Диагностика")
+        for title, action in (("Собрать пакет поддержки…", self.collect_support),
+                              ("Просмотреть проблемы…", self.show_crashes),
+                              ("Диагностика среды…", self.show_environment),
+                              ("Проверить прошивки…", self.show_firmware),
+                              ("Нагрузка экрана…", self.open_performance),
+                              ("Профиль прогона…", self.open_profile_report),
+                              ("Открыть большие записи…", self.open_recording_parts),
+                              ("Экспортировать длительную запись…", lambda: self.open_recording_parts(export=True))):
+            support.addAction(title).triggered.connect(action)
+        trace = support.addAction("Журнал обмена")
+        trace.setCheckable(True)
+        trace.toggled.connect(self.toggle_exchange_trace)
+        menu = self.menuBar().addMenu("Интерфейс")
+        self.page_shortcuts = {}
+        self.command_menu = menu.addMenu("Перейти к разделу")
+        for key, (title, _) in PAGE_COMMANDS.items():
+            action = self.command_menu.addAction(title)
+            action.triggered.connect(lambda checked=False, page=key: self.switch_page(page, focus=True))
+            self.page_shortcuts[key] = action
+        self.commands_action = menu.addAction(COMMANDS["commands"][0])
+        self.commands_action.triggered.connect(self.show_commands)
+        self.keys_action = menu.addAction("Настроить клавиши…")
+        self.keys_action.triggered.connect(self.configure_keys)
+        self.group_actions = []
+        for title, key, direction in zip(("Следующая панель", "Предыдущая панель"), FOCUS_KEYS, (1, -1)):
+            action = menu.addAction(title)
+            action.setShortcut(QKeySequence(key))
+            action.triggered.connect(lambda checked=False, delta=direction: self.cycle_focus(delta))
+            self.group_actions.append(action)
+        themes = menu.addMenu("Тема")
+        group = QActionGroup(self)
+        normal = self.standard_action = themes.addAction("Стандартная")
+        self.contrast_action = themes.addAction("Высокая контрастность")
+        for theme in (normal, self.contrast_action):
+            theme.setCheckable(True)
+            group.addAction(theme)
+        self.contrast_action.setChecked(self.current_view().contrast)
+        normal.setChecked(not self.contrast_action.isChecked())
+        self.contrast_action.toggled.connect(self.change_contrast)
+        self.contrast_table_action = themes.addAction("Таблица контраста")
+        self.contrast_table_action.triggered.connect(lambda: show_contrast(self))
+        self.scale_action = menu.addAction("Масштаб…")
+        self.scale_action.triggered.connect(self.change_scale)
+        menu.addAction("Язык интерфейса…").triggered.connect(self.change_language)
+        menu.addAction("Числа и даты…").triggered.connect(self.change_locale)
+        self.error_action = menu.addAction("Детали последней ошибки…")
+        self.error_action.setEnabled(self.details is not None)
+        self.error_action.triggered.connect(lambda: show_error(self, self.details))
+        try:
+            self.keys = keymap(json.loads(self.settings.value("keys", "{}", type=str)))
+        except ValueError:
+            self.keys = keymap({})
+        self.apply_keys()
+        self.apply_view_style()
+
+    def launch_project(self, project):
+        args = ["-m", "studio", "--project", str(project.root)]
+        if self.demo:
+            args.append("--demo")
+        started, _ = QProcess.startDetached(sys.executable, args, str(ROOT))
+        if not started:
+            raise OSError("Не удалось открыть отдельное окно проекта")
+
+    def open_compatibility(self):
+        from .commissioning import build_registry
+        from .datasets import atomic_json
+        source, _ = QFileDialog.getOpenFileName(self, "Отчёт живого опроса", str(ROOT / "verification"), "JSON (*.json)")
+        if source:
+            try:
+                report = build_registry(source, self.devices)
+                self.state_path.mkdir(parents=True, exist_ok=True)
+                atomic_json(self.state_path / "qualification.json", report)
+                self.show_json("Реестр совместимости", report)
+            except (OSError, ValueError, KeyError) as error:
+                QMessageBox.warning(self, "Реестр совместимости", str(error))
+
+    def check_release(self):
+        from .releases import verify_build
+        path = QFileDialog.getExistingDirectory(self, "Папка комплекта Windows")
+        if path and not self.busy:
+            self.start_job("release_verify", lambda: {key: value for key, value in verify_build(
+                path, copy_safe=True).items() if key != "files"}, "Проверка состава сборки")
+
+    def screen_help(self):
+        from .releases import VERSION
+        titles = {"bench": "Рабочий стол", "devices": "Подключения", "recipe": "Эксперимент", "results": "Результаты"}
+        active = list(self.navigation)[self.pages.currentIndex()]
+        heading = titles.get(active, "Прибор")
+        path = ROOT / ("OPERATOR.en.md" if language() == "en" else "OPERATOR.md")
+        try:
+            guide = path.read_text(encoding="utf-8")
+            if f"{VERSION}." not in guide:
+                raise ValueError("Редакция руководства отличается от версии программы")
+            lesson = guide.split(f"## {tr(heading)}\n", 1)[1].split("\n## ", 1)[0].strip()
+            QMessageBox.information(self, f"{heading} · {VERSION}", lesson)
+        except (OSError, ValueError, IndexError) as error:
+            QMessageBox.warning(self, "Справка", str(error))
+
+    def trial_migration(self):
+        from .commissioning import migration_trial
+        from .datasets import atomic_json
+        files, _ = QFileDialog.getOpenFileNames(self, "Исходные сценарии", str(ROOT / "examples"), "JSON (*.json)")
+        folder = QFileDialog.getExistingDirectory(self, "Папка сохранённого прогона", str(self.archive_path))
+        report = migration_trial(self.project.root if self.project else None, files, (folder,) if folder else ())
+        target, _ = QFileDialog.getSaveFileName(self, "Сохранить отчёт переноса", "migration.json", "JSON (*.json)")
+        if target:
+            try:
+                atomic_json(Path(target), report)
+            except OSError as error:
+                QMessageBox.warning(self, "Пробный перенос", str(error))
+                return
+        self.show_json("Пробный перенос", report)
+
+    def commission_release(self):
+        from .commissioning import readiness, save_readiness
+        path = self.state_path / "qualification.json"
+        try:
+            registry = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+            report = readiness(ROOT / "ROADMAP-1000.md", registry, self.devices)
+            target, _ = QFileDialog.getSaveFileName(self, "Отчёт готовности", "readiness.json", "JSON (*.json)")
+            if target:
+                save_readiness(target, report)
+            title = {"critical_unavailable": "Критичный прибор недоступен", "pilot": "Пилотная версия",
+                     "ready": "Готовность подтверждена"}[report["status"]]
+            self.show_json(title, report)
+        except (OSError, ValueError, KeyError) as error:
+            QMessageBox.warning(self, "Готовность к вводу", str(error))
+
+    def show_json(self, title, data):
+        dialog = QDialog(self)
+        dialog.setWindowTitle(title)
+        dialog.resize(710, 520)
+        layout = QVBoxLayout(dialog)
+        text = QPlainTextEdit(json.dumps(data, ensure_ascii=False, indent=2))
+        text.setReadOnly(True)
+        layout.addWidget(text)
+        close = button("Закрыть")
+        close.clicked.connect(dialog.accept)
+        layout.addWidget(close)
+        dialog.exec()
+
+    def toggle_exchange_trace(self, enabled):
+        from . import services
+        from .support import ExchangeTrace
+        services.exchange_trace = ExchangeTrace(self.state_path / "diagnostics" / "exchange.jsonl") if enabled else None
+
+    def show_environment(self):
+        from .support import environment
+        details = environment(self.visa_backend)
+        details["ni_visa"] = "https://www.ni.com/en/support/downloads/drivers/download.ni-visa.html"
+        self.show_json("Диагностика среды", details)
+
+    def show_firmware(self):
+        from .support import firmware_status
+        if self.demo:
+            QMessageBox.information(self, "Прошивки", "В демо-режиме используются виртуальные идентификаторы.")
+            return
+        details = [asdict(firmware_status(device)) for device in self.devices]
+        self.show_json("Совместимость", details)
+
+    def show_crashes(self):
+        from .support import crash_groups
+        self.show_json("История проблем", crash_groups(self.state_path / "diagnostics"))
+
+    def backup_archive(self):
+        from .lifecycle import BackupPlan
+        if self.busy:
+            return
+        target = QFileDialog.getExistingDirectory(self, "Каталог резервных копий")
+        if not target:
+            return
+        period, accepted = QInputDialog.getInt(self, "Резервная копия",
+                                               "Повторять каждые N часов. 0 — сделать один раз.", 0, 0, 8760)
+        if accepted:
+            include = QMessageBox.question(self, "Резервная копия", "Включить длительные записи?")
+            plan = BackupPlan(Path(target), include == QMessageBox.StandardButton.Yes, period)
+            self.start_backup(plan)
+
+    def start_backup(self, plan):
+        from .datasets import atomic_json
+        from .lifecycle import create_backup
+        from time import time
+        path = self.state_path / "backup-schedule.json"
+        root = Path(self.output.text().strip() or self.archive_path).resolve()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_json(path, {"root": str(root), "directory": str(plan.directory),
+                               "with_recordings": plan.with_recordings, "interval_hours": plan.interval_hours,
+                               "last_attempt": time()})
+        except OSError as error:
+            QMessageBox.warning(self, "Резервная копия", str(error))
+            return
+        self.start_job("archive_backup", lambda: create_backup(root, plan), "Копирование завершённых наборов")
+
+    def check_backup_schedule(self):
+        from .lifecycle import BackupPlan
+        from time import time
+        path = self.state_path / "backup-schedule.json"
+        if self.busy or not path.is_file():
+            return
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            interval = data["interval_hours"]
+            if interval > 0 and time() >= data["last_attempt"] + interval * 3600 and (
+                    Path(self.output.text().strip() or self.archive_path).resolve() == Path(data["root"])):
+                self.start_backup(BackupPlan(Path(data["directory"]), data["with_recordings"], interval))
+        except (OSError, ValueError, KeyError, TypeError):
+            return
+
+    def restore_archive(self):
+        from .lifecycle import restore_backup
+        if self.busy:
+            return
+        source = QFileDialog.getExistingDirectory(self, "Папка с backup.json")
+        if source:
+            target = Path(self.output.text().strip() or self.archive_path).resolve()
+            self.start_job("archive_restore", lambda: restore_backup(source, target), "Восстановление прогона")
+
+    def relocate_recording(self):
+        from datetime import date, timedelta
+        from .lifecycle import move_recording
+        if self.busy:
+            return
+        source = QFileDialog.getExistingDirectory(self, "Длительная запись", str(self.archive_path))
+        if not source:
+            return
+        target = QFileDialog.getExistingDirectory(self, "Носитель для хранения")
+        if not target:
+            return
+        age, accepted = QInputDialog.getInt(self, "Перенос записи", "Минимальный возраст в днях", 30, 0, 36500)
+        if not accepted:
+            return
+        expires, accepted = QInputDialog.getText(self, "Перенос записи", "Срок хранения ГГГГ-ММ-ДД",
+                                                 text=(date.today() + timedelta(days=365)).isoformat())
+        if accepted and QMessageBox.question(self, "Перенос записи",
+                                             "В папке записи останется ссылка на проверенную копию. Перенести?") == (
+                                                 QMessageBox.StandardButton.Yes):
+            self.start_job("archive_relocate", lambda: move_recording(source, target, age, expires),
+                           "Перенос завершённой записи")
+
+    def redact_report(self):
+        from .datasets import atomic_json
+        from .lifecycle import anonymize_report, stored_retention
+        source, _ = QFileDialog.getOpenFileName(self, "Редакция протокола", str(self.archive_path), "JSON (*.json)")
+        if not source:
+            return
+        target, _ = QFileDialog.getSaveFileName(self, "Сохранить обезличенную копию", "report-public.json", "JSON (*.json)")
+        if target:
+            try:
+                path = Path(target)
+                if path.exists():
+                    raise ValueError("Для обезличенной редакции требуется новый файл")
+                report = anonymize_report(json.loads(Path(source).read_text(encoding="utf-8")))
+                policy = stored_retention(Path(source).parent.parent)
+                if policy and policy.protected:
+                    report["source_policy"] = {"until": policy.until, "protected": True}
+                atomic_json(path, report)
+                self.show_json("Обезличенный протокол", report["redactions"])
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                QMessageBox.warning(self, "Обезличенный протокол", str(error))
+
+    def hold_data(self):
+        from datetime import date, timedelta
+        from .lifecycle import Retention, set_retention, stored_retention
+        target = QFileDialog.getExistingDirectory(self, "Каталог прогона", str(self.archive_path))
+        if not target:
+            return
+        try:
+            policy = stored_retention(target)
+            until, accepted = QInputDialog.getText(self, "Удержание данных", "Дата ГГГГ-ММ-ДД",
+                text=policy.until if policy else (date.today() + timedelta(days=365)).isoformat())
+            if not accepted:
+                return
+            reason, accepted = QInputDialog.getText(self, "Удержание данных", "Основание",
+                                                   text=policy.reason if policy else "")
+            if accepted:
+                state = set_retention(target, Retention(until, reason))
+                self.status.setText("Удержание действует · срок истёк" if state == "overdue_protected" else
+                                    "Удержание данных установлено")
+        except (OSError, ValueError, KeyError) as error:
+            QMessageBox.warning(self, "Удержание данных", str(error))
+
+    def open_performance(self):
+        if self.telemetry:
+            self.show_json("Нагрузка экрана", {"telemetry": self.telemetry.summary(),
+                                               "processing": self.telemetry.timings.summary()})
+
+    def make_method(self, name):
+        from .methods import build_method
+        if self.busy:
+            return
+        draft = {"channel": 1, "current": 0.02, "volts": [1.0, 1.5], "hold_s": 0.3,
+                 "intensity_min": 1000, "optical": {"exposure_ms": 100}, "targets": {}}
+        if name == "light_impedance":
+            draft["segments"] = "100 10000 21 log"
+        elif name == "supply_transient":
+            draft = {"channel": 1, "current": 0.02, "volts": [1.0], "scope_channel": 1,
+                     "trigger_v": 0.5, "slope": "POS", "timeout_s": 3.0, "targets": {}}
+        raw, accepted = QInputDialog.getMultiLineText(self, "Настройки связанного эксперимента", "Параметры JSON",
+                                                       json.dumps(draft, ensure_ascii=False, indent=2))
+        if not accepted:
+            return
+        try:
+            base = Recipe("Проект", 1, (), metadata=self.plan_metadata, sample=self.sample,
+                          disk_reserve_mib=self.disk_reserve_mib, telemetry=self.telemetry_settings,
+                          services=self.service_settings, sync=self.sync_settings, storage_mode=self.storage_mode)
+            recipe = build_method(name, base, json.loads(raw))
+            if self.steps and QMessageBox.question(self, "Загрузить методику", "Заменить текущий сценарий?") != (
+                    QMessageBox.StandardButton.Yes):
+                return
+            self.apply_recipe(recipe)
+            self.switch_page("recipe", focus=True)
+        except (ValueError, KeyError, TypeError) as error:
+            QMessageBox.warning(self, "Методика", str(error))
+
+    def enqueue_samples(self):
+        from .methods import sample_series
+        if self.busy:
+            return
+        try:
+            base = self.recipe()
+            library = {item.code: item for item in self.sample_library.load()}
+            if not library:
+                raise ValueError("Добавьте образцы в библиотеку проекта")
+            text, accepted = QInputDialog.getMultiLineText(self, "Серия образцов",
+                                                           "Коды образцов в порядке измерения, по одному на строку",
+                                                           "\n".join(library))
+            if not accepted:
+                return
+            operator, accepted = QInputDialog.getText(self, "Серия образцов", "Оператор", text=base.metadata.operator)
+            if not accepted:
+                return
+            samples = [library[key] for key in map(str.strip, text.splitlines()) if key]
+            plans = sample_series(base, samples, operator)
+            identities = self.run_queue.add_many(plans, self.active_stand, self.demo,
+                                                 Path(self.output.text().strip() or self.archive_path).resolve())
+            self.status.setText(f"Серия образцов в очереди · {len(identities)}")
+            self.refresh_queue()
+            self.open_queue()
+        except (OSError, ValueError, KeyError, sqlite3.Error) as error:
+            QMessageBox.warning(self, "Серия образцов", str(error))
+
+    def open_profile_report(self):
+        run = self.results.visible_run
+        path = (run.directory / "performance.json") if run else None
+        if path is None or not path.is_file():
+            path, _ = QFileDialog.getOpenFileName(self, "Профиль прогона", str(self.archive_path), "JSON (*.json)")
+        if path:
+            try:
+                self.show_json("Узкие места прогона", json.loads(Path(path).read_text(encoding="utf-8")))
+            except (OSError, ValueError) as error:
+                QMessageBox.warning(self, "Профиль прогона", str(error))
+
+    def open_recording_parts(self, export=False):
+        from .performance import export_recording, read_recording_parts
+        from .lifecycle import locate_recording
+        if self.busy:
+            return
+        directory = QFileDialog.getExistingDirectory(self, "Папка длительной записи", str(self.archive_path))
+        if not directory:
+            return
+        span, accepted = QInputDialog.getText(self, "Большая запись", "Первый и последний номера через пробел",
+                                               text="1 1000000")
+        if accepted:
+            try:
+                start, stop = map(int, span.split())
+            except ValueError as error:
+                QMessageBox.warning(self, "Большая запись", str(error))
+                return
+            def progress(done, total):
+                self.signals.event.emit("recording_parts", (done, total))
+
+            if export:
+                target, _ = QFileDialog.getSaveFileName(self, "Экспорт длительной записи", "recording.csv", "CSV (*.csv)")
+                if target:
+                    self.start_job("archive_recording_export", lambda: export_recording(
+                        locate_recording(directory), target, start, stop, progress, lambda: pause(self.cancel)),
+                        "Экспорт длительной записи")
+            else:
+                self.start_job("archive_recording_parts", lambda: read_recording_parts(
+                    locate_recording(directory), start, stop, progress), "Чтение частей записи")
+
+    def collect_support(self):
+        from .datasets import atomic_json
+        from .support import environment, support_bundle
+        note, accepted = QInputDialog.getMultiLineText(self, "Описание проблемы", "Описание для пакета")
+        if not accepted:
+            return
+        root = self.state_path / "diagnostics"
+        root.mkdir(parents=True, exist_ok=True)
+        details = root / "environment.json"
+        try:
+            detected = environment(self.visa_backend)
+            detected.pop("visa", None)
+            atomic_json(details, detected)
+            paths, _ = QFileDialog.getOpenFileNames(self, "Добавить журналы или диагностику", str(root),
+                                                    "JSON и JSONL (*.json *.jsonl)")
+            path, _ = QFileDialog.getSaveFileName(self, "Сохранить пакет поддержки", "RFE-support.zip", "ZIP (*.zip)")
+            if path:
+                output, included, skipped = support_bundle(path, note, (details, *paths))
+                self.show_json("Состав пакета поддержки", {"file": str(output), "included": included, "skipped": skipped})
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "Пакет поддержки", str(error))
+
+    def open_adapters(self):
+        if self.busy:
+            return
+        from .adapter_dialog import AdapterDialog
+        from .adapters import AdapterRegistry
+        try:
+            dialog = AdapterDialog(self, AdapterRegistry(self.state_path / "adapters.json"),
+                                   lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(ROOT / "examples/sdk/README.md"))))
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            QMessageBox.warning(self, "Локальные адаптеры", str(error))
+            return
+        dialog.exec()
+
+    def simulation_available(self):
+        if self.busy or not self.demo:
+            QMessageBox.information(self, "Симуляция", "Откройте демо-режим и дождитесь завершения операции.")
+            return False
+        return True
+
+    def choose_virtual_sample(self):
+        from .simulation_tools import PROFILES
+        if self.simulation_available():
+            name, accepted = QInputDialog.getItem(self, "Виртуальный образец", "Профиль", list(PROFILES), 0, False)
+            if accepted:
+                self.simulation = Simulator(profile=PROFILES[name])
+                self.status.setText(f"Виртуальный образец · {name}")
+
+    def inject_fault(self):
+        from .simulation_tools import Fault
+        if not self.simulation_available():
+            return
+        raw, accepted = QInputDialog.getText(self, "Искусственный отказ",
+                                             "Прибор, номер операции, disconnect/overload/timeout и задержка в секундах",
+                                             text="rigol 2 timeout 1")
+        if accepted:
+            try:
+                kind, index, mode, seconds = raw.split()
+                fault = Fault(kind, int(index), mode, float(seconds)).normalized()
+            except ValueError as error:
+                QMessageBox.warning(self, "Симуляция", str(error))
+                return
+            self.simulation = Simulator(profile=self.simulation.profile, fault=fault)
+            self.status.setText(f"Искусственный отказ · {kind} · операция {index}")
+
+    def open_replay(self):
+        from .simulation_tools import Replay
+        if not self.simulation_available():
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "Запись обмена", "", "JSON (*.json)")
+        if path:
+            try:
+                self.simulation = Simulator(profile=self.simulation.profile, replay=Replay(path))
+            except (OSError, ValueError, TypeError) as error:
+                QMessageBox.warning(self, "Запись обмена", str(error))
+                return
+            self.status.setText("Симуляция · запись обмена")
+
+    def tutorial(self):
+        from .simulation_tools import TUTORIAL
+        if not self.simulation_available():
+            return
+        index = max(0, min(len(TUTORIAL), self.settings.value("tutorial_index", 0, type=int)))
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("Учебный сеанс")
+        dialog.setText(f"{index + 1} / {len(TUTORIAL)} · {TUTORIAL[index][0]}" if index < len(TUTORIAL)
+                       else "Все задания пройдены")
+        if index < len(TUTORIAL):
+            dialog.setInformativeText(TUTORIAL[index][1])
+        next_button = dialog.addButton("Задание выполнено", QMessageBox.ButtonRole.AcceptRole)
+        next_button.setEnabled(index < len(TUTORIAL))
+        restart = dialog.addButton("Сбросить прогресс", QMessageBox.ButtonRole.ResetRole)
+        dialog.addButton(QMessageBox.StandardButton.Close)
+        dialog.exec()
+        if dialog.clickedButton() is next_button:
+            self.settings.setValue("tutorial_index", index + 1)
+        elif dialog.clickedButton() is restart:
+            self.settings.setValue("tutorial_index", 0)
+
+    def open_project(self, checked=False, preview=False):
+        folder = QFileDialog.getExistingDirectory(self, "Рабочая папка проекта",
+                                                  str(self.project.root if self.project else ROOT))
+        if not folder:
+            return
+        try:
+            project = open_project_folder(self, folder)
+            if project is None:
+                return
+            if preview:
+                QMessageBox.information(self, "Миграция проекта", "Формат проекта актуален.")
+            else:
+                self.launch_project(project)
+        except (OSError, ValueError, ResourceBusy) as error:
+            QMessageBox.warning(self, "Рабочая папка проекта", str(error))
+
+    def new_project(self, copy=False):
+        if self.busy:
+            QMessageBox.information(self, "Проект", "Дождитесь завершения текущей операции.")
+            return
+        current = self.project or Project(ROOT, "Основная папка", plans_path="examples")
+        try:
+            dialog = ProjectDialog(self, current, self.devices, copy)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "Проект", str(error))
+            return
+        if not dialog.exec():
+            return
+        target, title, mode, selection = dialog.target, dialog.project_title, dialog.kind, dialog.selection
+        self.start_job("project_create", lambda: prepare_project(target, title, current,
+                                                                  kind=mode, selection=selection),
+                       "Подготовка рабочей папки проекта…")
+
+    def project_parameters(self):
+        if self.busy:
+            self.status.setText("Дождитесь завершения текущей операции.")
+            return
+        dialog = ProjectSettingsDialog(self, self.project, self.personal_view())
+        while dialog.exec():
+            try:
+                if self.project:
+                    old_plan = self.project.default_plan
+                    new_plan = dialog.default_plan.currentData()
+                    if new_plan and old_plan != new_plan:
+                        Recipe.load(self.project.plans / new_plan)
+                    title, shared = dialog.title.text().strip(), dialog.shared()
+                    if (title, shared, new_plan) != (self.project.title, self.project.view, old_plan):
+                        self.project = update_project(self.project, title, shared, new_plan)
+                        self.setWindowTitle(f"{self.project.title} · RFE Analytics Studio")
+                personal = dialog.personal()
+                for key in ("ui_scale", "contrast"):
+                    if key in personal:
+                        self.settings.setValue(key, personal[key])
+                    else:
+                        self.settings.remove(key)
+                theme = self.current_view().contrast
+                with QSignalBlocker(self.contrast_action), QSignalBlocker(self.standard_action):
+                    self.contrast_action.setChecked(theme)
+                    self.standard_action.setChecked(not theme)
+                self.apply_view_style()
+            except (OSError, ValueError, ResourceBusy) as error:
+                QMessageBox.warning(dialog, "Общие и личные настройки…", str(error))
+                continue
+            return
+
+    def personal_view(self):
+        result = {}
+        if self.settings.contains("ui_scale"):
+            result["ui_scale"] = max(80, min(160, self.settings.value("ui_scale", 100, type=int)))
+        if self.settings.contains("contrast"):
+            result["contrast"] = self.settings.value("contrast", False, type=bool)
+        return result
+
+    def current_view(self):
+        defaults = self.project.view if self.project else ViewDefaults()
+        return effective_view(defaults, self.personal_view())[0]
+
+    def apply_keys(self):
+        for key, action in (self.page_shortcuts | {"commands": self.commands_action}).items():
+            action.setShortcut(QKeySequence.fromString(self.keys[key], QKeySequence.SequenceFormat.PortableText))
+
+    def configure_keys(self):
+        dialog = ShortcutDialog(self, self.keys)
+        if dialog.exec():
+            self.keys = dialog.keys
+            self.settings.setValue("keys", json.dumps(self.keys))
+            self.apply_keys()
+
+    def show_commands(self):
+        actions = (*self.page_shortcuts.values(), *self.group_actions, self.keys_action,
+                   self.scale_action, self.contrast_table_action, self.error_action)
+        dialog = CommandDialog(self, actions)
+        if dialog.exec() and dialog.chosen:
+            dialog.chosen.trigger()
+
+    def cycle_focus(self, direction):
+        groups = (self.sidebar_scroll.widget(), self.pages.currentWidget().widget(),
+                  self.footer_scroll.widget())
+        focused = QApplication.focusWidget()
+        index = next((index for index, area in enumerate(groups) if focused and area.isAncestorOf(focused)),
+                     -1 if direction > 0 else 0)
+        for _ in groups:
+            index = (index + direction) % len(groups)
+            if index == 0:
+                list(self.navigation.values())[self.pages.currentIndex()].setFocus()
+                return
+            if focus_first(groups[index]):
+                return
+
+    def change_contrast(self, value):
+        self.settings.setValue("contrast", value)
+        self.apply_view_style()
+
+    def apply_view_style(self):
+        scale = self.current_view().ui_scale
+        self.view_scale = ViewScale(scale)
+        self.scale_action.setText(f"{tr('Масштаб…')}  {scale}%")
+        high = self.contrast_action.isChecked()
+        app = QApplication.instance()
+        app.setFont(QFont("Segoe UI", self.view_scale.pixels(10)))
+        app.setProperty("studio_high_contrast", high)
+        app.setStyleSheet(ui_style(STYLE, high, self.view_scale))
+        for plot in self.findChildren(PlotWidget):
+            plot.apply_contrast(high)
+        controls = self.footer_scroll.widget()
+        controls.adjustSize()
+        self.footer_scroll.setFixedHeight(
+            controls.sizeHint().height() + self.style().pixelMetric(self.style().PixelMetric.PM_ScrollBarExtent))
+        screen = self.screen()
+        if screen is not None:
+            self.sidebar_scroll.setFixedWidth(self.view_scale.sidebar_width(screen.availableGeometry().width()))
+
+    def change_scale(self):
+        scale, accepted = QInputDialog.getInt(self, "Масштаб интерфейса", "Процент",
+                                              self.current_view().ui_scale, 80, 160, 5)
+        if accepted:
+            self.settings.setValue("ui_scale", scale)
+            self.apply_view_style()
+
+    def change_locale(self):
+        names = {"Русские форматы": "ru", "Английские форматы": "en"}
+        items = list(names)
+        chosen, accepted = QInputDialog.getItem(self, "Числа и даты", "Региональный формат", items,
+                                                 int(self.settings.value("locale", "ru", type=str) == "en"), False)
+        if accepted:
+            self.settings.setValue("locale", names[chosen])
+            set_locale(language(), names[chosen])
+
+    def change_language(self):
+        names = {"Русский": "ru", "English": "en"}
+        chosen, accepted = QInputDialog.getItem(self, "Язык интерфейса", "Язык", list(names),
+                                               int(language() == "en"), False)
+        if accepted:
+            self.settings.setValue("ui_language", names[chosen])
+            if names[chosen] != language():
+                QMessageBox.information(self, "Язык интерфейса", "Язык изменится при следующем запуске Studio.")
+
+    def switch_page(self, name, focus=False):
+        for key, nav in self.navigation.items():
+            nav.setChecked(key == name)
+        self.pages.setCurrentIndex(list(self.navigation).index(name))
+        if focus:
+            if not focus_first(self.pages.currentWidget().widget()):
+                self.navigation[name].setFocus()
+        if name == "results" and not self.busy:
+            latest = Path(self.last_directory).resolve() if self.last_directory else None
+            known = {run.directory for run in self.results.runs}
+            if not known or latest and latest not in known:
+                self.refresh_archive(latest)
+
+    def update_devices(self, devices, inventory=None):
+        self.devices = devices
+        self.inventory = inventory
+        usb = inventory.usb if inventory else []
+        self.bench.set_devices(devices, self.demo, usb)
+        count = len(devices)
+        if usb:
+            self.device_count.setText(f"Видны по USB: {len(usb)}  ·  Протокол подтверждён: {count}")
+        else:
+            self.device_count.setText(f"Обнаружено приборов: {count}" if count else "Приборы не обнаружены")
+        self.mode.setText("●  ДЕМОНСТРАЦИЯ" if self.demo else "●  РЕАЛЬНЫЕ ПРИБОРЫ")
+        self.mode.setStyleSheet("color: #ffbd73;" if self.demo else "")
+        for kind, panel in self.panels.items():
+            panel.set_devices(devices)
+            matches = panel.devices
+            physical = [row for row in usb if row.kind == kind and row.state != "ready"]
+            state = self.cards[kind]
+            state.setText(f"●  {matches[0].address}" if len(matches) == 1
+                          else f"●  Подключено: {len(matches)}" if matches else
+                          f"◐  {physical[0].status}" if physical else "○  Не подключён")
+            state.setStyleSheet("color: #7de1c4;" if matches else "color: #ffc98c;" if physical else "")
+            details = [device.label for device in matches] + [f"{row.model} · {row.status}\n{row.hint}" for row in physical]
+            state.setToolTip("\n".join(details))
+            if physical and not matches:
+                panel.target.setItemText(0, physical[0].status)
+                panel.target.setToolTip("\n".join(details))
+            else:
+                panel.target.setToolTip("")
+        self.bench.set_available(not self.busy)
+        self.usb_details.setEnabled(not self.busy and inventory is not None and not self.demo)
+
+    def open_usb_details(self):
+        if self.inventory and not self.demo:
+            dialog = self.usb_dialog = InventoryDialog(self.inventory, self)
+            dialog.profile_requested.connect(self.change_usb_profile)
+            dialog.probe_requested.connect(self.refresh_usb_device)
+            dialog.history_requested.connect(self.show_usb_history)
+            try:
+                dialog.exec()
+            finally:
+                self.usb_dialog = None
+
+    def profile_inventory(self, report, *, record):
+        try:
+            return self.profiles.decorate(report, record=record)
+        except (OSError, sqlite3.Error) as error:
+            report.notes.append(f"Паспорта приборов · {error}")
+            return report
+
+    def change_usb_profile(self, key, values):
+        if self.busy or self.inventory is None:
+            return
+        try:
+            self.profiles.change(key, **values)
+        except (ValueError, OSError, sqlite3.Error) as error:
+            QMessageBox.warning(self.usb_dialog, "Паспорт прибора", str(error))
+            return
+        report = self.profile_inventory(self.inventory, record=False)
+        self.update_devices(report.ready, report)
+        self.diagnostics.setPlainText("\n".join(report.lines()))
+        if self.usb_dialog:
+            self.usb_dialog.set_report(report)
+
+    def refresh_usb_device(self, key):
+        if self.busy or self.inventory is None:
+            return
+        previous = self.inventory
+        if self.usb_dialog:
+            self.usb_dialog.set_busy(True)
+
+        def recheck():
+            return self.profile_inventory(targeted_scan(self.hardware, previous, key), record=True)
+
+        self.start_job("usb_probe", recheck, "Перепроверка USB-прибора…")
+
+    def show_usb_history(self, key):
+        try:
+            DeviceHistoryDialog(self.profiles, key, self.usb_dialog or self).exec()
+        except (OSError, sqlite3.Error) as error:
+            QMessageBox.warning(self, "История приборов", str(error))
+
+    def toggle_demo(self):
+        if self.busy:
+            return
+        self.demo = not self.demo
+        self.preview_on_scan = self.demo
+        self.toggle.setText("Реальные приборы" if self.demo else "Демо-режим")
+        self.records.clear()
+        self.snapshot_records.clear()
+        self.bench.export.setEnabled(False)
+        self.last_directory = ""
+        for panel in self.panels.values():
+            panel.reset_series()
+            panel.last = None
+            panel.export_button.setEnabled(False)
+            for caption, display in panel.cards:
+                caption.setText("—")
+                display.setText("—")
+            panel.details.setText("Ожидание измерения")
+        self.update_devices([])
+        self.detect()
+
+    def change_addresses(self):
+        options = ConnectionDialog(self.manual, self.visa_backend, self)
+        if options.exec() == QDialog.DialogCode.Accepted:
+            updated = replace(self.active_stand, addresses=tuple(options.addresses), visa_backend=options.backend)
+            self.save_stands(tuple(updated if stand.id == updated.id else stand for stand in self.stands), updated.id)
+
+    def open_stands(self):
+        if self.busy:
+            return
+        if self.stand_error:
+            QMessageBox.warning(self, "Файл стендов", self.stand_error)
+            return
+        dialog = StandDialog(self.stands, self.stand_id, self.devices,
+                             self.inventory.usb if self.inventory else (), self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.save_stands(dialog.stands, dialog.active)
+
+    def save_stands(self, stands, active):
+        if self.stand_error:
+            QMessageBox.warning(self, "Файл стендов", self.stand_error)
+            return
+        try:
+            self.stands, self.stand_id = self.stand_store.save(stands, active)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "Стенды", str(error))
+            return
+        self.active_stand = next(stand for stand in self.stands if stand.id == self.stand_id)
+        self.manual, self.visa_backend = list(self.active_stand.addresses), self.active_stand.visa_backend
+        self.stand_button.setText(self.active_stand.name)
+        self.detect()
+
+    def report_stand_changes(self, report):
+        active = {role.target for role in self.active_stand.roles if role.target}
+        observed = {device.address for device in report.ready} | {item.key for item in report.usb}
+        for stand in self.stands:
+            if stand.id == self.stand_id:
+                continue
+            for role in stand.roles:
+                if role.target in observed and role.target not in active:
+                    report.notes.append(f"Стенд «{stand.name}» · его прибор для роли «{role.name}» виден на текущем стенде")
+        return report
+
+    def periodic_scan(self):
+        if self.auto.isChecked() and not self.demo and not self.busy and not self.queue_active and self.usb_dialog is None:
+            self.detect()
+
+    def detect(self):
+        if self.busy:
+            return
+        backend, addresses, visa = self.instruments, self.manual.copy(), self.visa_backend
+        self.scan_label.setText("Опрос подключений…")
+        demo = self.demo
+
+        def detect_devices():
+            if not demo:
+                backend.configure_visa(visa)
+                return self.report_stand_changes(self.profile_inventory(scan_inventory(backend, addresses), record=True))
+            devices, notes = backend.discover(addresses)
+            return Inventory(timestamp(), [], devices, notes)
+
+        self.start_job("scan", detect_devices, "Опрос подключений…")
+
+    def start_job(self, job, function, message, resource=""):
+        self.busy = job
+        self.job_operation, self.job_resource = message.removesuffix("…"), resource
+        self.job_failure = None
+        self.cancel.clear()
+        self.status.setText(message)
+        self.set_enabled(False)
+
+        def execute():
+            try:
+                result = function()
+            except Exception as error:
+                self.signals.finished.emit(job, None, error)
+            else:
+                self.signals.finished.emit(job, result, None)
+
+        self.pool.submit(execute)
+
+    def set_enabled(self, enabled):
+        for control in (self.toggle, self.scan, self.addresses, self.stand_button, self.recipe_name, self.repeats, self.load_button,
+                        self.save_button, self.start_button, self.output, self.choose_output, self.plan_button,
+                        self.validate_button, self.sample_button, self.blocks_button, self.revisions_button,
+                        self.variables_button, self.queue_add, self.estimate_button, self.recovery_button, self.power_program,
+                        self.recording_button,
+                        self.frequency_plan, self.frequency_controls, self.view_results, *self.edit_buttons):
+            control.setEnabled(enabled)
+        custom_cycles = bool(self.cycle_table or self.sweep_plan)
+        self.repeats.setEnabled(enabled and not custom_cycles)
+        self.frequency_plan.setEnabled(enabled and not custom_cycles)
+        self.undo_button.setEnabled(enabled and bool(self.edits.previous))
+        self.redo_button.setEnabled(enabled and bool(self.edits.next))
+        self.stop.setEnabled(not enabled and self.busy in ("manual", "experiment", "snapshot"))
+        self.pause_run.setEnabled(not enabled and self.busy == "experiment")
+        self.recording_pause.setEnabled(not enabled and self.busy == "recording")
+        self.power_stop_button.setEnabled(not self.emergency_running)
+        self.bench.set_available(enabled)
+        self.usb_details.setEnabled(enabled and self.inventory is not None and not self.demo)
+        self.power_state_button.setEnabled(enabled)
+        self.results.set_available(enabled)
+        self.table.setDragEnabled(enabled)
+        self.table.setAcceptDrops(enabled)
+        for panel in self.panels.values():
+            panel.run_button.setEnabled(enabled and bool(panel.devices))
+            for control in (panel.parameters, panel.target, panel.action, panel.add_button, panel.live):
+                control.setEnabled(enabled)
+
+    def stop_job(self, *, reason="Остановлено оператором"):
+        if self.run_control is not None:
+            self.run_control.cancel_reason = reason
+        self.queue_active = False
+        self.cancel.set()
+        if self.pending_operator is not None:
+            self.pending_operator.close()
+        self.stop.setEnabled(False)
+        self.status.setText("Остановка…")
+
+    def recipe(self):
+        plan = None
+        if self.frequency_plan.isChecked():
+            plan = self.frequency_from.value(), self.frequency_to.value(), self.frequency_scale.currentData()
+        return Recipe(self.recipe_name.text(), self.repeats.value(), tuple(self.steps), plan,
+                      self.plan_metadata, self.cycle_table, self.sample, self.revision, self.variables,
+                      self.sweep_plan, self.flow, self.disk_reserve_mib, self.telemetry_settings,
+                      self.service_settings, self.parallel, self.sync_settings,
+                      self.calibrations, self.uncertainty, self.storage_mode, self.repeat_of).normalized()
+
+    def edit_variables(self):
+        if self.busy:
+            return
+        dialog = VariableDialog(self.variables, self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.variables = dialog.variables
+            self.redraw_steps(self.table.currentRow())
+
+    def select_sample(self):
+        try:
+            library = self.sample_library.load()
+            dialog = SampleDialog(library, self.sample, self)
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                self.sample_library.save(dialog.samples)
+                self.sample = dialog.sample
+                self.plan_metadata = replace(self.plan_metadata, sample=self.sample.code if self.sample else "")
+                self.redraw_steps(self.table.currentRow())
+        except (ValueError, OSError) as error:
+            QMessageBox.warning(self, "Библиотека образцов", str(error))
+
+    def plan_options(self):
+        dialog = PlanOptions(self.plan_metadata, self.cycle_table, self, sweep_plan=self.sweep_plan,
+                             steps=self.steps, flow=self.flow, disk_reserve_mib=self.disk_reserve_mib,
+                             telemetry=self.telemetry_settings, services=self.service_settings, parallel=self.parallel,
+                             sync=self.sync_settings, calibrations=self.calibrations, uncertainty=self.uncertainty,
+                             storage_mode=self.storage_mode)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            if self.cycle_table != dialog.cycle_table:
+                self.edits.clear()
+            self.plan_metadata, self.cycle_table = dialog.metadata, dialog.cycle_table
+            self.sweep_plan = dialog.sweep_plan
+            self.flow = dialog.flow
+            self.disk_reserve_mib = dialog.disk_reserve_mib
+            self.telemetry_settings = dialog.telemetry
+            self.service_settings = dialog.services
+            self.parallel = dialog.parallel
+            self.sync_settings = dialog.sync
+            self.calibrations, self.uncertainty = dialog.calibrations, dialog.uncertainty
+            self.storage_mode = dialog.storage_mode
+            if self.sample and self.sample.code != self.plan_metadata.sample:
+                self.sample = None
+            if self.cycle_table:
+                self.repeats.setValue(len(self.cycle_table))
+                self.frequency_plan.setChecked(False)
+            if self.sweep_plan:
+                self.frequency_plan.setChecked(False)
+                try:
+                    self.repeats.setValue(self.sweep_plan.compile(self.steps).total)
+                except ValueError as error:
+                    self.status.setText(str(error))
+            self.set_enabled(True)
+            self.redraw_steps(self.table.currentRow())
+
+    def validate_plan(self):
+        try:
+            recipe = self.recipe()
+        except ValueError as error:
+            QMessageBox.warning(self, "Проверка плана", str(error))
+            return
+        active = sum(step.enabled for step in recipe.steps)
+        lines = [f"Активных шагов: {active} из {len(recipe.steps)}",
+                 f"Стенд: {self.active_stand.name}",
+                 f"Циклов: {recipe.repeats} · действий: {active * recipe.repeats}",
+                 f"Шагов с допуском: {sum(step.enabled and step.limit is not None for step in recipe.steps)}"]
+        try:
+            devices = bind_recipe(recipe, self.devices, self.active_stand)
+        except ValueError as error:
+            lines.append(f"Для запуска требуется подключение · {error}")
+        else:
+            role_bindings = self.active_stand.bindings(self.devices)
+            for role in self.active_stand.roles:
+                device, issue = role_bindings[role.key]
+                lines.append(f"{role.name}  →  {device.label if device else issue}")
+            lines.extend(device.label for device in dict.fromkeys(devices) if device is not None)
+        changed = []
+        for number, step in enumerate(recipe.steps, 1):
+            if not step.enabled:
+                continue
+            step = step.resolve(recipe.variables)
+            if step.kind == "owon" and step.action in {"set", "output_on", "output_off"}:
+                channel = step.args["channel"]
+                if step.sources or step.formulas:
+                    effect = "Уставки вычисляются по показаниям или формулам"
+                else:
+                    effect = (f"{step.args['volts']:g} В, {step.args['amps']:g} А"
+                              if step.action == "set" else step.label)
+                changed.append(f"Шаг {number} · OWON CH{channel} · {effect}")
+            elif (step.kind == "rigol" and step.action in {"setup", "run", "stop", "single"} or
+                  step.kind == "gw" and step.action == "command"):
+                effect = step.args.get("command", step.label)
+                changed.append(f"Шаг {number} · {NAMES[step.kind]} · {effect}")
+        if changed:
+            lines.extend(("", "Изменения состояния приборов", *changed[:12]))
+            if len(changed) > 12:
+                lines.append(f"Ещё {len(changed) - 12} операций")
+        QMessageBox.information(self, "План проверен", "\n".join(lines))
+
+    def draft_signature(self):
+        sweep = None
+        if self.frequency_plan.isChecked():
+            sweep = self.frequency_from.value(), self.frequency_to.value(), self.frequency_scale.currentData()
+        return (self.recipe_name.text(), self.repeats.value(), sweep, self.plan_metadata,
+                self.sample, tuple(self.steps), tuple(dict(row) for row in self.cycle_table), self.variables,
+                self.sweep_plan, self.flow, self.disk_reserve_mib, self.telemetry_settings, self.service_settings,
+                self.parallel, self.sync_settings, self.calibrations, self.uncertainty, self.storage_mode, self.repeat_of)
+
+    def refresh_plan_info(self):
+        active = sum(step.enabled for step in self.steps)
+        text = f"Активных шагов: {active} из {len(self.steps)}"
+        if self.cycle_table:
+            text += f"  ·  Таблица циклов: {len(self.cycle_table)}"
+        if self.sweep_plan:
+            text += f"  ·  Развёртка: {len(self.sweep_plan.axes)} осей"
+        if self.flow:
+            text += f"  ·  Блоков управления: {len(self.flow)}"
+        if self.plan_metadata.sample:
+            text += f"  ·  Образец: {self.plan_metadata.sample}"
+        if self.revision:
+            text += f"  ·  Версия {self.revision[:8]}"
+        if self.variables:
+            text += f"  ·  Переменных: {len(self.variables)}"
+        if self.saved_draft is not None and self.saved_draft != self.draft_signature():
+            text += "  ·  Изменён"
+        self.plan_info.setText(text)
+        self.undo_button.setEnabled(not self.busy and bool(self.edits.previous))
+        self.redo_button.setEnabled(not self.busy and bool(self.edits.next))
+        self.blocks_button.setEnabled(not self.busy)
+
+    def capture_steps(self):
+        return EditState(tuple(self.steps), tuple(dict(row) for row in self.cycle_table), self.selected_steps())
+
+    def restore_steps(self, state):
+        if state is not None:
+            self.steps, self.cycle_table = list(state.steps), state.cycle_table
+            self.redraw_steps()
+            self.select_steps(state.selected)
+
+    def undo_steps(self):
+        if not self.busy:
+            self.restore_steps(self.edits.undo(self.capture_steps()))
+
+    def redo_steps(self):
+        if not self.busy:
+            self.restore_steps(self.edits.redo(self.capture_steps()))
+
+    def redraw_steps(self, row=None):
+        self.refresh_plan_info()
+        self.table.model().reset_rows(len(self.steps), self.step_row)
+        if row is not None and 0 <= row < len(self.steps):
+            self.table.selectRow(row)
+        self.search_status.clear()
+
+    def step_row(self, row):
+        step = self.steps[row]
+        fields = []
+        for parameter in ACTIONS[step.kind][step.action].parameters:
+            key = parameter.key
+            if key == "frequency" and step.kind == "e7" and self.frequency_plan.isChecked():
+                fields.append("Частота: по циклу")
+            elif key in step.bindings:
+                fields.append(parameter.label + ": ${" + step.bindings[key] + "}")
+            elif key in step.formulas:
+                fields.append(f"{parameter.label} = {step.formulas[key]}")
+            elif key in step.sources:
+                fields.append(f"{parameter.label} ← {step.sources[key].parameter}")
+            elif key in step.unit_inputs:
+                fields.append(f"{parameter.label}: {step.unit_inputs[key]} → {step.args[key]:g} {parameter.unit}")
+            elif step.args.get(key) not in ("", None):
+                fields.append(f"{parameter.label}: {step.args[key]}")
+        if step.limit:
+            fields.insert(0, f"Допуск: {step.limit.parameter}")
+        if step.origin:
+            fields.append(step.origin)
+        if step.calculations:
+            fields.append("Расчёт: " + ", ".join(item.name for item in step.calculations))
+        if step.monitor:
+            fields.append("До порога")
+        if step.retry:
+            fields.append(f"Попыток: {step.retry.attempts}")
+        target = f"Роль · {step.target[5:]}" if step.target.startswith("role:") else step.target or "Автовыбор"
+        return NAMES[step.kind], step.label, target, "  ·  ".join(fields), "—" if step.enabled else "Пропуск"
+
+    def selected_steps(self):
+        return tuple(sorted(index.row() for index in self.table.selectionModel().selectedRows()))
+
+    def select_steps(self, rows):
+        selection = self.table.selectionModel()
+        selection.clearSelection()
+        for row in rows:
+            selection.select(self.table.model().index(row, 0),
+                             QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows)
+        if rows:
+            selection.setCurrentIndex(self.table.model().index(rows[-1], 0), QItemSelectionModel.SelectionFlag.NoUpdate)
+
+    def toggle_step_search(self):
+        show = self.step_search.isHidden()
+        self.step_search.setVisible(show)
+        if show:
+            self.step_text.setFocus()
+            self.step_text.selectAll()
+        else:
+            self.table.setFocus()
+
+    def update_step_actions(self):
+        kind = self.step_kind.currentData()
+        actions = ACTIONS[kind].values() if kind else (action for group in ACTIONS.values() for action in group.values())
+        self.step_action.clear()
+        self.step_action.addItem("Все действия", "")
+        self.step_action.addItems(sorted({action.label for action in actions}))
+
+    def find_step(self, delta):
+        kind = self.step_kind.currentData()
+        action = self.step_action.sourceText() if self.step_action.currentIndex() else ""
+        needle = self.step_text.text().strip().casefold()
+        matches = []
+        for row, step in enumerate(self.steps):
+            if kind and step.kind != kind or action and step.label != action:
+                continue
+            text = " ".join(self.table.model().text(row))
+            if needle in text.casefold():
+                matches.append(row)
+        if not matches:
+            self.search_status.setText("Совпадений нет")
+            return
+        current = self.table.currentRow()
+        if delta > 0:
+            row = next((row for row in matches if row > current), matches[0])
+        else:
+            row = next((row for row in reversed(matches) if row < current), matches[-1])
+        self.table.selectRow(row)
+        self.table.scrollTo(self.table.model().index(row, 0))
+        self.search_status.setText(f"{matches.index(row) + 1} из {len(matches)}")
+
+    def add_step(self):
+        if self.busy:
+            return
+        dialog = StepDialog(self.devices, self, roles=self.active_stand.roles,
+                            variables=self.variables, previous=self.steps)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.append_steps((dialog.step,))
+
+    def add_power_program(self):
+        if self.busy:
+            return
+        options = ("Настроить запуск питания", "Задать профиль питания")
+        action, accepted = QInputDialog.getItem(self, "Программа OWON", "Действие", options, editable=False)
+        if not accepted:
+            return
+        if action == options[0]:
+            text, accepted = QInputDialog.getMultiLineText(self, action,
+                "Один канал на строку. Канал, В, А и пауза после включения в секундах.", "1 1 0.02 0.5")
+            parser = sequence
+        else:
+            text, accepted = QInputDialog.getText(self, action,
+                "Канал, начальные В, конечные В, шаг В, предел А и интервал в секундах.",
+                text="1 0 1 0.1 0.02 0.5")
+            parser = ramp
+        if accepted:
+            try:
+                self.append_steps(parser(text))
+            except (ArithmeticError, ValueError) as error:
+                QMessageBox.warning(self, action, str(error))
+
+    def append_steps(self, steps):
+        return self.insert_steps(len(self.steps), steps)
+
+    def insert_steps(self, index, steps):
+        steps = tuple(steps)
+        if self.busy or not steps:
+            return False
+        if len(self.steps) + len(steps) > MAX_RECIPE_STEPS:
+            QMessageBox.warning(self, "Сценарий", "В сценарии допускается до 20 000 шагов")
+            return False
+        self.edits.record(self.capture_steps())
+        mapping = list(range(len(self.steps)))
+        mapping[index:index] = [None] * len(steps)
+        self.remap_cycles(mapping)
+        self.steps[index:index] = Step.copy_steps(steps)
+        self.redraw_steps(index + len(steps) - 1)
+        return True
+
+    def open_blocks(self):
+        if self.busy:
+            return
+        try:
+            blocks = self.block_library.load()
+            options = []
+            if blocks:
+                options.append("Вставить сохранённый блок")
+            if self.steps:
+                options.append("Сохранить диапазон шагов")
+            if not options:
+                self.status.setText("Добавьте шаги, чтобы создать первый блок")
+                return
+            action, accepted = QInputDialog.getItem(self, "Библиотека блоков", "Действие", options, editable=False)
+            if accepted and action == "Сохранить диапазон шагов":
+                self.save_block()
+            elif accepted:
+                choices = {block.caption: block for block in reversed(blocks)}
+                caption, chosen = QInputDialog.getItem(self, "Вставить блок", "Блок и версия",
+                                                       list(choices), editable=False)
+                if chosen:
+                    self.insert_block(choices[caption])
+        except (ValueError, OSError) as error:
+            QMessageBox.warning(self, "Библиотека блоков", str(error))
+
+    def open_revisions(self):
+        if self.busy:
+            return
+        title = "Версии сценария"
+        try:
+            versions = self.revision_library.load()
+            options = []
+            if self.steps:
+                options.append("Создать версию текущего сценария")
+            if versions:
+                options.extend(("Открыть версию", "Изменения относительно родительской версии"))
+            if not options:
+                self.status.setText("Добавьте шаги, чтобы создать версию сценария")
+                return
+            action, accepted = QInputDialog.getItem(self, title, "Действие", options, editable=False)
+            if not accepted:
+                return
+            if action.startswith("Создать"):
+                comment, accepted = QInputDialog.getText(self, title, "Комментарий об изменениях")
+                if accepted:
+                    version = self.revision_library.create(self.recipe(), comment)
+                    self.revision = version.id
+                    self.saved_draft = self.draft_signature()
+                    self.refresh_plan_info()
+                    self.status.setText(f"Сохранена версия · {version.caption}")
+                return
+            choices = {version.caption: version for version in versions}
+            caption, accepted = QInputDialog.getItem(self, title, "Версия", list(choices), editable=False)
+            if not accepted:
+                return
+            version = choices[caption]
+            if action == "Открыть версию":
+                if self.saved_draft != self.draft_signature() and QMessageBox.question(
+                    self, title, "Заменить несохранённые правки выбранной версией?",
+                ) != QMessageBox.StandardButton.Yes:
+                    return
+                self.apply_recipe(version.recipe)
+                self.status.setText(f"Открыта версия · {version.caption}")
+                return
+            parent = next((entry for entry in versions if entry.id == version.parent), None)
+            if parent:
+                changes = describe_changes(parent.recipe, version.recipe)
+            else:
+                changes = f"Родительская версия {version.parent[:8]} отсутствует в библиотеке" if version.parent else "Первая версия"
+            dialog = QMessageBox(QMessageBox.Icon.Information, title, version.caption, parent=self)
+            dialog.setDetailedText(changes)
+            dialog.exec()
+        except (ValueError, OSError) as error:
+            QMessageBox.warning(self, title, str(error))
+
+    def save_block(self):
+        title = "Сохранить блок"
+        count = len(self.steps)
+        first, accepted = QInputDialog.getInt(self, title, "Первый шаг", max(1, self.table.currentRow() + 1), 1, count)
+        if not accepted:
+            return
+        last, accepted = QInputDialog.getInt(self, title, "Последний шаг", first, first, count)
+        if not accepted:
+            return
+        name, accepted = QInputDialog.getText(self, title, "Имя блока")
+        if not accepted:
+            return
+        group, accepted = QInputDialog.getText(self, title, "Группа (можно оставить пустой)")
+        if accepted:
+            block = self.block_library.append(name, self.steps[first - 1:last], group)
+            self.status.setText(f"Сохранён блок · {block.caption}")
+
+    def insert_block(self, block):
+        roles = {role.name: role.kind for role in self.active_stand.roles}
+        for step in block.steps:
+            role = step.target.removeprefix("role:") if step.target.startswith("role:") else ""
+            if role in roles and roles[role] != step.kind:
+                raise ValueError(f"Роль {role} на выбранном стенде относится к другому прибору")
+        row = self.table.currentRow()
+        position = row + 1 if row >= 0 else len(self.steps)
+        if self.insert_steps(position, (replace(step, origin=block.origin) for step in block.steps)):
+            self.status.setText(f"Вставлен блок · {block.caption}")
+
+    def add_current(self, kind):
+        try:
+            panel = self.panels[kind]
+            step = panel.get_step()
+            if len(panel.devices) < 2:
+                step = Step(step.kind, step.action, step.args)
+            else:
+                selected = step.bind(self.devices)
+                if selected.stable_id:
+                    step = Step(step.kind, step.action, step.args, selected.stable_id)
+        except ValueError as error:
+            QMessageBox.warning(self, "Настройки прибора", str(error))
+            return
+        if self.append_steps((step,)):
+            self.status.setText(f"Добавлен шаг {len(self.steps)} · {NAMES[kind]} · {step.label}")
+
+    def edit_step(self):
+        row = self.table.currentRow()
+        if self.busy or row < 0:
+            return
+        dialog = StepDialog(self.devices, self, self.steps[row], self.active_stand.roles, self.variables, self.steps[:row])
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            if self.steps[row] != dialog.step:
+                self.edits.record(self.capture_steps())
+                self.steps[row] = dialog.step
+                self.redraw_steps(row)
+
+    def remove_step(self):
+        rows = self.selected_steps()
+        if not self.busy and rows:
+            self.edits.record(self.capture_steps())
+            removing = set(rows)
+            remaining = [index for index in range(len(self.steps)) if index not in removing]
+            self.remap_cycles(remaining)
+            self.steps = [self.steps[index] for index in remaining]
+            self.redraw_steps(min(rows[0], len(self.steps) - 1))
+
+    def duplicate_step(self):
+        rows = self.selected_steps()
+        if not self.busy and rows:
+            if len(self.steps) + len(rows) > MAX_RECIPE_STEPS:
+                QMessageBox.warning(self, "Сценарий", "В сценарии допускается до 20 000 шагов")
+                return
+            self.edits.record(self.capture_steps())
+            mapping = list(range(len(self.steps)))
+            index = rows[-1] + 1
+            mapping[index:index] = rows
+            self.remap_cycles(mapping)
+            self.steps[index:index] = Step.copy_steps(self.steps[row] for row in rows)
+            self.redraw_steps()
+            self.select_steps(tuple(range(index, index + len(rows))))
+
+    def set_step_status(self, row, state):
+        if self.run_foreign:
+            return
+        self.table.model().set_status(row, state)
+
+    def confirm_demo_replacement(self):
+        if not self.demo or self.busy:
+            return False
+        return not self.steps or QMessageBox.question(
+            self, "Открыть демо-эксперимент",
+            "Заменить текущий сценарий демонстрационным?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+        ) == QMessageBox.StandardButton.Yes
+
+    def demo_recipe(self):
+        if not self.confirm_demo_replacement():
+            return
+        steps = tuple(Step(kind, action, settings) for kind, action, settings in (
+            ("e7", "measure", {"settle": 0.1}),
+            ("gw", "measure", {}),
+            ("owon", "measure", {}),
+            ("rigol", "capture", {}),
+            ("s100", "capture", {}),
+        ))
+        self.apply_recipe(Recipe("Спектр и электрические измерения", 3, steps, (100, 10000, "log")).normalized())
+        self.switch_page("recipe")
+        self.status.setText("Демо-сценарий загружен")
+
+    def demo_stress(self):
+        if self.confirm_demo_replacement():
+            self.apply_recipe(stress_recipe())
+            self.switch_page("recipe")
+            self.status.setText("Загружен демо-сценарий из 1000 шагов")
+
+    def move_step(self, delta):
+        rows = self.selected_steps()
+        if self.busy or not rows or rows[0] + delta < 0 or rows[-1] + delta >= len(self.steps):
+            return
+        self.edits.record(self.capture_steps())
+        mapping = list(range(len(self.steps)))
+        for row in rows if delta < 0 else reversed(rows):
+            adjacent = row + delta
+            mapping[row], mapping[adjacent] = mapping[adjacent], mapping[row]
+        self.remap_cycles(mapping)
+        self.steps = [self.steps[row] for row in mapping]
+        self.redraw_steps()
+        self.select_steps(tuple(row + delta for row in rows))
+
+    def reorder_step(self, before, after):
+        if not self.busy and 0 <= before < len(self.steps) and 0 <= after < len(self.steps):
+            if before == after:
+                return
+            self.edits.record(self.capture_steps())
+            mapping = list(range(len(self.steps)))
+            mapping.insert(after, mapping.pop(before))
+            self.remap_cycles(mapping)
+            self.steps.insert(after, self.steps.pop(before))
+            self.redraw_steps(after)
+
+    def remap_cycles(self, mapping):
+        if not self.cycle_table:
+            return
+        targets = {}
+        for new, old in enumerate(mapping, 1):
+            if old is not None:
+                targets.setdefault(old + 1, []).append(new)
+        remapped = []
+        for row in self.cycle_table:
+            updated = {}
+            for column, value in row.items():
+                old, parameter = parse_column(column)
+                for new in targets.get(old, ()):
+                    updated[f"{new}.{parameter}"] = value
+            remapped.append(updated)
+        self.cycle_table = tuple(remapped)
+
+    def load_recipe(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Открыть эксперимент",
+                                              str(self.project.plans) if self.project else "", "Эксперимент (*.json)")
+        if not path:
+            return
+        try:
+            recipe = Recipe.load(path)
+        except (ValueError, OSError) as error:
+            QMessageBox.warning(self, "Файл эксперимента", str(error))
+            return
+        self.apply_recipe(recipe)
+
+    def apply_recipe(self, recipe):
+        self.edits.clear()
+        self.revision = recipe.revision
+        self.variables = recipe.variables
+        self.sweep_plan = recipe.sweep_plan
+        self.flow = recipe.flow
+        self.parallel = recipe.parallel
+        self.sync_settings = recipe.sync
+        self.calibrations, self.uncertainty = recipe.calibrations, recipe.uncertainty
+        self.storage_mode = recipe.storage_mode
+        self.repeat_of = recipe.repeat_of
+        self.disk_reserve_mib = recipe.disk_reserve_mib
+        self.telemetry_settings = recipe.telemetry
+        self.service_settings = recipe.services
+        self.recipe_name.setText(recipe.name)
+        self.repeats.setValue(recipe.repeats)
+        self.frequency_plan.setChecked(recipe.e7_sweep is not None)
+        if recipe.e7_sweep:
+            start, stop, scale = recipe.e7_sweep
+            self.frequency_from.setValue(start)
+            self.frequency_to.setValue(stop)
+            self.frequency_scale.setCurrentIndex(self.frequency_scale.findData(scale))
+        self.steps = [step if step.id else step.copied() for step in recipe.steps]
+        self.plan_metadata, self.cycle_table = recipe.metadata, recipe.cycle_table
+        self.sample = recipe.sample
+        self.saved_draft = self.draft_signature()
+        self.set_enabled(True)
+        self.redraw_steps(0)
+
+    def save_recipe(self):
+        try:
+            recipe = self.recipe()
+            path, _ = QFileDialog.getSaveFileName(self, "Сохранить эксперимент",
+                                                  str(self.project.plans) if self.project else "", "Эксперимент (*.json)")
+            if path:
+                root = self.project.root if self.project and Path(path).resolve().is_relative_to(self.project.root) else None
+                recipe.save(path, root)
+                self.saved_draft = self.draft_signature()
+                self.refresh_plan_info()
+        except (ValueError, OSError) as error:
+            QMessageBox.warning(self, "Файл эксперимента", str(error))
+
+    def pick_output(self):
+        path = QFileDialog.getExistingDirectory(self, "Каталог результатов", self.output.text())
+        if path:
+            self.output.setText(path)
+
+    def show_output(self):
+        path = Path(self.last_directory or self.output.text())
+        if path.is_dir():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.resolve())))
+        else:
+            self.status.setText("Папка появится после запуска эксперимента")
+
+    def refresh_archive(self, selected=None):
+        if self.busy:
+            return
+        try:
+            folder = self.output.text().strip()
+            discovered = discover_runs(folder) if folder else []
+            known = {run.directory: run for run in discovered}
+            known.update({path: run for path, run in self.external_runs.items() if path not in known})
+            runs = list(known.values())
+            if selected is None and self.results.visible_run:
+                selected = self.results.visible_run.directory
+            if selected is None and runs:
+                selected = Path(self.last_directory).resolve() if self.last_directory else runs[0].directory
+            run = self.results.set_runs(runs, selected)
+            if run:
+                self.load_archive_index(run)
+            else:
+                self.results.set_index(None, {})
+        except (OSError, ValueError) as error:
+            self.results.summary.setText(f"Не удалось открыть архив · {error}")
+
+    def open_archive_folder(self, path):
+        if self.busy:
+            return
+        try:
+            run = describe_run(path)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "Архив результатов", str(error))
+            return
+        self.external_runs[run.directory] = run
+        self.refresh_archive(run.directory)
+
+    def load_archive_index(self, run):
+        if not self.busy:
+            self.start_job("archive_index", lambda: (run, index_run(run.directory)), "Чтение архива…")
+
+    def load_associations(self, run):
+        if not self.busy:
+            self.start_job("archive_sync", lambda: describe_associations(run.directory), "Сопоставление измерений…")
+
+    def load_dataset(self, run, verify):
+        if not self.busy:
+            self.start_job("archive_dataset", lambda: inspect_dataset(run.directory, verify), "Чтение набора данных…")
+
+    def open_catalog(self, rebuild=False):
+        if self.busy:
+            return
+        catalog = ArchiveCatalog(self.output.text().strip() or self.archive_path)
+
+        def work():
+            catalog.update(lambda done, total: self.signals.event.emit("archive_progress", f"Каталог {done}/{total}"), rebuild)
+            return catalog
+
+        self.start_job("archive_catalog", work, "Индексация каталога…")
+
+    def open_full_table(self, run, series, cycle):
+        if self.busy:
+            return
+        indexed = TraceTable(run.directory)
+
+        def work():
+            indexed.prepare(lambda count: self.signals.event.emit("archive_progress", f"Индексировано строк: {count:,}"),
+                            lambda: pause(self.cancel))
+            return indexed, series, cycle
+
+        self.start_job("archive_table", work, "Подготовка полной таблицы…")
+
+    def open_analysis(self, run, series, cycle, comparison):
+        if not self.busy:
+            self.start_job("archive_analysis", lambda: (prepare_analysis(run, series, cycle, comparison), series),
+                           "Подготовка ряда для анализа…")
+
+    def open_statistics(self, run, series, cycle):
+        if self.busy:
+            return
+        choices = {option.caption: option for option in self.results.runs if option.directory != run.directory}
+        selected = []
+        if choices:
+            dialog = QDialog(self)
+            dialog.setWindowTitle("Качество данных · прогоны для сводки")
+            panel = QVBoxLayout(dialog)
+            from PySide6.QtWidgets import QListWidget
+            listing = QListWidget()
+            listing.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
+            listing.addItems(list(choices))
+            panel.addWidget(listing)
+            action = button("Открыть анализ", "primary")
+            action.clicked.connect(dialog.accept)
+            panel.addWidget(action)
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            selected = [choices[item.text()] for item in listing.selectedItems()]
+        self.start_job("archive_analysis", lambda: (prepare_analysis(run, series, cycle, selected, True), series),
+                       "Подготовка статистики…")
+
+    def load_layers(self, run, series, cycle, comparisons):
+        if self.busy:
+            return
+
+        def work():
+            layers = [(run.title, read_series(run.directory, series, cycle))]
+            for other in comparisons:
+                options = index_run(other.directory)
+                compatible = match_series(series, options)
+                if compatible and (not compatible.trace or cycle in options[compatible]):
+                    layers.append((other.title, read_series(other.directory, compatible, cycle)))
+            return run, series, layers
+
+        self.start_job("archive_layers", work, "Чтение совместимых слоёв…")
+
+    def reference_job(self, operation, run, series, cycle, region, restore_order, path, options):
+        if self.busy:
+            return
+        from .reproducibility import archive_reference
+
+        def work():
+            def check_cancel():
+                pause(self.cancel)
+
+            if operation == "export":
+                options.export(path, check_cancel)
+                return path
+            return archive_reference(operation, run, series, cycle, region, restore_order, path, options, check_cancel)
+
+        self.start_job(f"archive_reference_{operation}", work, "Обработка эталонного ряда…")
+
+    def review_job(self, path, run, selections, comment):
+        if self.busy:
+            return
+        from .reproducibility import report_bundle
+        self.start_job("archive_review", lambda: report_bundle(path, run, selections, comment,
+                       lambda: pause(self.cancel)), "Сборка обзора…")
+
+    def repeat_configuration(self, run):
+        if self.busy:
+            return
+        from .run_repeat import check_simulation_repeat
+        try:
+            recipe = replace(Recipe.load(run.directory / "recipe.json"), repeat_of=str(run.directory))
+            bind_recipe(recipe, self.devices, self.active_stand)
+            check_simulation_repeat(recipe, self.simulation.repeat_context() if self.demo else None)
+            if self.saved_draft != self.draft_signature() and QMessageBox.question(
+                    self, "Повторить конфигурацию", "Заменить текущий черновик архивным сценарием?") != QMessageBox.StandardButton.Yes:
+                return
+            self.apply_recipe(recipe)
+            self.switch_page("recipe")
+            self.status.setText(f"Конфигурация загружена · {run.title}")
+        except (OSError, ValueError, KeyError) as error:
+            QMessageBox.warning(self, "Повторить конфигурацию", str(error))
+
+    def detach_repeat(self):
+        if not self.busy and self.repeat_of:
+            self.repeat_of = ""
+            self.status.setText("Сценарий отвязан от исходного прогона")
+
+    def open_legacy(self):
+        if self.busy:
+            return
+        source, _ = QFileDialog.getOpenFileName(self, "Открыть старый TXT", str(ROOT / "OLD"),
+                                                "Текст (*.txt *.csv *.dat)")
+        if not source:
+            return
+        from .localized_widgets import QFormLayout
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Импорт замеров")
+        layout = QFormLayout(dialog)
+        mode, encoding, delimiter = QComboBox(), QComboBox(), QComboBox()
+        for caption, key in (("Определить автоматически", "auto"), ("Е7-28", "e7"),
+                             ("CCD Tool · длина волны", "ccd_nm"), ("CCD Tool · номер пикселя", "ccd_pixel")):
+            mode.addItem(caption, key)
+        for caption, key in (("Определить автоматически", "auto"), ("UTF-8", "utf-8"),
+                             ("Windows-1251", "cp1251"), ("UTF-16", "utf-16")):
+            encoding.addItem(caption, key)
+        delimiter.addItem("Определить автоматически", "auto")
+        delimiter.addItem("Запятая между столбцами", "comma")
+        layout.addRow("Исходный формат", mode)
+        layout.addRow("Кодировка", encoding)
+        layout.addRow("Разделитель", delimiter)
+        preview = button("Посмотреть перед импортом", "primary")
+        preview.clicked.connect(dialog.accept)
+        layout.addRow(preview)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            options = LegacyOptions(mode.currentData(), encoding.currentData(), delimiter.currentData())
+            output = self.output.text().strip() or str(self.archive_path)
+            self.start_job("archive_legacy_preview", lambda: (read_legacy(source, options), output),
+                           "Чтение старого файла…")
+
+    def export_one_run(self, run, series, cycle, format_name):
+        if self.busy:
+            return
+        selected = ExportSelection()
+        if series is not None:
+            choices = ("Весь прогон", "Выбранный ряд")
+            answer, accepted = QInputDialog.getItem(self, "Экспорт набора", "Какие данные сохранить", choices, editable=False)
+            if not accepted:
+                return
+            if answer == choices[1]:
+                selected = ExportSelection(series, cycle if series.trace else None)
+        suffix = "." + format_name
+        filename, _ = QFileDialog.getSaveFileName(self, "Экспорт набора", run.directory.name + suffix,
+                                                  f"{format_name.upper()} (*{suffix})")
+        if filename:
+            if not Path(filename).suffix:
+                filename += suffix
+            self.start_job("archive_export_one", lambda: (filename, export_run(run, filename, format_name, selected)),
+                           "Экспорт набора…")
+
+    def export_runs(self):
+        if self.busy or not self.results.runs:
+            return
+        from PySide6.QtWidgets import QListWidget
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Экспортировать группу")
+        layout = QVBoxLayout(dialog)
+        listing = QListWidget()
+        listing.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
+        listing.addItems([run.caption for run in self.results.runs])
+        layout.addWidget(listing)
+        format_box = QComboBox()
+        format_box.addItem("Excel XLSX", "xlsx")
+        format_box.addItem("Parquet", "parquet")
+        layout.addWidget(format_box)
+        naming = QComboBox()
+        naming.addItem("Имя папки и название прогона", "archive-title")
+        naming.addItem("Название прогона", "title")
+        layout.addWidget(naming)
+        ok = button("Выбрать каталог", "primary")
+        ok.clicked.connect(dialog.accept)
+        layout.addWidget(ok)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        runs = [self.results.runs[index.row()] for index in listing.selectedIndexes()]
+        if not runs and self.results.visible_run:
+            runs = [self.results.visible_run]
+        if not runs:
+            return
+        destination = QFileDialog.getExistingDirectory(self, "Каталог экспорта")
+        if not destination:
+            return
+        target_format = format_box.currentData()
+        target_naming = naming.currentData()
+        self.start_job("archive_export", lambda: batch_export(runs, destination, target_format,
+            lambda done, total: self.signals.event.emit("archive_progress", f"Экспорт {done}/{total}"),
+            naming=target_naming), "Экспорт группы…")
+
+    def load_archive_series(self, run, series, cycle, comparison, restore_order=False, region=None):
+        if self.busy:
+            return
+
+        def work():
+            baseline = read_series(run.directory, series, cycle, restore_order, region)
+            other, note = None, ""
+            if comparison:
+                comparison_index = index_run(comparison.directory)
+                compatible = match_series(series, comparison_index)
+                if compatible and (not compatible.trace or cycle in comparison_index[compatible]):
+                    other = read_series(comparison.directory, compatible, cycle, restore_order, region)
+                    if baseline.axis_x != other.axis_x:
+                        other = None
+                        note = "Для сравнения выберите одинаковый порядок точек"
+                else:
+                    note = "Для сравнения нужен ряд с теми же осями и номером цикла"
+            return run, series, baseline, comparison, other, note
+
+        self.start_job("archive_series", work, "Построение ряда…")
+
+    def snapshot(self):
+        if self.busy or not self.devices:
+            return
+        selected = []
+        for kind, panel in self.panels.items():
+            device = next((device for device in panel.devices if device.address == panel.target.currentData()), None)
+            if device is None:
+                continue
+            action = "capture" if kind in ("s100", "rigol") else "measure"
+            values = panel.parameters.values() if panel.action.currentData() == action else panel.action_values.get(action, {})
+            snapshot_args = {}
+            if kind == "e7":
+                snapshot_args = {"frequency": 0, "pair": values.get("pair", "Z–θ"), "circuit": values.get("circuit", "S")}
+            elif kind in ("owon", "rigol"):
+                snapshot_args = {"channel": values.get("channel", 1)}
+            elif kind == "s100":
+                calibrated = self.demo or bool(values.get("calibration")) or device.address.upper() in {"CCD::SS1-181", "CCD::181"}
+                snapshot_args = {
+                    "exposure_ms": values.get("exposure_ms", 100), "calibration": values.get("calibration", ""),
+                    "x_axis": values.get("x_axis", "нм") if calibrated else "канал",
+                }
+            selected.append((device, action, snapshot_args))
+        backend = self.instruments
+        self.snapshot_records = []
+        self.bench.export.setEnabled(False)
+        self.bench.activity.setText("Снимаем показания по очереди…")
+
+        def work():
+            failures = []
+            for index, (device, action, options) in enumerate(selected, 1):
+                pause(self.cancel)
+                try:
+                    step = Step(device.kind, action, options).normalized()
+                    for measurement, result in enumerate(backend.execute(device, action, step.args, self.cancel), 1):
+                        context = (timestamp(), 1, index, NAMES[device.kind], device.address, step.label, measurement)
+                        self.signals.event.emit("snapshot_result", (device.kind, action, measurement, context, result))
+                except Cancelled:
+                    raise
+                except Exception as error:
+                    failures.append(describe_error(error, NAMES[device.kind], device.address))
+            return len(selected) - len(failures), failures
+
+        self.start_job("snapshot", work, "Снимок рабочего стола…")
+
+    def export_snapshot(self):
+        if not self.snapshot_records:
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Экспорт снимка приборов", "bench.csv", "CSV (*.csv)")
+        if path:
+            try:
+                export_results(path, self.snapshot_records)
+                self.status.setText(f"Снимок сохранён · {path}")
+            except OSError as error:
+                QMessageBox.warning(self, "Экспорт снимка", str(error))
+
+    def confirm_output(self, steps):
+        steps = tuple(step for step in steps if step.enabled)
+        messages = []
+        commands = [f"CH{step.args['channel']}" for step in steps if step.kind == "owon" and step.action == "output_on"]
+        if commands:
+            messages.append(f"OWON · включение {', '.join(dict.fromkeys(commands))}")
+        if any(step.kind == "e7" and step.action == "bias" for step in steps):
+            messages.append("Е7-28 · изменение постоянного смещения")
+        for step in steps:
+            if step.kind == "gw" and step.action == "configure":
+                messages.append("GW Instek · изменение частоты, уровня сигнала и схемы замещения")
+            elif step.kind == "gw" and step.action == "correction":
+                if step.args["correction"] == "load":
+                    messages.append("GW Instek · установите пассивный эталон LOAD и оставьте экран измерения R-X")
+                else:
+                    messages.append(f"GW Instek · установите эталон {step.args['correction'].upper()} и откройте страницу компенсации")
+        if not messages or self.demo:
+            return True
+        return QMessageBox.question(
+            self, "Подтверждение выходных уставок",
+            "\n".join(messages) + "\nПроверьте подключение и уставки. Продолжить?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+        ) == QMessageBox.StandardButton.Yes
+
+    def run_manual(self, kind):
+        if self.busy:
+            return
+        panel = self.panels[kind]
+        try:
+            step = panel.get_step()
+            device = step.bind(self.devices)
+            rule = (channel_rule(self.active_stand, device, step.args["channel"], step.action, self.devices)
+                    if kind == "owon" and step.action in POWER_CHANGES else None)
+            if rule and step.action == "output_on" and rule.max_on_seconds:
+                raise ValueError("Для канала с ограничением времени запустите сценарий")
+        except ValueError as error:
+            QMessageBox.warning(self, "Настройки прибора", str(error))
+            return
+        if rule is None and not self.confirm_output((step,)):
+            return
+        continuous = step.action == "capture" and panel.live.isChecked()
+        backend = self.instruments
+        stand = self.active_stand
+        limits = stand.power_limits.combined(self.sample.power_limits) if self.sample else stand.power_limits
+
+        def work():
+            with enforce_limits(limits):
+                if kind == "owon" and step.action in {"set", "output_on"} and stand.power_start == "off":
+                    if any(backend.power_snapshot(device)):
+                        raise ValueError("Условия старта стенда · все выходы OWON должны быть выключены")
+                if rule:
+                    confirm_channel(backend, device, rule, step.action, self.cancel, self.await_operator,
+                                    lambda data: self.write_power_event("approval", data))
+                return measure()
+
+        def measure():
+            count = 0
+            while True:
+                for result in backend.execute(device, step.action, step.args, self.cancel,
+                                              lambda channel: self.manual_power.own_output((device, channel))):
+                    count += 1
+                    context = (timestamp(), 1, 1, NAMES[kind], device.address, step.label, count)
+                    self.signals.event.emit("manual_result", (kind, step.action, count, context, result))
+                if not continuous:
+                    if kind == "owon" and step.action == "output_off":
+                        self.manual_power.release_output((device, step.args["channel"]))
+                    return count
+                pause(self.cancel, 0.12)
+
+        self.start_job("manual", work, f"{NAMES[kind]} · {step.label}…", device.address)
+
+    def show_power_state(self):
+        if self.busy:
+            return
+        devices = [device for device in self.devices if device.kind == "owon"]
+        if not devices:
+            self.status.setText("Опросите подключённый OWON")
+            return
+        backend = self.instruments
+
+        def work():
+            readings = []
+            for device in devices:
+                try:
+                    flags = backend.power_snapshot(device)
+                    state = " · ".join(f"CH{index}: {'ВКЛ' if enabled else 'ВЫКЛ'}"
+                                       for index, enabled in enumerate(flags, 1))
+                except Exception as error:
+                    state = f"Состояние не подтверждено · {error}"
+                readings.append(f"{device.label}\n{state}")
+            return "\n\n".join(readings)
+
+        self.start_job("power_state", work, "Чтение состояний выходов OWON…")
+
+    @staticmethod
+    def write_power_event(event, data):
+        path = self.state_path / "power-events.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as stream:
+            json_line(stream, {"event": event, "time": timestamp(), **data})
+
+    def stop_power_outputs(self):
+        if self.emergency_running:
+            return
+        current = self.run_control
+        managed = set(self.manual_power.managed_outputs())
+        if current:
+            managed.update(current.managed_outputs())
+        self.stop_job(reason="Запрошено отключение управляемых выходов")
+        if not managed:
+            self.status.setText("У приложения нет зарегистрированных включённых выходов")
+            return
+        self.emergency_running = True
+        self.set_enabled(False)
+        demo = self.demo
+        backend_name = self.visa_backend
+
+        def finish():
+            lines = []
+            real = None
+            try:
+                if current:
+                    managed.update(current.managed_outputs())
+                for virtual in (True, False):
+                    targets = [(device, channel) for device, channel in managed
+                               if (device.transport == "demo") == virtual]
+                    if not targets:
+                        continue
+                    if virtual:
+                        backend = self.simulation
+                    else:
+                        real = backend = Instruments(backend_name if not demo else "auto")
+                    for device, channel, confirmed, reason in stop_managed_outputs(backend, targets):
+                        if confirmed:
+                            self.manual_power.release_output((device, channel))
+                            if current:
+                                current.release_output((device, channel))
+                        state = "выключен" if confirmed else f"выключение не подтверждено · {reason}"
+                        lines.append(f"{device.address} · CH{channel} · {state}")
+                        self.write_power_event("stop", {"device": device.identity, "address": device.address,
+                                                        "channel": channel, "confirmed": confirmed, "reason": reason})
+            except Exception as error:
+                lines.append(f"Отключение не подтверждено · {error}")
+            finally:
+                try:
+                    if real:
+                        real.close()
+                except Exception as error:
+                    lines.append(f"Ошибка закрытия VISA · {error}")
+                self.signals.event.emit("emergency_done", "\n".join(lines))
+
+        self.emergency_pool.submit(finish)
+
+    def export_manual(self, kind):
+        records = self.records.get(kind)
+        if not records:
+            self.status.setText("Снимите показания на панели прибора или откройте результаты эксперимента")
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Экспорт измерений", f"{kind}.csv", "CSV (*.csv)")
+        if not path:
+            return
+        try:
+            export_results(path, records)
+            self.status.setText(f"Экспортировано · {path}")
+        except OSError as error:
+            QMessageBox.warning(self, "Экспорт CSV", str(error))
+
+    def show_estimate(self):
+        try:
+            recipe = self.recipe()
+            estimate = estimate_load(recipe)
+            output = self.output.text().strip()
+            if not output:
+                raise ValueError("Укажите каталог результатов")
+            disk = DiskGuard(output, recipe.disk_reserve_mib)
+            free = disk.free_bytes(output)
+        except (ValueError, OSError) as error:
+            QMessageBox.warning(self, "Оценка нагрузки", str(error))
+            return
+        QMessageBox.information(self, "Оценка нагрузки", f"{estimate.summary()}\n\n"
+                                f"Свободно {free // (1024*1024):,} МиБ · резерв {recipe.disk_reserve_mib:,} МиБ")
+
+    def open_recording(self):
+        if self.busy:
+            return
+        options = ("Запустить запись по расписанию", "Продолжить прерванный сеанс", "Проверить целостность сеанса")
+        option, accepted = QInputDialog.getItem(self, "Длительная запись", "Операция", options, editable=False)
+        if not accepted:
+            return
+        resume = None
+        try:
+            if option != options[0]:
+                resume = QFileDialog.getExistingDirectory(self, "Папка сеанса", self.last_directory or self.output.text())
+                if not resume:
+                    return
+                manifest = verify_recording(resume)
+                if option == options[2]:
+                    QMessageBox.information(self, "Длительная запись",
+                        f"Проверено частей: {len(manifest['parts'])}\n"
+                        f"Состояние: {manifest['status']}\nПрерванных частей: {len(manifest.get('interrupted_parts', ())) + bool(manifest.get('active_part'))}")
+                    return
+                recipe = Recipe.load(Path(resume) / "recipe.json")
+                plan = RecordingPlan(**manifest["plan"]).normalized(recipe)
+            else:
+                recipe = self.recipe()
+                template = json.dumps(asdict(RecordingPlan()), indent=2)
+                text, accepted = QInputDialog.getMultiLineText(self, "Запуск записи",
+                    "Интервал, число циклов, ротация и условие триггера. Пустой trigger_parameter пишет все циклы.", template)
+                if not accepted:
+                    return
+                plan = RecordingPlan(**json.loads(text)).normalized(recipe)
+            bind_recipe(recipe, self.devices, self.active_stand)
+            output = self.output.text().strip()
+            if not output:
+                raise ValueError("Укажите каталог результатов")
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            QMessageBox.warning(self, "Длительная запись", str(error))
+            return
+        stand, devices, backend = self.active_stand, self.devices.copy(), self.instruments
+        self.progress.setRange(0, plan.count)
+        self.progress.setValue(0)
+        self.start_job("recording", lambda: run_recording(recipe, plan, devices, backend, output,
+                                                         self.cancel, self.signals.event.emit, stand, resume),
+                       "Длительная запись…")
+
+    def open_recovery(self):
+        if self.busy:
+            return
+        options = ("Просмотреть точку восстановления", "Продолжить прерванный прогон")
+        action, accepted = QInputDialog.getItem(self, "Восстановление", "Действие", options, editable=False)
+        if not accepted:
+            return
+        directory = QFileDialog.getExistingDirectory(self, "Папка прогона", self.last_directory or self.output.text())
+        if not directory:
+            return
+        try:
+            checkpoint = Checkpoint.load(directory)
+            if action == options[0]:
+                arguments = "\n".join(f"{key} = {value}" for key, value in checkpoint.args.items())
+                QMessageBox.information(self, "Точка восстановления",
+                                        f"Цикл {checkpoint.cycle} · шаг {checkpoint.step}\n"
+                                        f"Ревизия {checkpoint.revision or 'черновик'} · {checkpoint.time}\n\n{arguments}")
+                return
+            recipe = Recipe.load(Path(directory) / "recipe.json")
+            verify_checkpoint(directory, checkpoint)
+            bound = bind_recipe(recipe, self.devices, self.active_stand)
+            cycle, step = resume_position(recipe, checkpoint, bound, self.active_stand)
+            output = self.output.text().strip()
+            if not output:
+                raise ValueError("Укажите каталог результатов")
+            if QMessageBox.question(self, "Продолжить прогон", f"Начать с цикла {cycle}, шага {step} в новой папке результатов?",
+                                   QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                   QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes:
+                self.launch_recipe(recipe, Path(output), self.active_stand, resume=(checkpoint, directory))
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "Восстановление", str(error))
+
+    def enqueue_recipe(self):
+        try:
+            output = self.output.text().strip()
+            if not output:
+                raise ValueError("Укажите каталог результатов")
+            identity = self.run_queue.add(self.recipe(), self.active_stand, self.demo, Path(output).resolve())
+        except (ValueError, OSError, sqlite3.Error) as error:
+            QMessageBox.warning(self, "Очередь прогонов", str(error))
+            return
+        self.status.setText(f"Добавлено задание #{identity}")
+        self.refresh_queue()
+
+    def open_queue(self):
+        if self.queue_dialog is None:
+            dialog = self.queue_dialog = QueueDialog(self)
+            dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+            dialog.destroyed.connect(lambda: setattr(self, "queue_dialog", None))
+            dialog.start_requested.connect(self.start_queue)
+            dialog.stop_requested.connect(self.choose_queue_stop)
+            dialog.move_requested.connect(self.move_job)
+            dialog.cancel_requested.connect(self.cancel_queue_job)
+        self.refresh_queue()
+        self.queue_dialog.show()
+        self.queue_dialog.raise_()
+
+    def refresh_queue(self):
+        if self.queue_dialog is not None:
+            try:
+                self.queue_dialog.set_jobs(self.run_queue.jobs(), self.active_stand, self.demo)
+            except (OSError, sqlite3.Error) as error:
+                self.queue_dialog.status.setText(str(error))
+
+    def move_job(self, identity, delta):
+        try:
+            self.run_queue.move(identity, delta)
+        except (OSError, sqlite3.Error) as error:
+            QMessageBox.warning(self, "Очередь прогонов", str(error))
+        self.refresh_queue()
+
+    def cancel_queue_job(self, identity):
+        try:
+            self.run_queue.cancel_pending("Оператор отменил задание", identity)
+        except (OSError, sqlite3.Error) as error:
+            QMessageBox.warning(self, "Очередь прогонов", str(error))
+        self.refresh_queue()
+
+    def start_queue(self):
+        self.queue_active = True
+        self.dispatch_queue()
+
+    def dispatch_queue(self):
+        if not self.queue_active or self.busy or self.emergency_running or self.closed_requested:
+            return
+        try:
+            jobs = self.run_queue.jobs()
+            if any(job.state == "running" for job in jobs):
+                raise ValueError("В очереди уже есть активный прогон")
+            job = next((entry for entry in jobs if entry.state == "queued"), None)
+            if job is None:
+                self.queue_active = False
+                self.status.setText("Очередь завершена")
+                return
+            if job.stand_id != self.active_stand.id or bool(job.demo) != self.demo:
+                raise ValueError(f"Задание #{job.id} ждёт стенд «{job.stand_name}» и подходящий режим")
+            recipe, stand = self.run_queue.load(job)
+            if replace(stand, name=self.active_stand.name) != self.active_stand:
+                raise ValueError(f"Настройки стенда для задания #{job.id} изменились. Добавьте задание с текущей конфигурацией")
+            bind_recipe(recipe, self.devices, stand)
+            from .methods import SERIES_PREFIX
+            if recipe.metadata.notes.startswith(SERIES_PREFIX) and QMessageBox.question(
+                    self, "Смена образца", f"Установите образец «{recipe.metadata.sample}» и подтвердите подключение.",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No
+            ) != QMessageBox.StandardButton.Yes:
+                raise ValueError(f"Задание #{job.id} ожидает смены образца")
+            if not self.confirm_output(step.resolve(recipe.variables) for step in recipe.steps if step.enabled):
+                raise ValueError(f"Задание #{job.id} ожидает подтверждения уставок")
+            if not self.run_queue.claim(job.id):
+                raise ValueError("Очередь изменилась в другом окне")
+            self.active_queue_job = job
+            self.launch_recipe(recipe, Path(job.output), stand)
+            self.refresh_queue()
+        except (ValueError, OSError, sqlite3.Error) as error:
+            self.queue_active = False
+            self.status.setText(str(error))
+            if self.queue_dialog is not None:
+                self.queue_dialog.status.setText(str(error))
+
+    def choose_queue_stop(self):
+        options = ("Остановить текущий, оставить ожидающие", "Дождаться текущего, отменить ожидающие",
+                   "Остановить текущий и отменить ожидающие")
+        choice, accepted = QInputDialog.getItem(self, "Остановка очереди", "Что сделать", options, editable=False)
+        if not accepted:
+            return
+        self.queue_active = False
+        try:
+            if choice in options[1:]:
+                count = self.run_queue.cancel_pending(choice)
+                self.status.setText(f"Отменено ожидающих заданий: {count}")
+            if choice != options[1] and self.active_queue_job is not None:
+                self.stop_job(reason=choice)
+        except (OSError, sqlite3.Error) as error:
+            QMessageBox.warning(self, "Очередь прогонов", str(error))
+        self.refresh_queue()
+
+    def open_timeline(self):
+        if self.timeline_dialog is None:
+            dialog = self.timeline_dialog = TimelineDialog(self.last_directory, self)
+            dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+            dialog.destroyed.connect(lambda: setattr(self, "timeline_dialog", None))
+        self.timeline_dialog.show()
+        self.timeline_dialog.raise_()
+
+    def open_telemetry(self):
+        if self.telemetry_dialog is None:
+            dialog = self.telemetry_dialog = QMessageBox(QMessageBox.Icon.Information, "Монитор потока данных",
+                                                         "", QMessageBox.StandardButton.Close, self)
+            dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+            dialog.destroyed.connect(lambda: setattr(self, "telemetry_dialog", None))
+        self.update_telemetry_dialog()
+        self.telemetry_dialog.show()
+
+    def update_telemetry_dialog(self):
+        active, history = self.service_monitor.snapshot() if self.service_monitor is not None else ((), ())
+        if self.telemetry_dialog is not None:
+            lines = [self.telemetry.summary() if self.telemetry else "Прогон ещё не выполнялся"]
+            lines.extend(f"{item['resource']} · {item['action']} · {item['elapsed_s']:.2f} с / {item['limit_s']:g} с"
+                         for item in active)
+            last = history[-1] if history else self.last_service_diagnostic
+            if last:
+                lines.append(f"{last['resource']} · {last['operation']} · {last['status']}")
+                stack = "\n".join(last["stack"])
+                if self.telemetry_dialog.detailedText() != stack:
+                    self.telemetry_dialog.setDetailedText(stack)
+            self.telemetry_dialog.setText("\n".join(lines))
+
+    def show_pending_telemetry(self, final=False):
+        if self.telemetry is not None:
+            from time import perf_counter
+            maximum = self.telemetry.settings.capacity if final else 40
+            batch = self.telemetry.take(maximum)
+            began = perf_counter()
+            for event, data in batch:
+                self.on_event(event, data)
+            if batch:
+                self.telemetry.timings.add("ui_batch", perf_counter() - began)
+        self.update_telemetry_dialog()
+
+    def toggle_run_pause(self):
+        control = self.run_control
+        if self.busy != "experiment" or control is None:
+            return
+        if control.paused.is_set():
+            control.paused.clear()
+            self.pause_run.setText("Пауза после действия")
+            self.status.setText("Продолжение прогона")
+        else:
+            control.paused.set()
+            self.pause_run.setText("Продолжить")
+            self.status.setText("Пауза запрошена после текущего действия")
+
+    def run_experiment(self):
+        if self.busy:
+            return
+        try:
+            recipe = self.recipe()
+            bind_recipe(recipe, self.devices, self.active_stand)
+            output = self.output.text().strip()
+            if not output:
+                raise ValueError("Укажите каталог результатов")
+            previous = recipe.revision and any(entry.parent == recipe.revision for entry in self.revision_library.load())
+        except (ValueError, OSError) as error:
+            QMessageBox.warning(self, "Эксперимент", str(error))
+            return
+        if previous and QMessageBox.question(
+            self, "Версия сценария", f"Сценарий основан на версии {recipe.revision[:8]}, у которой есть обновления. Запустить?",
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        if not self.confirm_output(step.resolve(recipe.variables) for step in recipe.steps if step.enabled):
+            return
+        if not self.project:
+            self.settings.setValue("output", output)
+        self.launch_recipe(recipe, Path(output), self.active_stand)
+
+    def launch_recipe(self, recipe, output, stand, resume=None):
+        directory = output / "demo" if self.demo else output
+        _, _, budget = compile_flow(recipe.flow, recipe.steps, recipe.repeats)
+        self.flow_progress = bool(recipe.flow)
+        self.progress.setRange(0, recipe.repeats * budget)
+        self.progress.setValue(0)
+        self.log.clear()
+        self.last_directory = ""
+        self.run_foreign = self.active_queue_job is not None or resume is not None
+        self.telemetry = telemetry = Telemetry(recipe.telemetry)
+        self.service_monitor = services = ServiceMonitor(recipe.services)
+        self.last_service_diagnostic = None
+        self.telemetry_timer.start(recipe.telemetry.interval_ms)
+        self.run_control = control = RunControl()
+        self.pause_run.setText("Пауза после действия")
+        self.running_steps = len(recipe.steps)
+        self.active_step = None
+        self.active_cycle = None
+        self.follow_row = None
+        for row in range(self.running_steps):
+            self.set_step_status(row, "Ожидает")
+        backend = self.instruments
+        if self.demo and len(recipe.steps) == 1000 and not (self.simulation.fault or self.simulation.replay):
+            backend = Simulator(delay_scale=0, profile=self.simulation.profile)
+        devices = self.devices.copy()
+
+        def display_event(event, data):
+            if event in DISPLAY_EVENTS:
+                telemetry.put(event, data)
+            else:
+                self.signals.event.emit(event, data)
+
+        self.start_job(
+            "experiment", lambda: run_recipe(recipe, devices, backend, directory, self.cancel,
+                                             display_event, stand, self.await_operator, control, resume, services),
+            f"{recipe.name} · запуск…",
+        )
+
+    def await_operator(self, message, cancel):
+        done = Event()
+        answer = []
+        self.signals.event.emit("operator_prompt", (message, done, answer))
+        while not done.wait(0.1):
+            pause(cancel)
+        pause(cancel)
+        return bool(answer and answer[0])
+
+    def operator_prompt(self, message, done, answer):
+        if self.cancel.is_set():
+            done.set()
+            return
+        dialog = QMessageBox(QMessageBox.Icon.Question, "Пауза оператора", message,
+                             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, self)
+        dialog.button(QMessageBox.StandardButton.Yes).setText("Продолжить")
+        dialog.button(QMessageBox.StandardButton.No).setText("Завершить прогон")
+        dialog.setDefaultButton(QMessageBox.StandardButton.No)
+        self.pending_operator = dialog
+
+        def finish(result):
+            self.pending_operator = None
+            answer.append(result == QMessageBox.StandardButton.Yes)
+            done.set()
+            dialog.deleteLater()
+
+        dialog.finished.connect(finish)
+        dialog.open()
+
+    def on_event(self, event, data):
+        if event == "failure_details":
+            self.job_failure = ErrorDetails(**data)
+        elif event == "directory":
+            self.last_directory = data
+            self.log.appendPlainText(f"Каталог  {data}")
+            if self.timeline_dialog is not None:
+                self.timeline_dialog.set_directory(data)
+        elif event == "step_interval":
+            if self.timeline_dialog is not None:
+                self.timeline_dialog.add(data)
+        elif event == "service":
+            self.last_service_diagnostic = data
+            self.log.appendPlainText(f"{data['resource']} · {data['operation']} · {data['status']} · {data['elapsed_s']:g} с")
+        elif event == "parallel_group":
+            cycle, detail = data
+            order = ", ".join(map(str, detail["start_order"]))
+            self.log.appendPlainText(f"Цикл {cycle} · порядок старта параллельных чтений: {order}")
+        elif event == "clock_jump":
+            self.log.appendPlainText(f"Сдвиг системных часов · {data['previous_ms']:g} → {data['current_ms']:g} мс")
+        elif event == "archive_progress":
+            self.status.setText(data)
+        elif event == "recording_parts":
+            done, total = data
+            self.status.setText(f"Части записи · {done} / {total}")
+        elif event == "recording_tick":
+            index, total, late = data
+            self.progress.setValue(index)
+            self.status.setText(f"Запись {index}/{total} · пропущено тактов: {late}")
+        elif event == "emergency_done":
+            self.emergency_running = False
+            self.status.setText(data.replace("\n", " · "))
+            self.log.appendPlainText(data)
+            self.set_enabled(not self.busy)
+            if self.closed_requested:
+                QTimer.singleShot(0, self.close)
+        elif event == "step":
+            cycle, index, text = data
+            self.mark_cycle(cycle)
+            self.active_step = index - 1
+            self.set_step_status(self.active_step, "В работе")
+            self.follow_row = self.active_step if not self.run_foreign else None
+            if not self.flow_progress:
+                self.progress.setValue((cycle - 1) * self.running_steps + index - 1)
+            self.status.setText(f"Цикл {cycle} · шаг {index} · {text}")
+            self.log.appendPlainText(f"Цикл {cycle}  /  шаг {index}  ·  {text}")
+        elif event in ("step_done", "step_limit", "step_skipped"):
+            cycle, index = data
+            self.mark_cycle(cycle)
+            states = {"step_done": "Готово", "step_limit": "Вне допуска", "step_skipped": "Пропуск"}
+            self.set_step_status(index - 1, states[event])
+            if self.flow_progress:
+                self.progress.setValue(self.progress.value() + 1)
+            else:
+                self.progress.setValue((cycle - 1) * self.running_steps + index)
+            self.active_step = None
+        elif event == "operator_prompt":
+            self.operator_prompt(*data)
+        elif event in ("pause", "resume"):
+            cycle, detail = data
+            text = "Пауза между действиями" if event == "pause" else "Прогон продолжен"
+            if detail["outputs_owned"]:
+                text += f" · выходов, включённых прогоном: {len(detail['outputs_owned'])}"
+            self.status.setText(text)
+            self.log.appendPlainText(f"Цикл {cycle} · {text}")
+        elif event in ("branch", "loop", "monitor", "retry"):
+            cycle, detail = data
+            if event == "branch":
+                text = f"Условие · ветвь «{detail['branch']}» · значение {detail['value']:g}"
+            elif event == "loop":
+                text = f"Блок со строки {detail['block']} · повтор {detail['iteration']}"
+            elif event == "monitor":
+                text = f"Шаг {detail['step']} · {detail['elapsed_s']:g} с · значение {detail['value']:g}"
+            else:
+                text = f"Шаг {detail['step']} · попытка {detail['attempt']} · {detail.get('error', 'получен ответ')}"
+            self.log.appendPlainText(f"Цикл {cycle} · {text}")
+        elif event == "result":
+            kind, action, measurement, result, address, time = data
+            self.panels[kind].update_result(action, measurement, result)
+            self.bench.show_result(kind, result, address, time)
+            if measurement == 1:
+                self.log.appendPlainText("    " + "   ·   ".join(
+                    f"{key} {self.panels[kind].format_reading(value, result.units.get(key, ''))}"
+                    for key, value in list(result.values.items())[:3]
+                ))
+        elif event in ("manual_result", "snapshot_result"):
+            kind, action, measurement, context, result = data
+            if event == "snapshot_result":
+                self.snapshot_records.append((context, result))
+                self.bench.export.setEnabled(True)
+            if action == "capture" or measurement == 1:
+                self.records[kind] = [(context, result)]
+            else:
+                self.records[kind].append((context, result))
+            panel = self.panels[kind]
+            panel.update_result(action, measurement, result)
+            panel.export_button.setEnabled(True)
+            self.bench.show_result(kind, result, context[4], context[0])
+
+    def mark_cycle(self, cycle):
+        if cycle != self.active_cycle:
+            self.active_cycle = cycle
+            for row, step in enumerate(self.steps):
+                self.set_step_status(row, "Ожидает" if step.enabled else "Пропуск")
+
+    def draw(self):
+        if getattr(self, "follow_row", None) is not None:
+            self.table.selectRow(self.follow_row)
+            self.follow_row = None
+        for panel in self.panels.values():
+            panel.draw()
+
+    def present_error(self, details, popup=True):
+        self.details = details
+        self.error_action.setEnabled(True)
+        try:
+            atomic_json(self.error_path, asdict(details) | {"time": timestamp()})
+        except OSError as error:
+            self.log.appendPlainText(f"{tr('Не удалось сохранить детали ошибки')} · {error}")
+        if popup and not self.closed_requested:
+            show_error(self, details)
+
+    def finished(self, job, result, error):
+        self.busy = ""
+        if job == "experiment":
+            self.telemetry_timer.stop()
+            self.show_pending_telemetry(final=True)
+            if self.run_control is not None:
+                for item in self.run_control.managed_outputs():
+                    self.manual_power.own_output(item)
+            self.run_control = None
+            if self.active_queue_job is not None:
+                state, reason, output = result if error is None else ("failed", str(error), self.last_directory)
+                try:
+                    self.run_queue.finish(self.active_queue_job.id, state, reason, output)
+                except (OSError, sqlite3.Error) as update_error:
+                    self.log.appendPlainText(f"Ошибка записи очереди · {update_error}")
+                    self.queue_active = False
+                if state != "completed":
+                    self.queue_active = False
+        if error:
+            if isinstance(error, Cancelled):
+                self.status.setText("Остановлено оператором")
+                if job == "snapshot":
+                    self.bench.activity.setText(f"Снимок остановлен · получено {len(self.snapshot_records)}")
+            else:
+                self.status.setText("Операция завершилась с ошибкой")
+                if job == "scan":
+                    self.scan_label.setText("Ошибка опроса")
+                    self.diagnostics.setPlainText(str(error))
+                if job == "experiment":
+                    self.log.appendPlainText(str(error))
+                if job.startswith("archive_"):
+                    self.results.summary.setText(f"Ошибка чтения · {error}")
+                try:
+                    from .support import save_crash
+                    save_crash(self.state_path / "diagnostics", error, getattr(self, "active_step", None))
+                except (OSError, ValueError):
+                    pass
+                self.present_error(describe_error(error, self.job_operation, self.job_resource))
+        elif job == "project_create":
+            self.status.setText(f"{tr('Проект создан')} · {result.root}")
+            try:
+                self.launch_project(result)
+            except OSError as launch_error:
+                self.present_error(describe_error(launch_error, "Открыть проект…", str(result.root)))
+        elif job in {"scan", "usb_probe"}:
+            self.update_devices(result.ready, result)
+            self.scan_label.setText("Виртуальные подключения" if self.demo else f"Последний опрос  {timestamp()[11:19]}")
+            self.diagnostics.setPlainText("\n".join(result.lines())
+                                          or "Нет ответов по доступным интерфейсам.")
+            self.status.setText("Опрос завершён")
+            if self.usb_dialog:
+                self.usb_dialog.set_report(result)
+        elif job == "experiment":
+            state, detail, path = result
+            messages = {"completed": "Эксперимент завершён", "cancelled": "Эксперимент остановлен",
+                        "out_of_limit": "Результат вне допуска",
+                        "failed": "Эксперимент завершился с ошибкой"}
+            self.log.appendPlainText(messages[state] + (f"\n{detail}" if detail else ""))
+            self.status.setText(messages[state])
+            if self.active_step is not None:
+                self.set_step_status(self.active_step, "Ошибка" if state == "failed" else "Остановлен")
+            if state == "completed":
+                self.progress.setValue(self.progress.maximum())
+            elif state == "failed":
+                self.present_error(self.job_failure or describe_error(RuntimeError(detail), self.job_operation))
+        elif job == "snapshot":
+            count, failures = result
+            message = f"Снято показаний с приборов: {count}"
+            if failures:
+                message += f"  ·  ошибок: {len(failures)}"
+                lines = "\n".join(f"{item.operation} · {item.resource} · {item.code} · {item.detail}"
+                                  for item in failures)
+                self.present_error(replace(failures[0], detail=lines), popup=False)
+            self.bench.activity.setText(message)
+            self.bench.activity.setToolTip(lines if failures else "")
+            self.status.setText(message)
+        elif job == "power_state":
+            self.status.setText("Опрос выходов завершён")
+            if not self.closed_requested:
+                QMessageBox.information(self, "Исходное питание", result)
+        elif job == "recording":
+            state, detail, path = result
+            self.status.setText(f"Длительная запись · {state}" + (f" · {detail}" if detail else ""))
+            self.log.appendPlainText(str(path))
+            if state == "failed":
+                self.present_error(self.job_failure or describe_error(RuntimeError(detail), self.job_operation))
+        elif job == "archive_series":
+            self.results.show_series(*result)
+            self.status.setText("Ряд загружен")
+        elif job == "archive_index":
+            self.status.setText("Прогон открыт")
+        elif job == "archive_sync":
+            summary, details = result
+            dialog = QMessageBox(QMessageBox.Icon.Information, "Сопоставления", summary, parent=self)
+            dialog.setDetailedText(details)
+            if not self.closed_requested:
+                dialog.exec()
+            self.status.setText("Сопоставления открыты")
+        elif job == "archive_dataset":
+            title, details = result
+            dialog = QMessageBox(QMessageBox.Icon.Information, "Сводная карточка", title, parent=self)
+            dialog.setDetailedText(details)
+            if not self.closed_requested:
+                dialog.exec()
+            self.status.setText("Набор данных открыт")
+        elif job == "archive_catalog":
+            if not self.closed_requested:
+                dialog = CatalogDialog(result, self)
+                dialog.open_requested.connect(lambda directory: QTimer.singleShot(0, lambda: self.open_archive_folder(directory)))
+                dialog.rebuild_requested.connect(lambda: (dialog.accept(), QTimer.singleShot(0, lambda: self.open_catalog(True))))
+                dialog.exec()
+        elif job == "archive_table":
+            if not self.closed_requested:
+                BigTableDialog(*result, self).exec()
+        elif job == "archive_analysis":
+            if not self.closed_requested:
+                AnalysisDialog(*result, self).exec()
+        elif job == "archive_layers":
+            self.results.show_layers(*result)
+            self.status.setText("Сравнение построено")
+        elif job == "archive_reference_compare":
+            self.results.show_reference_comparison(result)
+            self.status.setText("Сравнение построено")
+        elif job in {"archive_reference_save", "archive_reference_export"}:
+            self.status.setText(f"Сохранено · {result}")
+        elif job == "archive_review":
+            path, included, skipped = result
+            self.status.setText(f"Обзор сохранён · рядов: {included} · пропущено: {skipped} · {path}")
+        elif job == "archive_legacy_preview":
+            data, output = result
+            meta = data.metadata
+            summary = (f"{meta['source_file']} · {meta['encoding']} · {', '.join(meta['layouts'])}\n"
+                       f"Измерений: {meta['records']} · точек по оси X: {meta['points']}\n"
+                       "Импортировать в архив?")
+            if not self.closed_requested and QMessageBox.question(
+                    self, "Просмотр импорта", summary) == QMessageBox.StandardButton.Yes:
+                QTimer.singleShot(0, lambda: self.start_job("archive_legacy",
+                    lambda: save_legacy(data, output, lambda: pause(self.cancel)), "Импорт замеров…"))
+        elif job == "archive_legacy":
+            self.status.setText("Старые измерения импортированы")
+            if not self.closed_requested:
+                QTimer.singleShot(0, lambda: self.open_archive_folder(result))
+        elif job == "archive_export":
+            report = json.loads(result.read_text(encoding="utf-8"))
+            complete = sum(not entry["error"] for entry in report["entries"])
+            self.status.setText(f"Экспортировано: {complete} из {len(report['entries'])} · {result}")
+        elif job == "archive_export_one":
+            filename, report = result
+            self.status.setText(f"Экспортировано строк: {report['rows']} · {filename}")
+        elif job == "archive_recording_parts":
+            if not self.closed_requested:
+                self.show_json("Части длительной записи", result)
+        elif job == "archive_recording_export":
+            path, count = result
+            self.status.setText(f"Экспортировано {count} показаний · {path}")
+        elif job == "archive_restore":
+            if not self.closed_requested:
+                self.show_json("Восстановление из копии", result)
+        elif job in {"archive_backup", "archive_relocate"}:
+            self.status.setText(f"Сохранено · {result}")
+        elif job == "release_verify":
+            self.show_json("Проверенная сборка", result)
+        else:
+            self.status.setText(f"Измерение завершено · записей: {result}")
+        if job == "experiment":
+            self.active_queue_job = None
+            self.run_foreign = False
+            self.refresh_queue()
+        self.set_enabled(not self.emergency_running)
+        if self.usb_dialog and job == "usb_probe":
+            self.usb_dialog.set_busy(False)
+        self.draw()
+        if self.closed_requested:
+            QTimer.singleShot(0, self.close)
+        elif job == "archive_index" and not error:
+            self.results.set_index(*result)
+            if not self.busy:
+                self.results.set_available(True)
+        elif job == "scan" and not error and self.preview_on_scan:
+            self.preview_on_scan = False
+            QTimer.singleShot(0, self.snapshot)
+        if self.queue_active and not self.closed_requested:
+            QTimer.singleShot(0, self.dispatch_queue)
+
+    def closeEvent(self, event):
+        if self.emergency_running:
+            event.ignore()
+            self.closed_requested = True
+            return
+        if self.busy:
+            event.ignore()
+            self.closed_requested = True
+            if self.busy != "scan":
+                self.stop_job(reason="Приложение закрывается")
+            return
+        self.scan_timer.stop()
+        self.pool.submit(self.hardware.close).result()
+        self.pool.shutdown()
+        self.emergency_pool.shutdown()
+        event.accept()
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] in {"validate", "run", "export", "import-legacy"}:
+        from .cli import main as command
+        return command(argv)
+    parser = argparse.ArgumentParser(description="RFE Analytics Studio")
+    parser.add_argument("--demo", action="store_true", help="Начать с виртуальными приборами")
+    parser.add_argument("--language", choices=LANGUAGES, help="Язык интерфейса / Interface language")
+    parser.add_argument("--project", type=Path, help="Открыть рабочую папку проекта")
+    parser.add_argument("--portable", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--inventory", action="store_true", help="Опросить реальные интерфейсы без запуска окна")
+    parser.add_argument("--inventory-json", type=Path, help="Сохранить отчёт о подключениях в JSON")
+    parser.add_argument("--verify-live", type=Path, metavar="JSON", help="Считать показания реальных приборов и сохранить отчёт")
+    parser.add_argument("--address", action="append", default=[], help="Дополнительный адрес для --inventory")
+    parser.add_argument("--visa-backend", default="auto", help="Бэкенд для --inventory: auto, @ivi, @py или путь DLL")
+    args = parser.parse_args(argv)
+    if args.inventory or args.inventory_json or args.verify_live:
+        hardware = None
+        try:
+            hardware = Instruments(args.visa_backend)
+            report = scan_inventory(hardware, args.address)
+            for line in report.lines():
+                print(line)
+            print(f"USB: {len(report.usb)} · подтверждены протоколом: {len(report.ready)}")
+            if args.inventory_json:
+                report.save(args.inventory_json)
+            if args.verify_live:
+                checks = verify_live(hardware, report)
+                save_checks(args.verify_live, report, checks)
+                for check in checks:
+                    values = " · ".join(f"{key} {value} {check.units.get(key, '')}".strip()
+                                        for key, value in check.readings.items() if value is not None)
+                    print(f"{check.instrument} · {check.address or check.detail}" +
+                          (f" · {values}" if values else f" · {check.status}"))
+                if any(check.status != "read" for check in checks):
+                    return 2
+        except (OSError, ValueError) as error:
+            print(f"Диагностика · {error}", file=sys.stderr)
+            return 1
+        finally:
+            if hardware:
+                hardware.close()
+        return 0
+    app = QApplication(sys.argv[:1])
+    app.setStyle("Fusion")
+    app.setFont(QFont("Segoe UI", 10))
+    app.setStyleSheet(STYLE)
+    try:
+        managed_data = os.environ.get("STUDIO_DATA")
+        if args.project:
+            project = open_project_folder(None, args.project)
+            if project is None:
+                return 0
+        elif managed_data:
+            root = Path(managed_data).resolve()
+            project = open_project_folder(None, root) if root.exists() else prepare_project(root, "Измерения")
+            if project is None:
+                return 0
+        else:
+            project = None
+    except (OSError, ValueError, ResourceBusy) as error:
+        QMessageBox.warning(None, "Рабочая папка проекта", str(error))
+        return 2
+    window = Studio(args.demo, project=project, ui_language=args.language)
+    if args.portable or os.environ.get("STUDIO_PORTABLE"):
+        window.setWindowTitle(window.windowTitle() + " · Портативный режим")
+    window.show()
+    return app.exec()
