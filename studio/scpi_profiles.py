@@ -1,3 +1,4 @@
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from math import isclose, isfinite
 import re
@@ -29,6 +30,10 @@ DMM_MODES = {
     "FRES": ("FRES", "R", "Ом"),
     "FREQ": ("FREQ", "f", "Гц"),
 }
+OWON_DMM_FUNCTIONS = {"VDC": "VOLT", "VAC": "VOLT AC", "IDC": "CURR", "IAC": "CURR AC",
+                      "RES": "RES", "FRES": "FRES", "FREQ": "FREQ"}
+OWON_AG_FUNCTIONS = {"SINE": "SINE", "SQU": "SQU", "SQUARE": "SQU", "RAMP": "RAMP",
+                     "PULS": "PULS", "PULSE": "PULS", "NOIS": "NOIS", "NOISE": "NOIS", "ARB": "ARB"}
 
 
 def scpi_profile(identity):
@@ -38,6 +43,27 @@ def scpi_profile(identity):
     if len(parts) != 4 or not all(parts[:2]):
         return None
     vendor, model = parts[:2]
+    if vendor.startswith(("OWON", "LILLIPUT")):
+        if model in {"XDM1041", "XDM2041"}:
+            return ScpiProfile("dmm", "owon_xdm", model)
+        if model in {"SDS1022", "SDS1052", "SDS1102", "SDS1202", "XDS2102", "XDS2102A", "XDS2202",
+                     "XDS3062A", "XDS3102", "XDS3102A", "XDS3202", "XDS3202A", "XDS3202E", "XDS3302"}:
+            return ScpiProfile("scope", "owon_scope", model, 2)
+        if model in {"SP3051", "SP3101", "SP6101", "SP6053", "SP3103", "SP6103",
+                     "SPE3051", "SPE3102", "SPE6102", "SPE6053", "SPE3103", "SPE6103",
+                     "SPS3051", "SPS6051", "SPS3081", "SPS6081", "SPS8081"}:
+            return ScpiProfile("supply", "owon_single", model)
+        if model in {"AG1012", "AG1022", "AG1012F", "AG1022F", "AG2052F", "AG2062F"}:
+            return ScpiProfile("generator", "owon_ag", model, 2)
+    if vendor.startswith(("UNI-T", "UNI T", "UNITREND")) or vendor == "UNIT":
+        if model == "UT8805E":
+            return ScpiProfile("dmm", "unit", model)
+        if re.fullmatch(r"UPO1(?:08|15)[24]HD", model):
+            return ScpiProfile("scope", "unit_hd", model, int(model[6]))
+        if model in {"UDP3305S", "UDP3305S-E"}:
+            return ScpiProfile("supply", "unit", model, 3)
+        if model in {"UTG932E", "UTG962E", "UTG900E", "UTG900"}:
+            return ScpiProfile("generator", "unit_utg", model, 2)
     if vendor.startswith(("KEYSIGHT", "AGILENT", "HEWLETT-PACKARD")):
         if model in {"34401A", "34410A", "34411A", "34460A", "34461A", "34465A", "34470A"}:
             return ScpiProfile("dmm", "keysight", model)
@@ -46,11 +72,13 @@ def scpi_profile(identity):
         if re.fullmatch(r"33(?:5(?:09|10|11|12|19|20|21|22)|6(?:11|12|21|22))[AB]", model):
             return ScpiProfile("generator", "keysight", model, 2 if model[-2] in "02" else 1)
     if vendor.startswith("RIGOL"):
-        if model in {"DM3058", "DM3058E", "DM3068"}:
+        if model in {"DM3058", "DM3058E", "DM3068", "DM858", "DM858E"}:
             return ScpiProfile("dmm", "rigol_3058" if model.startswith("DM3058") else "rigol", model)
         if re.fullmatch(r"(?:DS10(?:54|74|84|94)|MSO10(?:74|94)|(?:DS|MSO)1104)Z(?:-S| PLUS)?", model):
             return ScpiProfile("scope", "rigol", model, 4)
-        if model in {"DP831", "DP831A", "DP832", "DP832A"}:
+        if re.fullmatch(r"DHO(?:80[24]|81[24]|9[12]4S?)", model):
+            return ScpiProfile("scope", "rigol_dho", model, int(model[5]))
+        if model in {"DP831", "DP831A", "DP832", "DP832A", "DP932A", "DP932U", "DP932E"}:
             return ScpiProfile("supply", "rigol", model, 3)
         if model in {"DG1022Z", "DG1032Z", "DG1062Z"}:
             return ScpiProfile("generator", "rigol", model, 2)
@@ -81,6 +109,26 @@ def output_state(reply):
     return "ВКЛ" if state in {"1", "ON"} else "ВЫКЛ"
 
 
+@contextmanager
+def owon_ag_channel(channel, query, write):
+    former = query(":CHAN?").strip().upper()
+    if former not in {"CH1", "CH2"}:
+        raise ValueError("OWON AG · текущий канал не подтверждён")
+    wanted = f"CH{channel}"
+    if former == wanted:
+        yield
+        return
+    try:
+        write(f":CHAN {wanted}")
+        if query(":CHAN?").strip().upper() != wanted:
+            raise ValueError(f"OWON AG · канал {wanted} не подтверждён")
+        yield
+    finally:
+        write(f":CHAN {former}")
+        if query(":CHAN?").strip().upper() != former:
+            raise ValueError(f"OWON AG · не удалось вернуть исходный канал {former}")
+
+
 def siglent_fields(reply, header):
     parts = reply.strip().split(maxsplit=1)
     if len(parts) != 2 or parts[0].upper() != header:
@@ -92,20 +140,27 @@ def generator_commands(profile, args, query, write):
     channel = args["channel"]
     if channel > profile.channels:
         raise ValueError(f"{profile.model} · доступно каналов: {profile.channels}")
-    siglent = profile.dialect == "siglent"
-    state = query(f"C{channel}:OUTP?" if siglent else f"OUTP{channel}?")
-    if siglent:
-        state = siglent_fields(state, f"C{channel}:OUTP")[0]
-    if output_state(state) != "ВЫКЛ":
+    if generator_output(profile, channel, query) != "ВЫКЛ":
         raise ValueError("Выключите выход генератора перед изменением настроек")
-    source = f"C{channel}:BSWV " if siglent else f"SOUR{channel}:"
     short, long = WAVEFORMS[args["waveform"]]
-    settings = ((f"WVTP,{long}", f"FRQ,{args['frequency']:g}", f"AMP,{args['vpp']:g}", f"OFST,{args['offset']:g}")
-                if siglent else (f"FUNC {short}", f"FREQ {args['frequency']:g}", "VOLT:UNIT VPP",
-                                 f"VOLT {args['vpp']:g}", f"VOLT:OFFS {args['offset']:g}"))
-    for setting in settings:
-        write(source + setting)
-    values, units = measurements(profile, "measure", args, query)
+    freq, level, offset = (f"{args[key]:g}" for key in ("frequency", "vpp", "offset"))
+    if profile.dialect == "siglent":
+        settings = [f"C{channel}:BSWV {item}" for item in
+                    (f"WVTP,{long}", f"FRQ,{freq}", f"AMP,{level}", f"OFST,{offset}")]
+    elif profile.dialect == "unit_utg":
+        settings = [f":CHAN{channel}:{item}" for item in (f"BASE:WAV {short}", f"BASE:FREQ {freq}",
+                    "AMPL:UNIT VPP", f"BASE:AMPL {level}", f"BASE:OFFS {offset}")]
+    elif profile.dialect == "owon_ag":
+        wave = OWON_AG_FUNCTIONS[long]
+        settings = [f":FUNC {wave}", f":FUNC:{wave}:FREQ {freq}", f":FUNC:{wave}:AMPL {level}", f":FUNC:{wave}:OFFS {offset}"]
+    else:
+        settings = [f"SOUR{channel}:{item}" for item in (f"FUNC {short}", f"FREQ {freq}",
+                    "VOLT:UNIT VPP", f"VOLT {level}", f"VOLT:OFFS {offset}")]
+    selector = owon_ag_channel(channel, query, write) if profile.dialect == "owon_ag" else nullcontext()
+    with selector:
+        for setting in settings:
+            write(setting)
+        values, units = generator_readings(profile, channel, query)
     expected = {"f": args["frequency"], "Амплитуда": args["vpp"], "Смещение": args["offset"]}
     if (values["Выход"] != "ВЫКЛ" or values["Форма сигнала"].upper() not in {short, long}
             or units["Амплитуда"] != "Вpp" or any(
@@ -116,9 +171,17 @@ def generator_commands(profile, args, query, write):
     return values, units
 
 
-def measurements(profile, action, args, query):
+def measurements(profile, action, args, query, write=None):
     if profile.kind == "dmm":
         mode, label, unit = DMM_MODES[args.get("mode", "VDC")]
+        if profile.dialect == "owon_xdm":
+            if action == "fetch":
+                return {"Отсчёт": number(query("MEAS1?"))}, {}
+            write(f"CONF:{mode}")
+            actual = query("FUNC1?").strip().strip('"').upper()
+            if actual != OWON_DMM_FUNCTIONS[args["mode"]]:
+                raise ValueError(f"OWON XDM · режим {args['mode']} не подтверждён · {actual}")
+            return {label: number(query("MEAS1?")), "Режим": args["mode"]}, {label: unit}
         if action == "fetch":
             # FETCh? returns the instrument's current function and unit implicitly.
             value = number(query("VAL1?" if profile.dialect == "rigol_3058" else "FETC?"))
@@ -136,30 +199,63 @@ def measurements(profile, action, args, query):
                 if len(fields) != 2 or fields[0].upper() != parameter:
                     raise ValueError(f"Осциллограф не подтвердил параметр {parameter}")
                 values[label] = number(fields[1], suffix)
+            elif profile.dialect == "owon_scope":
+                parameter = "PKPK" if item == "VPP" else item
+                values[label] = number(query(f":MEASU:CH{channel}:{parameter}?"), suffix)
             else:
                 values[label] = number(query(f":MEAS:ITEM? {item},CHAN{channel}"))
         return {**values, "Канал": channel}, {"Vpp": "В", "f": "Гц"}
     if profile.kind == "supply":
-        voltage = number(query(f"MEAS:VOLT? CH{channel}"))
-        current = number(query(f"MEAS:CURR? CH{channel}"))
-        selector = f" (@{channel})" if profile.dialect == "keysight" else f" CH{channel}"
-        state = output_state(query("OUTP?" + selector))
-        return {"U": voltage, "I": current, "P": voltage * current if None not in (voltage, current) else None,
+        selector = "" if profile.dialect == "owon_single" else f" CH{channel}"
+        voltage = number(query("MEAS:VOLT?" + selector))
+        current = number(query("MEAS:CURR?" + selector))
+        output_selector = f" (@{channel})" if profile.dialect == "keysight" else selector
+        state = output_state(query("OUTP?" + output_selector))
+        power = (number(query("MEAS:POW?")) if profile.dialect == "owon_single" else
+                 voltage * current if None not in (voltage, current) else None)
+        return {"U": voltage, "I": current, "P": power,
                 "Канал": channel, "Выход": state}, {"U": "В", "I": "А", "P": "Вт"}
+    selector = owon_ag_channel(channel, query, write) if profile.dialect == "owon_ag" else nullcontext()
+    with selector:
+        return generator_readings(profile, channel, query)
+
+
+def generator_output(profile, channel, query):
+    if profile.dialect == "siglent":
+        header = f"C{channel}:OUTP"
+        reading = siglent_fields(query(header + "?"), header)[0]
+    else:
+        command = {"unit_utg": f":CHAN{channel}:OUTP?", "owon_ag": f":CHAN:CH{channel}?"}
+        reading = query(command.get(profile.dialect, f"OUTP{channel}?"))
+    return output_state(reading)
+
+
+def generator_readings(profile, channel, query):
     if profile.dialect == "siglent":
         fields = siglent_fields(query(f"C{channel}:BSWV?"), f"C{channel}:BSWV")
         options = dict(zip(fields[::2], fields[1::2], strict=True))
-        state = siglent_fields(query(f"C{channel}:OUTP?"), f"C{channel}:OUTP")[0]
         wave = options["WVTP"]
         freq, level, offset = (number(options.get(key, ""), suffix)
                                for key, suffix in (("FRQ", "Hz"), ("AMP", "V"), ("OFST", "V")))
         unit = "Вpp"
+    elif profile.dialect == "owon_ag":
+        wave = query(":FUNC?").strip().upper()
+        token = OWON_AG_FUNCTIONS.get(wave)
+        freq = number(query(f":FUNC:{token}:FREQ?")) if token and token != "NOIS" else None
+        level, offset = (number(query(f":FUNC:{token}:{cmd}?")) if token else None for cmd in ("AMPL", "OFFS"))
+        if wave == "DC":
+            offset = number(query(":FUNC:DC:VOLT?"))
+        unit = "Вpp"
+    elif profile.dialect == "unit_utg":
+        source = f":CHAN{channel}:"
+        wave = query(source + "BASE:WAV?").strip()
+        freq, level, offset = (number(query(source + command)) for command in ("BASE:FREQ?", "BASE:AMPL?", "BASE:OFFS?"))
+        unit = query(source + "AMPL:UNIT?").strip().upper()
     else:
         source = f"SOUR{channel}:"
         wave = query(source + "FUNC?").strip()
         freq, level, offset = (number(query(source + command)) for command in ("FREQ?", "VOLT?", "VOLT:OFFS?"))
         unit = query(source + "VOLT:UNIT?").strip().upper()
-        unit = {"VPP": "Вpp", "VRMS": "В RMS", "DBM": "дБм"}.get(unit, unit)
-        state = query(f"OUTP{channel}?")
+    unit = {"VPP": "Вpp", "VRMS": "В RMS", "DBM": "дБм"}.get(unit, unit)
     return {"f": freq, "Амплитуда": level, "Смещение": offset, "Форма сигнала": wave,
-            "Канал": channel, "Выход": output_state(state)}, {"f": "Гц", "Амплитуда": unit, "Смещение": "В"}
+            "Канал": channel, "Выход": generator_output(profile, channel, query)}, {"f": "Гц", "Амплитуда": unit, "Смещение": "В"}

@@ -37,7 +37,7 @@ class BenchScpiTests(unittest.TestCase):
             with self.subTest(identity=identity):
                 self.assertEqual(identify_scpi(identity), kind)
                 device = Device(kind, "TCPIP", identity, "visa")
-                result = scpi_action(type("Connection", (), {"query": staticmethod(replies.__getitem__)}),
+                result = scpi_action(type("Connection", (), {"query": staticmethod(replies.__getitem__), "write": None}),
                                      device, "measure", ACTIONS[kind]["measure"].parse(options))
                 self.assertEqual(result.values[key], value)
                 self.assertEqual(result.units[key], unit)

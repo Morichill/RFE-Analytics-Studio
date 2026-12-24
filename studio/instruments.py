@@ -682,8 +682,9 @@ def rigol_z_trace(scpi, channel, start=1, stop=1200, mode="NORM"):
     scpi.write(f":WAV:SOUR CHAN{channel}")
     scpi.write(f":WAV:MODE {mode}")
     scpi.write(":WAV:FORM BYTE")
-    scpi.write(":WAV:STAR 1")
-    scpi.write(f":WAV:STOP {stop}")
+    if stop is not None:
+        scpi.write(":WAV:STAR 1")
+        scpi.write(f":WAV:STOP {stop}")
     if start != 1:
         scpi.write(f":WAV:STAR {start}")
     if mode == "RAW" and (int(scpi.query(":WAV:STAR?")), int(scpi.query(":WAV:STOP?"))) != (start, stop):
@@ -739,15 +740,15 @@ def scpi_action(scpi, device, action, args):
             values["Отсчёт"] = numeric
         return Result(values)
     if action == "capture":
-        if profile.dialect != "rigol" or device.transport not in {"visa", "demo"}:
-            raise ValueError("Кадр доступен для Rigol DS1000Z по VISA; для этого подключения используйте показания")
+        if profile.dialect not in {"rigol", "rigol_dho"} or device.transport not in {"visa", "demo"}:
+            raise ValueError("Кадр доступен для Rigol DS1000Z и DHO800/900 по VISA; для этого подключения используйте показания")
         if args["channel"] > profile.channels:
             raise ValueError(f"{profile.model} · доступно каналов: {profile.channels}")
-        return rigol_z_trace(scpi, args["channel"])
+        return rigol_z_trace(scpi, args["channel"], stop=None if profile.dialect == "rigol_dho" else 1200)
     if action == "configure":
         values, units = generator_commands(profile, args, scpi.query, scpi.write)
         return Result(values, units)
-    values, units = scpi_measurements(profile, action, args, scpi.query)
+    values, units = scpi_measurements(profile, action, args, scpi.query, scpi.write)
     return Result(values, units)
 
 
