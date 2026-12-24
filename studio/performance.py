@@ -9,33 +9,57 @@ from math import ceil
 from os import fstat
 from pathlib import Path
 from statistics import median
-from threading import Event, Lock
+from threading import Event
+from time import perf_counter
 from uuid import uuid4
 
 
 class Timings:
-    def __init__(self, cap=4096):
+    def __init__(self, cap=4096, sample_every=1):
         self.limit = cap
+        self.sample_every = sample_every
         self.data = {}
         self.counts = {}
-        self.lock = Lock()
+        self.measured = {}
+
+    def begin(self, name):
+        if self.sample_every and self.counts.get(name, 0) % self.sample_every == 0:
+            return perf_counter()
+        return None
+
+    def end(self, name, started):
+        self.add(name, perf_counter() - started if started is not None else None)
 
     def add(self, name, seconds):
-        with self.lock:
-            window = self.data.setdefault(name, [])
-            index = self.counts.get(name, 0)
-            self.counts[name] = index + 1
-            if len(window) < self.limit:
-                window.append(seconds)
-            else:
-                window[index % self.limit] = seconds
+        if not self.sample_every:
+            return
+        index = self.counts.get(name, 0)
+        self.counts[name] = index + 1
+        if seconds is None or index % self.sample_every:
+            return
+        samples = self.data.setdefault(name, [])
+        measured = self.measured.get(name, 0)
+        self.measured[name] = measured + 1
+        if len(samples) < self.limit:
+            samples.append(seconds)
+        else:
+            samples[measured % self.limit] = seconds
 
     def summary(self):
-        with self.lock:
-            return {key: {"total": self.counts[key], "window": len(samples),
-                          "median_ms": 1000 * median(samples),
-                          "p95_ms": 1000 * sorted(samples)[ceil(len(samples) * 0.95) - 1],
-                          "max_ms": 1000 * max(samples)} for key, samples in self.data.items()}
+        components = {}
+        for key, samples in self.data.items():
+            ordered = sorted(samples)
+            size = len(ordered)
+            components[key] = {"total": self.counts[key], "measured": self.measured[key], "window": size,
+                               "median_ms": 1000 * median(ordered),
+                               "p95_ms": 1000 * ordered[ceil(size * 0.95) - 1],
+                               "p99_ms": 1000 * ordered[ceil(size * 0.99) - 1],
+                               "max_ms": 1000 * ordered[-1]}
+        return components
+
+    def report(self):
+        return {"schema": 2, "sample_every": self.sample_every, "sample_window": self.limit,
+                "components": self.summary()}
 
 
 @dataclass(frozen=True)

@@ -659,7 +659,7 @@ class Studio(QMainWindow):
             columns.resizeSection(column, width)
         self.table.doubleClicked.connect(lambda item: self.edit_step())
         self.table.reordered.connect(self.reorder_block)
-        self.table.drag_rejected.connect(self.status.setText)
+        self.table.drag_rejected.connect(lambda message: self.status.setText(message))
         self.frequency_plan.toggled.connect(lambda: self.redraw_steps(self.table.currentRow()))
         shortcut = QShortcut(QKeySequence.StandardKey.Undo, self.table)
         shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
@@ -766,7 +766,7 @@ class Studio(QMainWindow):
                               ("Диагностика среды…", self.show_environment),
                               ("Проверить совместимость…", self.show_firmware),
                               ("Показать нагрузку…", self.open_performance),
-                              ("Профиль прогона…", self.open_profile_report),
+                              ("Показать узкие места…", self.open_profile_report),
                               ("Открыть большие записи…", self.open_recording_parts),
                               ("Экспортировать длительную запись…", lambda: self.open_recording_parts(export=True))):
             support.addAction(title).triggered.connect(action)
@@ -1171,7 +1171,14 @@ class Studio(QMainWindow):
             path, _ = QFileDialog.getOpenFileName(self, "Профиль прогона", str(self.archive_path), "JSON (*.json)")
         if path:
             try:
-                self.show_json("Узкие места прогона", json.loads(Path(path).read_text(encoding="utf-8")))
+                path = Path(path)
+                data = json.loads(path.read_text(encoding="utf-8"))
+                screen = path.with_name("performance-ui.json")
+                if path.name == "performance.json" and screen.is_file():
+                    data = {tr("Обмен и архив"): data,
+                            tr("Обновление интерфейса"): json.loads(screen.read_text(encoding="utf-8"))}
+                self.show_json("Узкие места прогона", data,
+                               notice="Сбор профиля влияет на тайминг. Частоту замеров можно снизить или отключить их в настройках эксперимента.")
             except (OSError, ValueError) as error:
                 QMessageBox.warning(self, "Профиль прогона", str(error))
 
@@ -3136,14 +3143,13 @@ class Studio(QMainWindow):
 
     def show_pending_telemetry(self, final=False):
         if self.telemetry is not None:
-            from time import perf_counter
             maximum = self.telemetry.settings.capacity if final else 40
             batch = self.telemetry.take(maximum)
-            began = perf_counter()
-            for event, data in batch:
-                self.on_event(event, data)
             if batch:
-                self.telemetry.timings.add("ui_batch", perf_counter() - began)
+                began = self.telemetry.timings.begin("ui_batch")
+                for event, data in batch:
+                    self.on_event(event, data)
+                self.telemetry.timings.end("ui_batch", began)
         self.update_telemetry_dialog()
 
     def toggle_run_pause(self):
@@ -3275,6 +3281,8 @@ class Studio(QMainWindow):
             self.log.appendPlainText(f"Цикл {cycle} · порядок старта параллельных чтений: {order}")
         elif event == "clock_jump":
             self.log.appendPlainText(f"Сдвиг системных часов · {data['previous_ms']:g} → {data['current_ms']:g} мс")
+        elif event == "profile_warning":
+            self.log.appendPlainText(f"{tr('Не удалось записать профиль прогона')} · {data}")
         elif event == "archive_progress":
             self.status.setText(data)
         elif event == "recording_parts":
@@ -3367,11 +3375,15 @@ class Studio(QMainWindow):
                 self.table.model().reset_status(lambda row: self.steps[row].enabled)
 
     def draw(self):
+        timings = self.telemetry.timings if self.busy == "experiment" and self.telemetry else None
+        began = timings.begin("ui_draw") if timings else None
         if getattr(self, "follow_row", None) is not None:
             self.table.selectRow(self.follow_row)
             self.follow_row = None
         for panel in self.panels.values():
             panel.draw()
+        if timings:
+            timings.end("ui_draw", began)
 
     def present_error(self, details, popup=True):
         self.details = details
@@ -3421,9 +3433,10 @@ class Studio(QMainWindow):
                 self.record_problem(error, job, None if step is None else step + 1)
                 self.present_error(describe_error(error, self.job_operation, self.job_resource))
         elif job == "recipe_open":
-            self.apply_recipe(result)
-            self.switch_page("recipe")
-            self.status.setText(tr("Сценарий открыт · шагов: {0}").format(len(result.steps)))
+            if not self.closed_requested:
+                self.apply_recipe(result)
+                self.switch_page("recipe")
+                self.status.setText(tr("Сценарий открыт · шагов: {0}").format(len(result.steps)))
         elif job == "project_create":
             self.status.setText(f"{tr('Проект создан')} · {result.root}")
             try:
@@ -3440,6 +3453,10 @@ class Studio(QMainWindow):
                 self.usb_dialog.set_report(result)
         elif job == "experiment":
             state, detail, path = result
+            try:
+                atomic_json(Path(path) / "performance-ui.json", self.telemetry.timings.report())
+            except OSError as write_error:
+                self.on_event("profile_warning", str(write_error))
             messages = {"completed": "Эксперимент завершён", "cancelled": "Эксперимент остановлен",
                         "out_of_limit": "Результат вне допуска",
                         "failed": "Эксперимент завершился с ошибкой"}

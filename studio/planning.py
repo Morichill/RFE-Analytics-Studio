@@ -4,6 +4,9 @@ from math import isfinite
 import re
 
 
+MAX_RECIPE_STEPS = 20_000
+
+
 @dataclass(frozen=True)
 class Limit:
     parameter: str
@@ -48,8 +51,8 @@ class RunMetadata:
 
 
 def parse_column(column):
-    match = re.fullmatch(r"([1-9]\d{0,3})\.([a-z][a-z0-9_]*)", column)
-    if not match:
+    match = re.fullmatch(r"([1-9]\d{0,4})\.([a-z][a-z0-9_]*)", column)
+    if not match or int(match[1]) > MAX_RECIPE_STEPS:
         raise ValueError(f"Столбец «{column}» должен иметь вид 1.frequency")
     return int(match[1]), match[2]
 

@@ -18,6 +18,7 @@ from .sweep_dialog import SweepDialog
 from .sync_dialog import SyncDialog
 from .synchronization import SyncSettings
 from .telemetry import TelemetrySettings
+from .localization import tr
 from .widgets import button, header, label
 
 
@@ -69,6 +70,16 @@ class PlanOptions(QDialog):
         fields.addRow("Записываемый объём", self.storage)
         fields.addRow("Буфер событий экрана", self.capacity)
         fields.addRow("Обновление экрана", self.interval)
+        self.point_limit = QSpinBox()
+        self.point_limit.setRange(1_000, 1_000_000)
+        self.point_limit.setSingleStep(1000)
+        self.point_limit.setValue(telemetry.point_limit)
+        fields.addRow("Предел точек в буфере", self.point_limit)
+        self.profile_every = QSpinBox()
+        self.profile_every.setRange(0, 1024)
+        self.profile_every.setSpecialValueText(tr("Выключено"))
+        self.profile_every.setValue(telemetry.profile_every)
+        fields.addRow("Один замер профиля на N операций", self.profile_every)
         self.io_timeout, self.cleanup_timeout, self.camera_overhead = (QDoubleSpinBox() for _ in range(3))
         for caption, editor, value, maximum in (
             ("Тайм-аут I/O", self.io_timeout, services.io_seconds, 120),
@@ -176,7 +187,8 @@ class PlanOptions(QDialog):
             self.metadata = RunMetadata(self.sample.text(), self.operator.text(), self.notes.toPlainText()).normalized()
             self.disk_reserve_mib = self.disk_reserve.value()
             self.storage_mode = self.storage.currentData()
-            self.telemetry = TelemetrySettings(self.capacity.value(), self.interval.value()).normalized()
+            self.telemetry = TelemetrySettings(self.capacity.value(), self.interval.value(),
+                                               self.point_limit.value(), self.profile_every.value()).normalized()
             self.services = ServiceSettings(self.io_timeout.value(), self.cleanup_timeout.value(),
                                             self.camera_overhead.value()).normalized()
         except ValueError as error:

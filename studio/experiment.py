@@ -16,7 +16,7 @@ from .flow import FlowBlock, Monitor, READ_ONLY, Retry, compile_flow, walk_flow
 from .model import ACTIONS, NAMES, Cancelled, Device, pause
 from .metrology import Calibration, Uncertainty
 from .parallel import ParallelGroup, compile_groups
-from .planning import Limit, RunMetadata, parse_column
+from .planning import MAX_RECIPE_STEPS, Limit, RunMetadata, parse_column
 from .power import POWER_CHANGES, channel_rule, channel_timer, check_setpoint, confirm_channel, enforce_limits, power_limits
 from .performance import Timings
 from .quantities import Quantity, has_unit
@@ -28,9 +28,6 @@ from .sweeps import SweepPlan
 from .synchronization import RunClock, SyncSettings, associate
 from .telemetry import TelemetrySettings
 from .variables import Variable, normalize_variables, valid_name
-
-
-MAX_RECIPE_STEPS = 20_000
 
 
 class DeviceBindingError(ValueError):
@@ -591,7 +588,7 @@ def run_recipe(recipe, devices, instruments, directory, cancel, events, stand=No
         snapshot = device_snapshot(bound)
         timers = {}
         drift = {}
-        timings = Timings()
+        timings = Timings(sample_every=recipe.telemetry.profile_every)
         for item in recipe.calibrations:
             if item.drift_limit is not None:
                 drift[item] = []
@@ -854,12 +851,15 @@ def run_recipe(recipe, devices, instruments, directory, cancel, events, stand=No
                             return
                         reader = iter(instruments.execute(device, step.action, args, cancel, acquire_output))
                         while True:
-                            began = monotonic()
+                            began = timings.begin("exchange")
                             try:
                                 acquired = next(reader)
                             except StopIteration:
                                 return
-                            timings.add("exchange", monotonic() - began)
+                            except Exception:
+                                timings.end("exchange", began)
+                                raise
+                            timings.end("exchange", began)
                             yield acquired
 
                     def acquire():
@@ -905,7 +905,7 @@ def run_recipe(recipe, devices, instruments, directory, cancel, events, stand=No
                         if step.id in source_ids:
                             last_reading[step.id] = (dict(result.values), dict(result.units), measurement)
                         disk.check(directory, (len(result.x) * (1 + len(result.traces)) + len(result.values) + 2) * 1024)
-                        writing = monotonic()
+                        writing = timings.begin("archive")
                         stored = dataset.stored_result(cycle, index, measurement, result, calculated)
                         csv_result(writer, (now, *context, measurement), stored, calculated)
                         stream.flush()
@@ -917,7 +917,7 @@ def run_recipe(recipe, devices, instruments, directory, cancel, events, stand=No
                             "group_event": event_ids.get(index), "captured_at": None, "read_at": now,
                             "time_source": recipe.sync.source, "uncertainty_ms": recipe.sync.uncertainty_ms or None,
                         })
-                        timings.add("archive", monotonic() - writing)
+                        timings.end("archive", writing)
                         events("result", (device.kind, step.action, measurement, result, device.address, now))
                         if calculation_error is not None:
                             raise ValueError(f"Вычисляемое значение · {calculation_error}")
@@ -1001,8 +1001,11 @@ def run_recipe(recipe, devices, instruments, directory, cancel, events, stand=No
                                 "elapsed_s": round(monotonic() - started, 3)})
             stream.flush()
             from .datasets import atomic_json
-            atomic_json(directory / "performance.json", timings.summary())
             dataset.manifest(state, detail, monotonic() - started)
+            try:
+                atomic_json(directory / "performance.json", timings.report())
+            except OSError as error:
+                events("profile_warning", str(error))
             if failure is not None:
                 events("failure_details", asdict(replace(failure, detail=detail)))
     return state, detail, directory
