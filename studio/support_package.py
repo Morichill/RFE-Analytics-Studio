@@ -58,7 +58,7 @@ def sanitized(log, record):
                 "packages": {key: safe_text(packages.get(key)) for key in PACKAGES}}
     if log == "last-error":
         return {"time": time, "code": safe_text(record.get("code"))}
-    from .support import sanitize_trace
+    from .protocol_trace import sanitize_trace
     return sanitize_trace(record)
 
 

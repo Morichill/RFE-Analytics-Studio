@@ -745,6 +745,7 @@ class Studio(QMainWindow):
             simulation.addAction(title).triggered.connect(action)
         support = self.menuBar().addMenu("Диагностика")
         for title, action in (("Собрать пакет поддержки…", self.collect_support),
+                              ("Просмотреть журнал обмена…", self.show_exchange_trace),
                               ("Просмотреть проблемы…", self.show_crashes),
                               ("Диагностика среды…", self.show_environment),
                               ("Проверить прошивки…", self.show_firmware),
@@ -753,7 +754,7 @@ class Studio(QMainWindow):
                               ("Открыть большие записи…", self.open_recording_parts),
                               ("Экспортировать длительную запись…", lambda: self.open_recording_parts(export=True))):
             support.addAction(title).triggered.connect(action)
-        trace = support.addAction("Журнал обмена")
+        trace = support.addAction("Включить журнал обмена")
         trace.setCheckable(True)
         trace.toggled.connect(self.toggle_exchange_trace)
         menu = self.menuBar().addMenu("Интерфейс")
@@ -887,8 +888,25 @@ class Studio(QMainWindow):
 
     def toggle_exchange_trace(self, enabled):
         from . import services
-        from .support import ExchangeTrace
+        from .protocol_trace import ExchangeTrace
+
         services.exchange_trace = ExchangeTrace(self.state_path / "diagnostics" / "exchange.jsonl") if enabled else None
+
+    def show_exchange_trace(self):
+        from . import services
+        from .protocol_trace import ExchangeTrace
+
+        active = services.exchange_trace
+        trace = active or ExchangeTrace(self.state_path / "diagnostics" / "exchange.jsonl")
+        rows, unavailable, issue = trace.snapshot()
+        self.show_json("Журнал обмена", {
+            tr("Запись"): tr("Включена" if active else "Отключена"),
+            tr("Последние 200 событий"): rows,
+            tr("Файлы с недоступными записями"): unavailable,
+            tr("Последняя ошибка записи"): tr("Не удалось записать журнал обмена") if issue else None,
+            tr("Двоичные ответы"): tr("Ответы свыше 64 КиБ отмечены binary_summary. Содержимое ответов скрыто."),
+            tr("Демо"): tr("События simulate обозначают операции симулятора."),
+        })
 
     def show_environment(self):
         from .support import environment
@@ -3429,6 +3447,7 @@ class Studio(QMainWindow):
                 self.stop_job(reason="Приложение закрывается")
             return
         self.scan_timer.stop()
+        self.toggle_exchange_trace(False)
         self.pool.submit(self.hardware.close).result()
         self.pool.shutdown()
         self.emergency_pool.shutdown()

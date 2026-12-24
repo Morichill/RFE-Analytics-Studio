@@ -116,7 +116,7 @@ def _probe_serial(address, rates, profile):
     for rate in rates:
         try:
             with open_serial(address, rate, 0.30, profile) as port:
-                scpi = SerialScpi(port, profile)
+                scpi = ObservedConnection(SerialScpi(port, profile), address)
                 for command in ("*IDN?", "IDN?"):
                     try:
                         started = monotonic()
@@ -172,7 +172,8 @@ def binary_block(scpi, command, *, newline):
 
 def probe_visa(manager, address):
     try:
-        with resource_lease(address, "Опрос VISA"), closing(open_visa(manager, address, 750)) as scpi:
+        with resource_lease(address, "Опрос VISA"), closing(open_visa(manager, address, 750)) as connection:
+            scpi = ObservedConnection(connection, address)
             started = monotonic()
             scpi.write("*IDN?")
             payload = scpi.read_raw()

@@ -7,6 +7,7 @@ from .e7_status import E7Frame, E7_STATUS_UNITS, segment_frequencies
 from .gw_lcr import decoded_reading
 from .gw_load import LoadConditions, UNITS as LOAD_UNITS, parse_pair, process_load
 from .scope_tools import waveform_metrics
+from .services import record_exchange
 from .model import Device, NAMES, Result, pause
 from .power import active_limits, check_setpoint
 from .spectrum import apply_background, apply_dark_file, spectrum_result, wavelengths
@@ -54,6 +55,10 @@ class Simulator:
                     "replay": self.replay.context() if self.replay else None}
 
     def execute(self, device, action, args, cancel, register_output=None):
+        with record_exchange("simulate", f"{device.kind}.{action}"):
+            yield from self.acquire(device, action, args, cancel, register_output)
+
+    def acquire(self, device, action, args, cancel, register_output):
         if device.transport != "demo" and (self.fault is not None or self.replay is not None):
             raise ValueError("Симулятор принимает только виртуальные приборы")
         pause(cancel)

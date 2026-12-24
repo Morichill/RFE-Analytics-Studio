@@ -98,6 +98,29 @@ def observe(resource, action, limit=None):
     return monitor.operation(resource, action, limit if limit is not None else monitor.settings.io_seconds) if monitor else nullcontext()
 
 
+@contextmanager
+def record_exchange(operation, request):
+    trace = exchange_trace
+    reply = []
+    if trace is None:
+        yield reply
+        return
+    from .model import Cancelled
+    from .protocol_trace import trace_frame
+
+    status = "completed"
+    try:
+        yield reply
+    except Cancelled:
+        status = "cancelled"
+        raise
+    except Exception:
+        status = "failed"
+        raise
+    finally:
+        trace.write(trace_frame(operation, request, reply[0] if reply else None, status))
+
+
 class ObservedConnection:
     def __init__(self, connection, address):
         object.__setattr__(self, "connection", connection)
@@ -109,18 +132,10 @@ class ObservedConnection:
             return attribute
 
         def call(*args, **kwargs):
-            trace = exchange_trace
-            with observe(self.address, name):
-                try:
-                    reply = attribute(*args, **kwargs)
-                except Exception:
-                    if trace:
-                        from .support import trace_frame
-                        trace.write(trace_frame(name, args, None, "failed"))
-                    raise
-                if trace:
-                    from .support import trace_frame
-                    trace.write(trace_frame(name, args, reply, "completed"))
+            request = args[0] if args else kwargs.get("message", kwargs.get("cmd", kwargs.get("data")))
+            with observe(self.address, name), record_exchange(name, request) as frame:
+                reply = attribute(*args, **kwargs)
+                frame.append(reply)
                 return reply
 
         return call

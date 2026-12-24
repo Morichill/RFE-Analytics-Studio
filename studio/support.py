@@ -7,7 +7,6 @@ from pathlib import Path
 import platform
 import re
 import sys
-from threading import Lock
 import traceback
 from uuid import uuid4
 
@@ -80,40 +79,6 @@ def environment(visa_backend="auto"):
             "sdk_dll": [path.name for path in sdk.rglob("*.dll") if "ccd" in path.name.casefold()]}
 
 
-class ExchangeTrace:
-    def __init__(self, path, limit=2 * 1024 * 1024):
-        self.path = Path(path)
-        self.limit = limit
-        self.lock = Lock()
-
-    def write(self, entry):
-        data = (json.dumps({"time": timestamp(), **entry}, ensure_ascii=False) + "\n").encode("utf-8")
-        try:
-            with self.lock:
-                self.path.parent.mkdir(parents=True, exist_ok=True)
-                if self.path.is_file() and self.path.stat().st_size + len(data) > self.limit:
-                    saved = self.path.with_suffix(".previous.jsonl")
-                    self.path.replace(saved)
-                with self.path.open("ab") as stream:
-                    stream.write(data)
-        except OSError:
-            return
-
-
-def trace_frame(action, args, reply, status):
-    request = args[0] if args else None
-    if isinstance(request, str):
-        match = re.match(r"[A-Za-z:*]+[A-Za-z0-9_:*?]*", request)
-        command = match[0] if match else "[скрыто]"
-    elif isinstance(request, (bytes, bytearray)):
-        command = f"двоичный запрос, {len(request)} байт"
-    else:
-        command = action
-    length = len(reply) if isinstance(reply, (str, bytes, bytearray)) else None
-    return {"operation": action, "direction": "tx+rx" if action == "query" else
-            "tx" if action == "write" else "rx", "command": command, "response_size": length, "status": status}
-
-
 def save_crash(directory, error, last_step=None):
     target = Path(directory)
     target.mkdir(parents=True, exist_ok=True)
@@ -134,10 +99,3 @@ def crash_groups(directory):
         except (ValueError, KeyError, OSError):
             continue
     return [{"exception": key[0], "origin": key[1], "count": count} for key, count in counts.most_common()]
-
-
-def sanitize_trace(record):
-    from .support_package import SAFE_TIME, safe_text
-    return {"time": safe_text(record.get("time"), SAFE_TIME),
-            **{key: safe_text(record.get(key)) for key in ("operation", "direction", "status")},
-            "response_size": record.get("response_size") if type(record.get("response_size")) is int else None}
