@@ -84,6 +84,16 @@ Diagnostics → Show load displays cache usage and evictions. Open large recordi
 
 Show bottlenecks reports median, p95 and p99 for exchange, archive writes and UI processing. The default samples every eighth operation in each group. Set the experiment's profiling interval to 0 for timing-sensitive runs.
 
+## Backups and archive relocation
+
+Open Archive → Create backup. Select completed runs, long recordings, and optionally project settings, recipes and resources. A zero interval creates a one-time backup. Scheduled backups run while Studio is open and the same archive is selected. `backup.json` records sizes, checksums and skipped entries. An accessible relocated recording is included with its samples.
+
+Restore project can restore selected datasets into the current archive or create a new project from a backup that includes project settings. Keep both versions preserves local data on a name conflict. Studio checks the data and rebuilds the archive catalog.
+
+Move archive relocates a completed long recording according to its minimum age and size. The pointer records the new location and retention date. If the storage is unavailable, Studio reports the expected location. Retry an interrupted switch with the same settings.
+
+Anonymize report previews the replacement categories and writes a separate copy. The export includes status and allowed numerical metrics. It omits free text, identifiers, figures and source links. Retention records the reason and date. An overdue date keeps the transfer restriction in effect. Public report copies include the retention status and date.
+
 ## Command line
 
 Use `validate` to check a recipe and `run` to execute it. Add `--demo` for the simulator or use `--stand` to select an instrument bench. Live operations that can change instrument state require `--allow-changes`. You can pass commands to `Start Portable.cmd`, for example `Start Portable.cmd validate examples/demo-1000.json --demo`.

@@ -54,3 +54,7 @@ jobs:
         run: python -m unittest discover -s tests -p test_diagnostics.py -v
       - name: Test large recipes, plots, and streamed recordings
         run: python -m unittest discover -s tests -p test_performance_workflows.py -v
+      - name: Test backup, restoration and cold storage on simulator
+        run: |
+          python -m unittest discover -s tests -p test_archive_lifecycle.py -v
+          python -m unittest discover -s tests -p test_project_workflows.py -v

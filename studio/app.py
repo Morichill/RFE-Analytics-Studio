@@ -731,8 +731,8 @@ class Studio(QMainWindow):
         project.addAction("Отвязать сценарий от исходного прогона").triggered.connect(self.detach_repeat)
         archive = self.menuBar().addMenu("Архив")
         for title, action in (("Создать резервную копию…", self.backup_archive),
-                              ("Восстановить из копии…", self.restore_archive),
-                              ("Перенести длительную запись…", self.relocate_recording),
+                              ("Восстановить проект…", self.restore_archive),
+                              ("Перенести архив…", self.relocate_recording),
                               ("Обезличить протокол…", self.redact_report),
                               ("Закрепить на хранение…", self.hold_data)):
             archive.addAction(title).triggered.connect(action)
@@ -1036,37 +1036,73 @@ class Studio(QMainWindow):
 
     def backup_archive(self):
         from .lifecycle import BackupPlan
+
         if self.busy:
             return
         target = QFileDialog.getExistingDirectory(self, "Каталог резервных копий")
         if not target:
             return
-        period, accepted = QInputDialog.getInt(self, "Резервная копия",
-                                               "Повторять каждые N часов. 0 — сделать один раз.", 0, 0, 8760)
-        if accepted:
-            include = QMessageBox.question(self, "Резервная копия", "Включить длительные записи?")
-            plan = BackupPlan(Path(target), include == QMessageBox.StandardButton.Yes, period)
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Резервная копия")
+        form = QFormLayout(dialog)
+        runs = QCheckBox("Завершённые прогоны")
+        recordings = QCheckBox("Завершённые длительные записи")
+        project = QCheckBox("Настройки проекта, сценарии и ресурсы")
+        for field in (runs, recordings):
+            field.setChecked(True)
+        project.setEnabled(bool(self.project and self.project.archive == self.current_archive()))
+        for field in (runs, recordings, project):
+            form.addRow(field)
+        period = QSpinBox()
+        period.setRange(0, 8760)
+        period.setSpecialValueText(tr("Один раз"))
+        form.addRow("Интервал, часов", period)
+        create = button("Создать резервную копию")
+        create.clicked.connect(dialog.accept)
+        form.addRow(create)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            plan = BackupPlan(Path(target), recordings.isChecked(), period.value(), runs.isChecked(),
+                              self.project.root if project.isChecked() else None)
+            try:
+                plan.validate()
+            except ValueError as error:
+                QMessageBox.warning(self, "Резервная копия", str(error))
+                return
             self.start_backup(plan)
 
-    def start_backup(self, plan):
-        from .datasets import atomic_json
+    def current_archive(self):
+        return Path(self.output.text().strip() or self.archive_path).resolve()
+
+    def archive_copy_progress(self, done, total, name):
+        self.signals.event.emit("archive_progress", f"{done} / {total} · {name}")
+
+    def start_backup(self, plan, *, scheduled=False):
         from .lifecycle import create_backup
         from time import time
+
         path = self.state_path / "backup-schedule.json"
-        root = Path(self.output.text().strip() or self.archive_path).resolve()
+        root = self.current_archive()
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            atomic_json(path, {"root": str(root), "directory": str(plan.directory),
-                               "with_recordings": plan.with_recordings, "interval_hours": plan.interval_hours,
-                               "last_attempt": time()})
-        except OSError as error:
+            data = {"root": str(root), "directory": str(plan.directory),
+                    "with_recordings": plan.with_recordings, "with_runs": plan.with_runs,
+                    "project": str(plan.project) if plan.project else None,
+                    "interval_hours": plan.interval_hours, "last_attempt": time()}
+            if scheduled:
+                previous = json.loads(path.read_text(encoding="utf-8"))
+                data["last_success"] = previous.get("last_success")
+            atomic_json(path, data)
+        except (OSError, ValueError) as error:
             QMessageBox.warning(self, "Резервная копия", str(error))
             return
-        self.start_job("archive_backup", lambda: create_backup(root, plan), "Копирование завершённых наборов")
+        self.start_job("archive_backup_scheduled" if scheduled else "archive_backup", lambda: create_backup(
+            root, plan, check=lambda: pause(self.cancel), progress=self.archive_copy_progress),
+            "Копирование завершённых наборов")
 
     def check_backup_schedule(self):
         from .lifecycle import BackupPlan
         from time import time
+
         path = self.state_path / "backup-schedule.json"
         if self.busy or not path.is_file():
             return
@@ -1074,23 +1110,79 @@ class Studio(QMainWindow):
             data = json.loads(path.read_text(encoding="utf-8"))
             interval = data["interval_hours"]
             if interval > 0 and time() >= data["last_attempt"] + interval * 3600 and (
-                    Path(self.output.text().strip() or self.archive_path).resolve() == Path(data["root"])):
-                self.start_backup(BackupPlan(Path(data["directory"]), data["with_recordings"], interval))
+                    self.current_archive() == Path(data["root"])):
+                plan = BackupPlan(Path(data["directory"]), data["with_recordings"], interval,
+                                  data.get("with_runs", True), Path(data["project"]) if data.get("project") else None)
+                self.start_backup(plan, scheduled=True)
         except (OSError, ValueError, KeyError, TypeError):
             return
 
     def restore_archive(self):
-        from .lifecycle import restore_backup
+        from PySide6.QtWidgets import QListWidget
+        from .archive_backup import load_backup
+        from .lifecycle import restore_backup, restore_project
+
         if self.busy:
             return
-        source = QFileDialog.getExistingDirectory(self, "Папка с backup.json")
-        if source:
-            target = Path(self.output.text().strip() or self.archive_path).resolve()
-            self.start_job("archive_restore", lambda: restore_backup(source, target), "Восстановление прогона")
+        folder = QFileDialog.getExistingDirectory(self, "Папка с backup.json")
+        if not folder:
+            return
+        try:
+            source, summary = load_backup(folder)
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            QMessageBox.warning(self, "Восстановление из копии", str(error))
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Восстановить проект")
+        form = QFormLayout(dialog)
+        mode = QComboBox()
+        mode.addItem("В текущий архив", "archive")
+        if summary.get("project"):
+            mode.addItem("В новый проект", "project")
+        form.addRow("Назначение", mode)
+        selection = QListWidget()
+        selection.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
+        names = [entry["path"] for entry in summary["runs"]]
+        for entry in summary["runs"]:
+            size = entry.get("bytes", sum(item["bytes"] for item in entry["files"].values()))
+            selection.addItem(f"{entry['path']} · {size:,} B")
+        selection.selectAll()
+        form.addRow("Наборы данных", selection)
+        keep = QCheckBox("При конфликте сохранить обе копии")
+        form.addRow(keep)
+
+        def update_mode():
+            active = mode.currentData() == "archive"
+            selection.setEnabled(active)
+            keep.setEnabled(active)
+
+        mode.currentIndexChanged.connect(update_mode)
+        action = button("Восстановить")
+        action.clicked.connect(dialog.accept)
+        form.addRow(action)
+        dialog.resize(640, 380)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        def check():
+            pause(self.cancel)
+
+        if mode.currentData() == "project":
+            other, _ = QFileDialog.getSaveFileName(self, "Новая папка проекта", str(self.archive_path.parent))
+            if other:
+                self.start_job("archive_restore_project", lambda: (other, restore_project(
+                    source, other, check=check, progress=self.archive_copy_progress)), "Восстановление проекта")
+        else:
+            selected = [names[index.row()] for index in selection.selectedIndexes()]
+            if selected:
+                target = self.current_archive()
+                keep_both = keep.isChecked()
+                self.start_job("archive_restore", lambda: restore_backup(source, target, keep_both=keep_both,
+                    selection=selected, check=check, progress=self.archive_copy_progress), "Восстановление прогона")
 
     def relocate_recording(self):
         from datetime import date, timedelta
-        from .lifecycle import move_recording
+        from .lifecycle import move_recording, read_pointer
         if self.busy:
             return
         source = QFileDialog.getExistingDirectory(self, "Длительная запись", str(self.archive_path))
@@ -1102,53 +1194,84 @@ class Studio(QMainWindow):
         age, accepted = QInputDialog.getInt(self, "Перенос записи", "Минимальный возраст в днях", 30, 0, 36500)
         if not accepted:
             return
+        size, accepted = QInputDialog.getInt(self, "Перенос записи", "Минимальный размер, МиБ", 0, 0, 1_000_000)
+        if not accepted:
+            return
         expires, accepted = QInputDialog.getText(self, "Перенос записи", "Срок хранения ГГГГ-ММ-ДД",
                                                  text=(date.today() + timedelta(days=365)).isoformat())
         if accepted and QMessageBox.question(self, "Перенос записи",
                                              "В папке записи останется ссылка на проверенную копию. Перенести?") == (
                                                  QMessageBox.StandardButton.Yes):
-            self.start_job("archive_relocate", lambda: move_recording(source, target, age, expires),
-                           "Перенос завершённой записи")
+            def work():
+                move_recording(source, target, age, expires, minimum_bytes=size * 1024 * 1024,
+                               check=lambda: pause(self.cancel))
+                return read_pointer(Path(source))
+            self.start_job("archive_relocate", work, "Перенос завершённой записи")
 
     def redact_report(self):
-        from .datasets import atomic_json
-        from .lifecycle import anonymize_report, stored_retention
+        from .lifecycle import report_retention
+        from .report_redaction import RedactionPlan, anonymize_report
+        from .reports import load_revision
+
         source, _ = QFileDialog.getOpenFileName(self, "Редакция протокола", str(self.archive_path), "JSON (*.json)")
         if not source:
             return
-        target, _ = QFileDialog.getSaveFileName(self, "Сохранить обезличенную копию", "report-public.json", "JSON (*.json)")
-        if target:
-            try:
+        codes, accepted = QInputDialog.getMultiLineText(self, "Обезличенный протокол",
+                                                        "Личные коды, по одному на строку (необязательно)")
+        if not accepted:
+            return
+        replacement, accepted = QInputDialog.getText(self, "Обезличенный протокол", "Текст замены",
+                                                     text="[скрыто]")
+        if not accepted:
+            return
+        try:
+            plan = RedactionPlan(replacement, private_codes=tuple(code.strip() for code in codes.splitlines()
+                                                                 if code.strip()))
+            report = anonymize_report(load_revision(Path(source)), plan)
+            policy = report_retention(source)
+            if policy and policy.protected:
+                report["source_policy"] = {"until": policy.until, "protected": True, "state": policy.state}
+            self.show_json("Обезличенный протокол", report["redactions"],
+                           notice="Проверьте категории, которые будут заменены в новой копии.")
+            target, _ = QFileDialog.getSaveFileName(self, "Сохранить обезличенную копию",
+                                                    "report-public.json", "JSON (*.json)")
+            if target:
                 path = Path(target)
                 if path.exists():
                     raise ValueError("Для обезличенной редакции требуется новый файл")
-                report = anonymize_report(json.loads(Path(source).read_text(encoding="utf-8")))
-                policy = stored_retention(Path(source).parent.parent)
-                if policy and policy.protected:
-                    report["source_policy"] = {"until": policy.until, "protected": True}
                 atomic_json(path, report)
-                self.show_json("Обезличенный протокол", report["redactions"])
-            except (OSError, ValueError, KeyError, TypeError) as error:
-                QMessageBox.warning(self, "Обезличенный протокол", str(error))
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            QMessageBox.warning(self, "Обезличенный протокол", str(error))
 
     def hold_data(self):
         from datetime import date, timedelta
         from .lifecycle import Retention, set_retention, stored_retention
+
+        if self.busy:
+            return
         target = QFileDialog.getExistingDirectory(self, "Каталог прогона", str(self.archive_path))
         if not target:
             return
         try:
             policy = stored_retention(target)
-            until, accepted = QInputDialog.getText(self, "Удержание данных", "Дата ГГГГ-ММ-ДД",
-                text=policy.until if policy else (date.today() + timedelta(days=365)).isoformat())
-            if not accepted:
-                return
-            reason, accepted = QInputDialog.getText(self, "Удержание данных", "Основание",
-                                                   text=policy.reason if policy else "")
-            if accepted:
-                state = set_retention(target, Retention(until, reason))
-                self.status.setText("Удержание действует · срок истёк" if state == "overdue_protected" else
-                                    "Удержание данных установлено")
+            dialog = QDialog(self)
+            dialog.setWindowTitle("Удержание данных")
+            form = QFormLayout(dialog)
+            until = QLineEdit(policy.until if policy else (date.today() + timedelta(days=365)).isoformat())
+            reason = QLineEdit(policy.reason if policy else "")
+            protected = QCheckBox("Запретить удаление и перенос")
+            protected.setChecked(policy.protected if policy else True)
+            form.addRow("Дата ГГГГ-ММ-ДД", until)
+            form.addRow("Основание", reason)
+            form.addRow(protected)
+            save = button("Сохранить")
+            save.clicked.connect(dialog.accept)
+            form.addRow(save)
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                state = set_retention(target, Retention(until.text(), reason.text(), protected.isChecked()))
+                self.status.setText({"overdue_protected": "Удержание действует · срок истёк",
+                                     "protected": "Удержание данных установлено",
+                                     "released": "Удержание данных снято"}[state])
         except (OSError, ValueError, KeyError) as error:
             QMessageBox.warning(self, "Удержание данных", str(error))
 
@@ -1787,7 +1910,9 @@ class Studio(QMainWindow):
         self.stop.setEnabled(not enabled and self.busy in ("manual", "experiment", "snapshot",
                                                           "archive_simulation_choices", "archive_simulation_fit",
                                                           "archive_recording_parts", "archive_recording_export",
-                                                          "archive_index", "archive_layers"))
+                                                          "archive_index", "archive_layers", "archive_backup",
+                                                          "archive_backup_scheduled", "archive_restore",
+                                                          "archive_restore_project", "archive_relocate"))
         self.pause_run.setEnabled(not enabled and self.busy == "experiment")
         self.recording_pause.setEnabled(not enabled and self.busy == "recording")
         self.power_stop_button.setEnabled(not self.emergency_running)
@@ -3640,11 +3765,35 @@ class Studio(QMainWindow):
         elif job == "archive_recording_export":
             path, count = result
             self.status.setText(f"Экспортировано {count} показаний · {path}")
-        elif job == "archive_restore":
+        elif job in {"archive_restore", "archive_restore_project"}:
             if not self.closed_requested:
-                self.show_json("Восстановление из копии", result)
-        elif job in {"archive_backup", "archive_relocate"}:
+                if job == "archive_restore":
+                    self.show_json("Восстановление из копии", result)
+                    QTimer.singleShot(0, self.refresh_archive)
+                else:
+                    path, rows = result
+                    self.show_json("Восстановление проекта", {"destination": path, "created": Path(path).is_dir(),
+                                                              "runs": rows})
+        elif job in {"archive_backup", "archive_backup_scheduled"}:
+            from .lifecycle import BACKUP
+            from time import time
+
+            path = self.state_path / "backup-schedule.json"
+            summary = json.loads((result / BACKUP).read_text(encoding="utf-8"))
+            try:
+                schedule = json.loads(path.read_text(encoding="utf-8"))
+                atomic_json(path, {**schedule, "last_success": time(), "last_backup": str(result)})
+            except (OSError, ValueError) as error:
+                self.log.appendPlainText(str(error))
             self.status.setText(f"Сохранено · {result}")
+            if job == "archive_backup" and not self.closed_requested:
+                self.show_json("Резервная копия", {"directory": str(result), "bytes": summary["bytes"],
+                    "runs": [{key: value for key, value in row.items() if key != "files"} for row in summary["runs"]],
+                    "skipped": summary["skipped"]})
+        elif job == "archive_relocate":
+            self.status.setText(f"Сохранено · {result['target']}")
+            if not self.closed_requested:
+                self.show_json("Перенос записи", result)
         elif job == "release_verify":
             self.show_json("Проверенная сборка", result)
         elif job == "release_update_check":

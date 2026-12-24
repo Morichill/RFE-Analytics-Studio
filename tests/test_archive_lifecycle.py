@@ -1,0 +1,147 @@
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from studio.archive_backup import BACKUP, load_backup
+from studio.archive_catalog import ArchiveCatalog
+from studio.experiment import Recipe, Step, run_recipe
+from studio.file_io import atomic_json
+from studio.lifecycle import (BackupPlan, Retention, create_backup, locate_recording, move_recording, read_pointer,
+                              restore_backup, restore_project, set_retention, stored_retention)
+from studio.model import Cancelled
+from studio.performance import read_recording_parts
+from studio.projects import load_project, prepare_project
+from studio.recording import RecordingPlan, run_recording
+from studio.report_redaction import RedactionPlan, anonymize_report
+from studio.reports import ReportOptions, build_report, report_html
+from studio.simulator import Simulator
+from studio.stands import Stand
+
+
+class ArchiveLifecycleTests(unittest.TestCase):
+    def setUp(self):
+        work = TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+        self.project = prepare_project(self.root / "Проект источник", "Проект источник")
+        self.sim = Simulator(0)
+        self.devices, _ = self.sim.discover(())
+        self.recipe = Recipe("Проект с ID CASE-091", 1, (Step("gw", "measure", {}),))
+
+    def run_archive(self):
+        state, _, location = run_recipe(self.recipe, self.devices, self.sim, self.project.archive / "demo",
+                                        Event(), lambda *_: None)
+        self.assertEqual(state, "completed")
+        return location
+
+    def recording(self):
+        state, _, location = run_recording(self.recipe, RecordingPlan(interval_s=0.05, count=3, rotate_mib=0.001),
+                                          self.devices, self.sim, self.project.archive, Event(), lambda *_: None,
+                                          Stand("source", "Стенд"))
+        self.assertEqual(state, "completed")
+        return location
+
+    def test_project_backup_restores_index_and_preserves_conflicting_archive(self):
+        source = self.run_archive()
+        self.recipe.save(self.project.plans / "plan.json")
+        (self.project.resources / "calibration.txt").write_text("calibration", encoding="utf-8")
+        bad = self.run_archive()
+        (bad / "results.csv").write_text("damaged", encoding="utf-8")
+        destination = self.root / "Резерв"
+        with patch("studio.archive_backup.shutil.disk_usage", return_value=SimpleNamespace(free=0)):
+            with self.assertRaisesRegex(OSError, "недостаточно"):
+                create_backup(self.project.archive, BackupPlan(destination))
+        self.assertFalse(list(destination.iterdir()))
+        backup = create_backup(self.project.archive, BackupPlan(destination, project=self.project.root))
+        snapshot = json.loads((backup / BACKUP).read_text(encoding="utf-8"))
+        [skipped] = snapshot["skipped"]
+        self.assertEqual(Path(skipped["path"]).name, bad.name)
+        self.assertGreater(snapshot["bytes"], 0)
+        new_project = self.root / "Восстановлен"
+        self.assertEqual(restore_project(backup, new_project)[0]["status"], "restored")
+        restored = load_project(new_project)
+        self.assertTrue((restored.plans / "plan.json").is_file())
+        self.assertTrue((restored.resources / "calibration.txt").is_file())
+        [indexed] = ArchiveCatalog(restored.archive).query()
+        self.assertFalse(indexed.error or indexed.missing)
+        altered = restored.archive / "demo" / source.name / "results.csv"
+        altered.write_text("do not overwrite", encoding="utf-8")
+        self.assertEqual(restore_backup(backup, restored.archive)[0]["status"], "conflict")
+        [copy] = restore_backup(backup, restored.archive, keep_both=True)
+        self.assertEqual(copy["status"], "restored")
+        self.assertEqual(altered.read_text(encoding="utf-8"), "do not overwrite")
+        self.assertEqual(restore_backup(backup, restored.archive, keep_both=True)[0]["status"], "already_restored")
+        self.assertTrue((restored.archive / copy["destination"] / "results.csv").is_file())
+        snapshot["schema"] = 1
+        snapshot.pop("project")
+        atomic_json(backup / BACKUP, snapshot)
+        self.assertEqual(restore_backup(backup, self.root / "legacy")[0]["status"], "restored")
+
+    def test_unavailable_medium_and_interrupted_pointer_swap(self):
+        recording = self.recording()
+        target = self.root / "Носитель"
+        target.mkdir()
+        expires = "2099-12-31"
+        set_retention(recording, Retention("2020-01-01", "Protocol requirement"))
+        with self.assertRaisesRegex(ValueError, "overdue_protected"):
+            move_recording(recording, target, 0, expires)
+        set_retention(recording, Retention(expires, "Released", False))
+        rename = Path.rename
+
+        def interrupted(path, destination):
+            if Path(destination) == recording:
+                raise OSError("pointer publication interrupted")
+            return rename(path, destination)
+
+        with patch.object(Path, "rename", interrupted):
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                move_recording(recording, target, 0, expires)
+        self.assertEqual(read_recording_parts(locate_recording(recording))["records"], 3)
+        moved = move_recording(recording, target, 0, expires)
+        self.assertEqual(read_pointer(recording)["target"], str(moved))
+        self.assertEqual(read_recording_parts(locate_recording(recording))["records"], 3)
+        set_retention(recording, Retention("2020-01-01", "Original and derived files"))
+        self.assertEqual(stored_retention(moved).state, "overdue_protected")
+        detached = target.rename(self.root / "Носитель отключён")
+        with self.assertRaisesRegex(ValueError, "недоступно"):
+            locate_recording(recording)
+        self.assertEqual(stored_retention(recording).state, "overdue_protected")
+        detached.rename(target)
+        backup = create_backup(self.project.archive, BackupPlan(self.root / "Резерв", with_runs=False))
+        [row] = restore_backup(backup, self.root / "Restored")
+        self.assertEqual(row["status"], "restored")
+        self.assertEqual(read_recording_parts(self.root / "Restored" / row["destination"])["records"], 3)
+
+    def test_bad_path_and_cancellation_leave_no_published_copy(self):
+        self.run_archive()
+        target = self.root / "Резерв"
+
+        def cancel():
+            raise Cancelled
+
+        with self.assertRaises(Cancelled):
+            create_backup(self.project.archive, BackupPlan(target), check=cancel)
+        self.assertFalse(list(target.iterdir()))
+        backup = create_backup(self.project.archive, BackupPlan(target))
+        data = json.loads((backup / BACKUP).read_text(encoding="utf-8"))
+        data["runs"][0]["path"] = "demo/../outside"
+        atomic_json(backup / BACKUP, data)
+        with self.assertRaises(ValueError):
+            load_backup(backup)
+
+    def test_report_export_drops_free_text_and_preserves_numeric_summary(self):
+        source = self.run_archive()
+        report = build_report(source, ReportOptions(), "CASE-091", "Спрятан код CASE-091 внутри заметки")
+        report["machine"]["extra"] = "CASE-091"
+        report["machine"]["metrics"][0]["name"] = "CASE-091"
+        report["machine"]["metrics"][0]["unit"] = "CASE-091"
+        original = json.dumps(report, ensure_ascii=False)
+        public = anonymize_report(report, RedactionPlan("Hidden", private_codes=("CASE-091",)))
+        self.assertEqual(json.dumps(report, ensure_ascii=False), original)
+        self.assertNotIn("CASE-091", json.dumps(public, ensure_ascii=False))
+        self.assertNotIn("CASE-091", report_html(public))
+        self.assertTrue(public["machine"]["metrics"])
