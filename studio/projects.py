@@ -8,13 +8,11 @@ import sqlite3
 from tempfile import TemporaryDirectory
 
 from .datasets import atomic_json, file_digest
+from .project_format import MANIFEST, SCHEMA, SUPPORTED_SCHEMAS
 from .resource_lock import resource_lease
 from .stands import Role, Stand, StandStore
 
 
-MANIFEST = "studio-project.json"
-SCHEMA = 3
-SUPPORTED_SCHEMAS = (1, 2, SCHEMA)
 SETTINGS = ("stands.json", "samples.json", "blocks.json", "devices.sqlite3", "report-templates.json", "virtual-sample.json")
 TEMPLATES = {"empty": "Пустой проект", "bench": "С текущим стендом и планами",
              "electrical": "Электрические измерения · OWON, GW Instek и Rigol"}

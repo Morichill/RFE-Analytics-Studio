@@ -6,32 +6,15 @@ import json
 from math import isfinite
 from pathlib import Path
 import sqlite3
-from uuid import uuid4
 
 import numpy as np
+
+from .file_io import atomic_json, file_digest
 
 
 FILES = ("recipe.json", "results.csv", "journal.jsonl", "dataset.sqlite3", "traces.bin",
          "import.json", "legacy-source.txt")
 RECORD_MODES = {"raw": "Исходное", "metrics": "Метрики без трасс", "both": "Исходное и метрики"}
-
-
-def atomic_json(path, data):
-    path = Path(path)
-    temporary = path.with_suffix(f".{uuid4().hex}.tmp")
-    try:
-        temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
-        temporary.replace(path)
-    finally:
-        temporary.unlink(missing_ok=True)
-
-
-def file_digest(path):
-    digest = sha256()
-    with Path(path).open("rb") as stream:
-        for data in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(data)
-    return digest.hexdigest()
 
 
 @dataclass
