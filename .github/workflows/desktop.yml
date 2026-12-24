@@ -27,7 +27,8 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1 libxkbcommon-x11-0 libxcb-cursor0
       - name: Install Windows dependencies
         if: runner.os == 'Windows'
-        run: python -m pip install --only-binary=:all: -r requirements.txt
+        run: |
+          python -m pip install --only-binary=:all: -r requirements.txt
       - name: Install from the Linux desktop installer
         if: runner.os == 'Linux'
         run: |
