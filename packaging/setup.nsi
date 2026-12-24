@@ -8,9 +8,10 @@ RequestExecutionLevel user
 InstallDir "$LOCALAPPDATA\Programs\RFE Analytics Studio"
 InstallDirRegKey HKCU "${KEY}" "InstallLocation"
 SetCompressor /SOLID zlib
-VIProductVersion "${VER}.0"
+ShowInstDetails show
+VIProductVersion "${NUMVER}.0"
 VIAddVersionKey "ProductName" "RFE Analytics Studio"
-VIAddVersionKey "FileDescription" "RFE Analytics Studio Setup"
+VIAddVersionKey "FileDescription" "RFE Analytics Studio Offline Setup"
 VIAddVersionKey "FileVersion" "${VER}"
 VIAddVersionKey "LegalCopyright" "RFE Analytics Studio contributors"
 !define MUI_ICON "${BUNDLE}\studio\assets\rook.ico"
@@ -29,17 +30,19 @@ LangString DesktopShortcut ${LANG_RUSSIAN} "Ярлык на рабочем ст�
 LangString DesktopShortcut ${LANG_ENGLISH} "Desktop shortcut"
 LangString WrongArch ${LANG_RUSSIAN} "Для этого компьютера требуется установщик другой архитектуры."
 LangString WrongArch ${LANG_ENGLISH} "Choose the installer matching this computer architecture."
-LangString Occupied ${LANG_RUSSIAN} "Выберите новую или пустую папку. Для обновления сначала удалите приложение через Параметры Windows."
-LangString Occupied ${LANG_ENGLISH} "Choose a new or empty directory. To upgrade, uninstall the application from Windows Settings first."
+LangString Occupied ${LANG_RUSSIAN} "Выберите папку действующей установки или новую папку."
+LangString Occupied ${LANG_ENGLISH} "Choose the current installation folder or a new directory."
+LangString UnpackFailed ${LANG_RUSSIAN} "Не удалось распаковать встроенный Python. Повторно скачайте полный установщик."
+LangString UnpackFailed ${LANG_ENGLISH} "Unable to extract the embedded Python runtime. Download the complete installer again."
+LangString InstallFailed ${LANG_RUSSIAN} "Установка прервана. Подробности находятся в install-log.jsonl в выбранной папке и в окне установщика."
+LangString InstallFailed ${LANG_ENGLISH} "Installation stopped. See install-log.jsonl in the selected folder and the setup details."
 
 Function .onInit
   SetShellVarContext current
-  System::Alloc 64
-  Pop $0
-  System::Call 'kernel32::GetNativeSystemInfo(p r0)'
-  System::Call '*$0(&i2 .r1)'
-  System::Free $0
-  ${If} $1 != ${CPU}
+  System::Call 'kernel32::IsWow64Process2(p -1, *i2 .r0, *i2 .r1)i.r2'
+  IntOp $1 $1 & 0xFFFF
+  ${If} $2 == 0
+  ${OrIf} $1 != ${CPU}
     MessageBox MB_ICONSTOP "$(WrongArch)" /SD IDOK
     SetErrorLevel 2
     Abort
@@ -54,37 +57,69 @@ Section "RFE Analytics Studio" Application
   SectionIn RO
   ReadRegStr $0 HKCU "${KEY}" "InstallLocation"
   ${If} $0 != ""
-    Goto blocked
+    ${If} $0 != $INSTDIR
+      Goto blocked
+    ${EndIf}
+  ${Else}
+    IfFileExists "$INSTDIR\active.json" install
+    IfFileExists "$INSTDIR\install-log.jsonl" install
+    IfFileExists "$INSTDIR\*.*" blocked install
   ${EndIf}
-  IfFileExists "$INSTDIR\*.*" blocked install
+  Goto install
 blocked:
   MessageBox MB_ICONSTOP "$(Occupied)" /SD IDOK
   SetErrorLevel 2
   Abort
 install:
-  SetOutPath "$INSTDIR\app"
-  File /r "${BUNDLE}\*.*"
+  InitPluginsDir
+  SetOutPath "$PLUGINSDIR\bundle"
+  ClearErrors
+  File /r /x __pycache__ /x "*.pyc" "${BUNDLE}\*.*"
+  IfErrors unpack_failed
+  IfFileExists "$PLUGINSDIR\bundle\runtime\python.exe" +2
+  Goto unpack_failed
+  nsExec::ExecToLog '"$PLUGINSDIR\bundle\runtime\python.exe" -B -m studio.releases install "$PLUGINSDIR\bundle" "$INSTDIR"'
+  Pop $0
+  StrCmp $0 "0" installed
+  MessageBox MB_ICONSTOP "$(InstallFailed)" /SD IDOK
+  SetErrorLevel 2
+  Abort
+unpack_failed:
+  MessageBox MB_ICONSTOP "$(UnpackFailed)" /SD IDOK
+  SetErrorLevel 2
+  Abort
+installed:
+  SetOutPath "$INSTDIR"
+  SetOverwrite try
+  File /oname=Studio.ico "${BUNDLE}\studio\assets\rook.ico"
+  SetOverwrite on
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   WriteRegStr HKCU "${KEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${KEY}" "DisplayName" "RFE Analytics Studio"
   WriteRegStr HKCU "${KEY}" "DisplayVersion" "${VER}"
-  WriteRegStr HKCU "${KEY}" "DisplayIcon" "$INSTDIR\app\studio\assets\rook.ico"
+  WriteRegStr HKCU "${KEY}" "DisplayIcon" "$INSTDIR\Studio.ico"
   WriteRegStr HKCU "${KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
-  CreateShortcut "$SMPROGRAMS\RFE Analytics Studio.lnk" "$INSTDIR\app\runtime\pythonw.exe" '"$INSTDIR\app\Run Studio.pyw"' "$INSTDIR\app\studio\assets\rook.ico"
+  CreateShortcut "$SMPROGRAMS\RFE Analytics Studio.lnk" "$INSTDIR\launcher\pythonw.exe" '"$INSTDIR\Start Installed.pyw"' "$INSTDIR\Studio.ico"
 SectionEnd
 
 Section "$(DesktopShortcut)"
-  CreateShortcut "$DESKTOP\RFE Analytics Studio.lnk" "$INSTDIR\app\runtime\pythonw.exe" '"$INSTDIR\app\Run Studio.pyw"' "$INSTDIR\app\studio\assets\rook.ico"
+  CreateShortcut "$DESKTOP\RFE Analytics Studio.lnk" "$INSTDIR\launcher\pythonw.exe" '"$INSTDIR\Start Installed.pyw"' "$INSTDIR\Studio.ico"
 SectionEnd
 
 Section "Uninstall"
   ReadRegStr $0 HKCU "${KEY}" "InstallLocation"
   StrCmp $0 "$INSTDIR" 0 done
+  IfFileExists "$INSTDIR\active.json" 0 done
   Delete "$SMPROGRAMS\RFE Analytics Studio.lnk"
   Delete "$DESKTOP\RFE Analytics Studio.lnk"
-  RMDir /r "$INSTDIR\app"
+  RMDir /r "$INSTDIR\versions"
+  RMDir /r "$INSTDIR\launcher"
+  Delete "$INSTDIR\Start Installed.cmd"
+  Delete "$INSTDIR\Start Installed.pyw"
+  Delete "$INSTDIR\Start Installed.ps1"
+  Delete "$INSTDIR\active.json"
+  Delete "$INSTDIR\Studio.ico"
   Delete "$INSTDIR\Uninstall.exe"
-  RMDir "$INSTDIR"
   DeleteRegKey HKCU "${KEY}"
 done:
 SectionEnd

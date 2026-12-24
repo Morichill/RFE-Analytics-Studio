@@ -1,0 +1,90 @@
+name: Windows offline installers
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Windows ${{ matrix.arch }} offline install
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            arch: x64
+            embed: amd64
+            python_sha: 76f238f606250c87c6beac75dccd35ee99070a13490555936abb6cb64ecce3d0
+          - runner: windows-11-arm
+            arch: arm64
+            embed: arm64
+            python_sha: b034042d46e20de57dab22de1813d56bde286899d9d9991255a7c0e1f7efbfa0
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    env:
+      EMBED_VERSION: '3.13.12'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          architecture: ${{ matrix.arch }}
+      - name: Fetch and verify packaging tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pack = Join-Path $env:RUNNER_TEMP 'RFE Windows kit'
+          New-Item -ItemType Directory -Path $pack | Out-Null
+          $runtime = Join-Path $pack 'python-embed.zip'
+          Invoke-WebRequest "https://www.python.org/ftp/python/$env:EMBED_VERSION/python-$env:EMBED_VERSION-embed-${{ matrix.embed }}.zip" -OutFile $runtime
+          if ((Get-FileHash $runtime -Algorithm SHA256).Hash -ne '${{ matrix.python_sha }}') { throw 'Python SHA-256 mismatch' }
+          $nsis = Join-Path $pack 'nsis.zip'
+          Invoke-WebRequest 'https://github.com/tauri-apps/binary-releases/releases/download/nsis-3.11/nsis-3.11.zip' -OutFile $nsis
+          if ((Get-FileHash $nsis -Algorithm SHA256).Hash -ne 'C7D27F780DDB6CFFB4730138CD1591E841F4B7EDB155856901CDF5F214394FA1') { throw 'NSIS SHA-256 mismatch' }
+          Expand-Archive -LiteralPath $nsis -DestinationPath $pack
+          "RFE_PACK_ROOT=$pack" >> $env:GITHUB_ENV
+          python -m pip install uv==0.10.4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip download --only-binary=:all: -r requirements.txt -d (Join-Path $pack 'wheels')
+          exit $LASTEXITCODE
+      - name: Build Windows Setup and ZIP from local wheels
+        shell: pwsh
+        run: |
+          $pack = $env:RFE_PACK_ROOT
+          $version = python -c "from studio.releases import VERSION; print(VERSION)"
+          $stem = "RFE-Analytics-Studio-$version-${{ matrix.arch }}"
+          $bundle = Join-Path $pack 'offline bundle'
+          $deliver = Join-Path $pack 'deliver'
+          $setup = Join-Path $deliver "$stem-Setup.exe"
+          python -m studio.releases build $bundle --runtime (Join-Path $pack 'python-embed.zip') --wheelhouse (Join-Path $pack 'wheels')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python packaging/build_windows_setup.py $bundle $setup --makensis (Join-Path $pack 'nsis-3.11\Bin\makensis.exe')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $zip = Join-Path $deliver "$stem-Offline"
+          python -c "import shutil,sys; shutil.make_archive(sys.argv[1], 'zip', sys.argv[2])" $zip $bundle
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem -LiteralPath $deliver -File | ForEach-Object {
+            "$((Get-FileHash -LiteralPath $_.FullName).Hash.ToLowerInvariant())  $($_.Name)"
+          } | Set-Content -Encoding ascii -LiteralPath (Join-Path $deliver 'SHA256SUMS.txt')
+          "RFE_SETUP=$setup" >> $env:GITHUB_ENV
+          "RFE_OFFLINE_ZIP=$zip.zip" >> $env:GITHUB_ENV
+      - name: Install, update, launch, roll back and uninstall offline
+        shell: pwsh
+        run: |
+          $extracted = Join-Path $env:RFE_PACK_ROOT 'extracted offline'
+          Expand-Archive -LiteralPath $env:RFE_OFFLINE_ZIP -DestinationPath $extracted
+          .\packaging\test_windows_setup.ps1 -Bundle $extracted -Setup $env:RFE_SETUP -Location (Join-Path $env:RFE_PACK_ROOT 'Проверка установки')
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rfe-windows-${{ matrix.arch }}
+          path: ${{ env.RFE_PACK_ROOT }}/deliver/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rfe-install-log-${{ matrix.arch }}
+          path: ${{ env.RFE_PACK_ROOT }}/Проверка установки/install-log.jsonl
+          if-no-files-found: ignore

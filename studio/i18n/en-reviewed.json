@@ -557,5 +557,21 @@
   "Обмен и архив": "Exchange and archive",
   "Обновление интерфейса": "Interface updates",
   "Сбор профиля влияет на тайминг. Частоту замеров можно снизить или отключить их в настройках эксперимента.": "Profiling affects timing. Reduce the sampling frequency or disable profiling in the experiment settings.",
-  "Не удалось записать профиль прогона": "Unable to write the run profile"
+  "Не удалось записать профиль прогона": "Unable to write the run profile",
+  "Проверить обновления…": "Check for updates…",
+  "Установить офлайн…": "Install offline…",
+  "Откатить приложение…": "Roll back Studio…",
+  "Откатить приложение": "Roll back Studio",
+  "Журнал установки…": "Installation log…",
+  "Журнал установки": "Installation log",
+  "Папка распакованного офлайн-комплекта": "Extracted offline bundle folder",
+  "Папка установки Studio": "Studio installation folder",
+  "Проверка локального обновления…": "Checking local update…",
+  "Установка офлайн…": "Installing offline…",
+  "Вернуть предыдущую установленную версию?": "Switch to the previous installed version?",
+  "Проверка предыдущей версии…": "Checking the previous version…",
+  "Активная версия изменена. Перезапустите Studio.": "The active version has changed. Restart Studio.",
+  "Проверьте версию и совместимость проекта перед установкой офлайн.": "Check the version and project compatibility before installing.",
+  "Локальное обновление": "Local update",
+  "Укажите папку CCD SDK через STUDIO_CCD_SDK или поместите SDK в Data/sdk/S-100": "Set STUDIO_CCD_SDK to the SDK folder or place the SDK in Data/sdk/S-100"
 }

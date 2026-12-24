@@ -745,6 +745,10 @@ class Studio(QMainWindow):
         release = self.menuBar().addMenu("Выпуск")
         for title, action in (("Посмотреть поддержку…", self.open_compatibility),
                               ("Проверить сборку…", self.check_release),
+                              ("Проверить обновления…", self.check_release_update),
+                              ("Установить офлайн…", self.install_release),
+                              ("Откатить приложение…", self.rollback_release),
+                              ("Журнал установки…", self.release_log),
                               ("Пробный перенос…", self.trial_migration),
                               ("Готовность к вводу…", self.commission_release)):
             release.addAction(title).triggered.connect(action)
@@ -842,7 +846,67 @@ class Studio(QMainWindow):
         path = QFileDialog.getExistingDirectory(self, "Папка комплекта Windows")
         if path and not self.busy:
             self.start_job("release_verify", lambda: {key: value for key, value in verify_build(
-                path, copy_safe=True).items() if key != "files"}, "Проверка состава сборки")
+                path, copy_safe=True, check_host=False).items() if key != "files"}, "Проверка состава сборки")
+
+    def installed_location(self):
+        value = os.environ.get("STUDIO_INSTALL_ROOT")
+        if value and (Path(value) / "active.json").is_file():
+            return Path(value)
+        return None
+
+    def choose_windows_bundle(self):
+        if self.busy or os.name != "nt":
+            return None
+        return QFileDialog.getExistingDirectory(self, "Папка распакованного офлайн-комплекта")
+
+    def check_release_update(self):
+        from .releases import check_update
+
+        bundle = self.choose_windows_bundle()
+        if bundle:
+            location = self.installed_location() or Path(os.environ["LOCALAPPDATA"]) / "Programs" / "RFE Analytics Studio"
+            project = self.project.root if self.project else None
+            self.start_job("release_update_check", lambda: check_update(bundle, location, project),
+                           "Проверка локального обновления…")
+
+    def install_release(self):
+        from .releases import install
+
+        bundle = self.choose_windows_bundle()
+        if not bundle:
+            return
+        location = self.installed_location() or QFileDialog.getExistingDirectory(self, "Папка установки Studio")
+        if location:
+            project = self.project.root if self.project else None
+            self.start_job("release_install", lambda: install(bundle, location, project), "Установка офлайн…")
+
+    def rollback_release(self):
+        from .releases import rollback
+
+        location = self.installed_location()
+        if not location or self.busy:
+            return
+        if QMessageBox.question(self, "Откатить приложение", "Вернуть предыдущую установленную версию?",
+                                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes:
+            project = self.project.root if self.project else None
+            self.start_job("release_rollback", lambda: rollback(location, project), "Проверка предыдущей версии…")
+
+    def release_log(self):
+        location = self.installed_location()
+        if location is None or self.busy:
+            return
+        try:
+            with (location / "install-log.jsonl").open("rb") as stream:
+                stream.seek(0, 2)
+                offset = max(0, stream.tell() - 128 * 1024)
+                stream.seek(offset)
+                if offset:
+                    stream.readline()
+                rows = [json.loads(row) for row in stream.readlines()[-100:]]
+            self.show_json("Журнал установки", rows)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "Журнал установки", str(error))
 
     def screen_help(self):
         from .releases import VERSION
@@ -3583,6 +3647,12 @@ class Studio(QMainWindow):
             self.status.setText(f"Сохранено · {result}")
         elif job == "release_verify":
             self.show_json("Проверенная сборка", result)
+        elif job == "release_update_check":
+            if not self.closed_requested:
+                self.show_json("Локальное обновление", result,
+                               notice="Проверьте версию и совместимость проекта перед установкой офлайн.")
+        elif job in {"release_install", "release_rollback"}:
+            self.status.setText(f"{tr('Активная версия изменена. Перезапустите Studio.')} · {result}")
         else:
             self.status.setText(f"Измерение завершено · записей: {result}")
         if job == "experiment":
