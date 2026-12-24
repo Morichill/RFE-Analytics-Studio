@@ -513,6 +513,8 @@ def cycle_args(recipe, step, cycle, index=1, overrides=None):
 def run_recipe(recipe, devices, instruments, directory, cancel, events, stand=None, ask_operator=None, control=None,
                resume=None, service_monitor=None, *, invocation=None):
     recipe = recipe.normalized()
+    if recipe.parallel and getattr(instruments, "replay", None) is not None:
+        raise ValueError("Для повтора записи отключите параллельные группы в сценарии")
     bound = bind_recipe(recipe, devices, stand)
     simulation_context = getattr(instruments, "repeat_context", None)
     simulation = simulation_context() if simulation_context else None
@@ -986,8 +988,10 @@ def run_recipe(recipe, devices, instruments, directory, cancel, events, stand=No
                                     "endpoints": endpoints, "difference": difference, "status": status})
                 if state == "completed" and status in ("out_of_limit", "incomplete"):
                     state, detail = "out_of_limit", f"Контроль дрейфа · {item.reference} · {status}"
+            replay = getattr(instruments, "replay", None)
             json_line(journal, {"event": "finish", "time": timestamp(), "status": state,
                                 "detail": detail, "limit_failures": tolerance_failures,
+                                **({"replay": replay.context()} if replay is not None else {}),
                                 "elapsed_s": round(monotonic() - started, 3)})
             stream.flush()
             from .datasets import atomic_json

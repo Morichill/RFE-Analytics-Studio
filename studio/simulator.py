@@ -51,7 +51,7 @@ class Simulator:
             return {"model": MODEL_ID, "profile": profile,
                     "fault": {**asdict(self.fault), "already_called": self.fault_calls}
                     if self.fault else None,
-                    "replay": {"source": self.replay.source, "index": self.replay.index} if self.replay else None}
+                    "replay": self.replay.context() if self.replay else None}
 
     def execute(self, device, action, args, cancel, register_output=None):
         if device.transport != "demo" and (self.fault is not None or self.replay is not None):

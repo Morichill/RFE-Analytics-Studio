@@ -737,6 +737,7 @@ class Studio(QMainWindow):
         simulation = self.menuBar().addMenu("Симуляция")
         for title, action in (("Выбрать виртуальный образец…", self.choose_virtual_sample),
                               ("Внести отказ…", self.inject_fault), ("Открыть запись обмена…", self.open_replay),
+                              ("Начать запись сначала", self.rewind_replay),
                               ("Отключить отказ или повтор", self.reset_simulation_source),
                               ("Учебный сеанс…", self.tutorial)):
             simulation.addAction(title).triggered.connect(action)
@@ -1212,17 +1213,34 @@ class Studio(QMainWindow):
         self.mode.setText(f"●  {tr(title)}")
 
     def open_replay(self):
-        from .simulation_tools import Replay
+        from .exchange_replay import Replay
+        from .replay_dialog import ReplayDialog
         if not self.simulation_available():
             return
         path, _ = QFileDialog.getOpenFileName(self, "Запись обмена", "", "JSON (*.json)")
         if path:
             try:
-                self.simulation = Simulator(profile=self.simulation.profile, replay=Replay(path))
+                replay = Replay(path)
             except (OSError, ValueError, TypeError) as error:
                 QMessageBox.warning(self, "Запись обмена", str(error))
                 return
-            self.status.setText("Симуляция · запись обмена")
+            dialog = ReplayDialog(self, replay)
+            if dialog.exec():
+                replay.speed = dialog.speed.value()
+                self.simulation = Simulator(profile=self.simulation.profile, replay=replay)
+                self.preview_on_scan = False
+                self.update_simulation_mode()
+                self.status.setText(f"{tr('Повтор записанного обмена')} · {replay.path.name} · 0/{len(replay.frames)}")
+
+    def rewind_replay(self):
+        if not self.simulation_available():
+            return
+        replay = self.simulation.replay
+        if replay:
+            replay.rewind()
+            self.simulation = Simulator(profile=self.simulation.profile, replay=replay)
+            self.update_simulation_mode()
+            self.status.setText(f"{tr('Повтор записанного обмена')} · 0/{len(replay.frames)}")
 
     def tutorial(self):
         from .simulation_tools import TUTORIAL
@@ -3182,6 +3200,9 @@ class Studio(QMainWindow):
 
     def finished(self, job, result, error):
         self.busy = ""
+        if self.demo and self.simulation.replay:
+            replay = self.simulation.replay.context()
+            self.mode.setToolTip(f"{tr('Кадры записи')} · {replay['index']}/{replay['frames']}")
         if job == "experiment":
             self.telemetry_timer.stop()
             self.show_pending_telemetry(final=True)

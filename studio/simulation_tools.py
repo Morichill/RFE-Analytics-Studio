@@ -3,8 +3,9 @@ import json
 from math import isfinite, sqrt, tau
 from pathlib import Path
 
-from .datasets import atomic_json, file_digest
-from .model import ACTIONS, Result, pause
+from .datasets import atomic_json
+from .exchange_replay import Replay
+from .model import ACTIONS, pause
 from .quantities import parse_setting
 
 
@@ -115,7 +116,8 @@ class Fault:
     times: int = 1
 
     def normalized(self):
-        if self.kind not in {"e7", "gw", "owon", "s100", "rigol"} or self.mode not in {
+        if (not isinstance(self.kind, str) or not isinstance(self.mode, str)
+                or self.kind not in {"e7", "gw", "owon", "s100", "rigol"}) or self.mode not in {
             "disconnect", "overload", "timeout"
         } or (type(self.after) is not int or not 1 <= self.after <= 20_000
               or type(self.seconds) not in (int, float) or not 0 <= self.seconds <= 60
@@ -153,33 +155,6 @@ FAULT_ERRORS = {
 def fault_error(mode, detail=None):
     kind, message = FAULT_ERRORS.get(mode, (RuntimeError, "операция завершилась ошибкой"))
     return kind(detail if detail is not None else f"Искусственный отказ · {message}")
-
-
-class Replay:
-    def __init__(self, path):
-        source = Path(path)
-        if source.stat().st_size > 64 * 1024 * 1024:
-            raise ValueError("Запись обмена больше 64 МиБ")
-        data = json.loads(source.read_text(encoding="utf-8-sig"))
-        if data.get("schema") != 1 or not isinstance(data.get("frames"), list) or not data["frames"]:
-            raise ValueError("Требуется запись обмена версии 1")
-        self.frames = iter(data["frames"])
-        self.index = 0
-        self.source = file_digest(source)
-
-    def execute(self, device, action, args, cancel):
-        frame = next(self.frames, None)
-        self.index += 1
-        if frame is None or (frame.get("kind"), frame.get("action"), frame.get("args")) != (device.kind, action, args):
-            raise ValueError(f"Запись {self.index} · операция {device.kind}/{action} отличается от сохранённой")
-        delay = frame.get("seconds", 0)
-        if type(delay) not in (int, float) or not 0 <= delay <= 60:
-            raise ValueError(f"Запись {self.index} · некорректная задержка")
-        pause(cancel, delay)
-        result = Result(**frame["result"])
-        result.values.update({"Источник симуляции": "Запись обмена", "Запись обмена SHA256": self.source,
-                              "Номер кадра записи": self.index})
-        yield result
 
 
 def calibrate_reference(model, reference, source_hashes, expected_unit):

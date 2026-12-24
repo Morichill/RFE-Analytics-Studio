@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "kind": "gw",
+  "action": "measure",
+  "after": 1,
+  "mode": "timeout",
+  "seconds": 0.25,
+  "times": 1
+}

@@ -17,6 +17,7 @@ from .cli_output import EventOutput
 from .data_export import batch_export
 from .datasets import atomic_json
 from .error_details import describe_error
+from .exchange_replay import ExchangeRecorder, Replay
 from .experiment import DeviceBindingError, Recipe, bind_recipe, run_recipe
 from .gw_load import file_path as load_file_path
 from .instruments import Instruments
@@ -159,12 +160,16 @@ def parser():
         mode.add_argument("--demo", action="store_true", help="Использовать виртуальные приборы")
         sub.add_argument("--params", type=Path, help="Файл JSON с параметрами запуска")
         sub.add_argument("--sample-profile", type=Path, help="JSON виртуального образца для режима --demo")
-        sub.add_argument("--fault", type=Path, help="JSON искусственного отказа для режима --demo")
+        simulation = sub.add_mutually_exclusive_group()
+        simulation.add_argument("--fault", type=Path, help="JSON искусственного отказа для режима --demo")
+        simulation.add_argument("--replay", type=Path, help="Повтор записи обмена для режима --demo")
+        sub.add_argument("--replay-speed", type=float, default=None, help="Скорость повтора от 0 до 10, ноль без задержек")
         sub.add_argument("--set", dest="assignments", metavar="NAME=VALUE", action="append", default=[],
                          help="Переопределить значение из плана или файла --params")
         sub.add_argument("--format", choices=FORMATS, default="json")
         if command == "run":
             sub.add_argument("--output", type=Path)
+            sub.add_argument("--record-exchange", type=Path, help="Сохранить последовательный обмен в новый JSON")
             sub.add_argument("--allow-changes", action="store_true",
                              help="Разрешить действия, которые могут менять состояние приборов")
     export = commands.add_parser("export")
@@ -331,11 +336,24 @@ class Scenario:
             raise
         except ValueError as error:
             raise CliError("override_conflict", str(error)) from error
-        validate_resources(recipe)
         if args.fault and not args.demo:
             raise CliError("fault_requires_demo", "Искусственный отказ доступен только с --demo")
         if args.sample_profile and not args.demo:
             raise CliError("sample_requires_demo", "Виртуальный образец применяется только с --demo")
+        if args.replay and not args.demo:
+            raise CliError("replay_requires_demo", "Повтор записи доступен только с --demo")
+        if args.replay_speed is not None and not args.replay:
+            raise CliError("replay_speed_requires_file", "Скорость повтора применяется только с --replay")
+        record_path = getattr(args, "record_exchange", None)
+        if record_path and args.replay:
+            raise CliError("record_replay_conflict", "Выберите либо запись, либо повтор готовой записи")
+        if (args.replay or record_path) and recipe.parallel:
+            raise CliError("exchange_parallel_unsupported", "Для записи или повтора отключите параллельные группы")
+        if record_path and (record_path.exists() or record_path.is_symlink() or not record_path.parent.is_dir()):
+            raise CliError("record_path_invalid", "Для записи обмена укажите новый файл в существующей папке",
+                           path=str(record_path))
+        if not args.replay:
+            validate_resources(recipe)
         changes = changing_steps(recipe)
         is_run = args.command == "run"
         allowed = getattr(args, "allow_changes", False)
@@ -364,7 +382,11 @@ class Scenario:
                 fault = Fault.load(args.fault) if args.fault else None
             except (OSError, ValueError) as error:
                 raise CliError("fault_invalid", str(error), path=str(args.fault)) from error
-            backend = Simulator(delay_scale=0, profile=profile, fault=fault)
+            try:
+                replay = Replay(args.replay, speed=1 if args.replay_speed is None else args.replay_speed) if args.replay else None
+            except (OSError, ValueError) as error:
+                raise CliError("replay_invalid", str(error), path=str(args.replay)) from error
+            backend = Simulator(delay_scale=0, profile=profile, fault=fault, replay=replay)
             self.devices, _ = backend.discover(())
         elif args.stand:
             try:
@@ -389,12 +411,15 @@ class Scenario:
                 raise CliError("binding_invalid", str(error)) from error
         if directory is not None:
             check_output(directory, recipe)
+        if record_path:
+            backend = ExchangeRecorder(backend, record_path)
         pause(self.cancel)
         self.invocation = {
             "schema": 1, "source": str(args.recipe.resolve()), "mode": self.mode,
             "project": str(project.root) if project else None, "stand": args.stand,
             "stand_id": stand.id if stand else None, "allow_changes": allowed,
             "overrides": overrides, "override_sources": origins,
+            "record_exchange": str(record_path.absolute()) if record_path else None,
         }
         summary = {
             "recipe": recipe.name, "repeats": recipe.repeats, "steps": len(recipe.steps), "mode": self.mode,
@@ -436,6 +461,20 @@ class Scenario:
                    "signal": self.interruption}
         if self.failure:
             outcome["technical"] = self.failure
+        if replay := getattr(backend, "replay", None):
+            outcome["replay"] = replay.context()
+        if isinstance(backend, ExchangeRecorder):
+            try:
+                saved = backend.save()
+                outcome["exchange_recording"] = str(saved.absolute()) if saved else None
+                if backend.problem:
+                    outcome["exchange_recording_error"] = backend.problem
+            except OSError as error:
+                outcome["exchange_recording_error"] = str(error)
+            if "exchange_recording_error" in outcome and state == "completed":
+                state = "failed"
+                outcome["code"] = "exchange_recording_failed"
+                outcome["detail"] = outcome["exchange_recording_error"]
         return "finish", state, outcome
 
 
@@ -458,7 +497,7 @@ def scenario_command(args, emit):
                   "diagnostics": [diagnostic(code, str(error), **context)],
                   "technical_code": details.code, "archive": str(session.archive) if session.archive else None}
     if "diagnostics" not in result and status in {"failed", "out_of_limit", "cancelled"}:
-        result["diagnostics"] = [diagnostic(OUTCOME_CODES[status], result["detail"])]
+        result["diagnostics"] = [diagnostic(result.get("code", OUTCOME_CODES[status]), result["detail"])]
     result["inventory"] = [device_info(device) for device in session.devices or ()]
     result["inventory_notes"] = session.inventory_notes
     result["unavailable_devices"] = session.unavailable_devices

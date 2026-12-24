@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "name": "Проверка обмена",
+  "repeats": 1,
+  "steps": [
+    {"kind": "gw", "action": "measure", "args": {}},
+    {"kind": "rigol", "action": "measure", "args": {"channel": 1}}
+  ]
+}
