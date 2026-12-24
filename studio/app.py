@@ -82,6 +82,9 @@ STYLE = """
 QWidget { color: #e7eef8; font-size: 13px; font-family: "Segoe UI"; }
 QMainWindow, QStackedWidget, QDialog, QScrollArea, QWidget#workspacePage { background: #101721; }
 QWidget#sidebar { background: #141d2a; border-right: 1px solid #253448; }
+QWidget#navigationList, QWidget#footerControls, QScrollArea#navigationScroll, QScrollArea#footerScroll {
+    background: #141d2a;
+}
 QFrame#card, QFrame#readout, QFrame#summary {
     background: #172230; border: 1px solid #2a3a50; border-radius: 12px;
 }
@@ -90,6 +93,9 @@ QFrame#summary { background: #182b36; border-color: #30515b; }
 QFrame#footer { background: #141d2a; border-top: 1px solid #253448; }
 QLabel#brand { font-size: 21px; font-weight: 750; color: #f3f8ff; }
 QLabel#brandDetail { color: #6bd8bc; font-size: 11px; font-weight: 700; }
+QLabel#navGroup { color: #a9bbcf; font-size: 12px; font-weight: 700; padding-top: 8px; }
+QLabel#navLocation { color: #f3f8ff; font-size: 15px; font-weight: 650; }
+QFrame#workspaceBar { background: #141d2a; border-bottom: 1px solid #253448; }
 QLabel#pageTitle { font-size: 30px; font-weight: 750; color: #f3f8ff; }
 QLabel#sectionTitle { font-size: 15px; font-weight: 650; color: #eaf3ff; }
 QLabel#secondary { color: #a9bbcf; }
@@ -98,12 +104,12 @@ QLabel#connection { font-size: 12px; color: #a9bbcf; }
 QLabel#mode { color: #79e1c4; font-weight: 700; }
 QLabel#measurement { font-size: 32px; font-family: Consolas; font-weight: 650; }
 QLabel#benchValue { font-size: 16px; font-family: Consolas; font-weight: 650; }
-QPushButton, QComboBox, QLineEdit, QSpinBox {
+QPushButton, QComboBox, QLineEdit, QSpinBox, QDoubleSpinBox {
     padding: 6px 10px; min-height: 20px; border-radius: 6px;
     background: #1d2b3c; border: 1px solid #354960; color: #e7eef8;
 }
-QComboBox, QLineEdit, QSpinBox { background: #121b28; }
-QLineEdit:focus, QComboBox:focus, QSpinBox:focus { border-color: #51cbae; }
+QComboBox, QLineEdit, QSpinBox, QDoubleSpinBox { background: #121b28; }
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus { border-color: #51cbae; }
 QPushButton:hover { background: #283d52; border-color: #546f89; }
 QPushButton:pressed { background: #111c28; }
 QPushButton#primary {
@@ -123,6 +129,12 @@ QPushButton#navigation {
 }
 QPushButton#navigation:hover { background: #1e2d3e; }
 QPushButton#navigation:checked { color: #8ae8cd; background: #213940; border-color: #365761; }
+QMenuBar, QMenu { background: #141d2a; color: #e7eef8; }
+QMenuBar::item:selected, QMenu::item:selected { background: #263a4d; color: #f3f8ff; }
+QScrollBar:vertical { width: 10px; background: #141d2a; }
+QScrollBar:horizontal { height: 10px; background: #141d2a; }
+QScrollBar::handle { background: #52647a; border-radius: 4px; min-height: 22px; min-width: 22px; }
+QScrollBar::add-line, QScrollBar::sub-line { width: 0px; height: 0px; }
 QComboBox QAbstractItemView { background: #172230; color: #e7eef8; selection-background-color: #2a4b59; }
 QPlainTextEdit, QTableWidget {
     background: #101721; border: 1px solid #2a3a50; border-radius: 8px; gridline-color: #2a3a50;
@@ -294,26 +306,63 @@ class Studio(QMainWindow):
         arrangement = QHBoxLayout(root)
         arrangement.setContentsMargins(0, 0, 0, 0)
         arrangement.setSpacing(0)
-        sidebar = QWidget()
-        sidebar.setObjectName("sidebar")
+        self.sidebar_rail = QWidget()
+        self.sidebar_rail.setObjectName("sidebar")
         self.screen_layout = None
+        rail = QVBoxLayout(self.sidebar_rail)
+        rail.setContentsMargins(0, 0, 0, 0)
+        rail.setSpacing(0)
+        rail_header = QVBoxLayout()
+        rail_header.setContentsMargins(13, 14, 13, 4)
+        rail_header.setSpacing(7)
+        rail.addLayout(rail_header)
+        sidebar = QWidget()
+        sidebar.setObjectName("navigationList")
         side = QVBoxLayout(sidebar)
-        side.setContentsMargins(14, 24, 14, 16)
-        side.setSpacing(7)
+        side.setContentsMargins(13, 2, 10, 4)
+        side.setSpacing(5)
         self.mascot = label("")
         self.mascot.setAccessibleName("Грач с осциллографом")
-        side.addWidget(self.mascot, alignment=Qt.AlignmentFlag.AlignLeft)
-        side.addWidget(label("RFE Analytics", "brand"))
-        side.addWidget(label("STUDIO", "brandDetail"))
-        side.addSpacing(15)
+        identity = QHBoxLayout()
+        identity.addWidget(self.mascot)
+        brand = QVBoxLayout()
+        brand.setSpacing(0)
+        brand.addWidget(label("RFE Analytics", "brand"))
+        brand.addWidget(label("STUDIO", "brandDetail"))
+        identity.addLayout(brand, 1)
+        rail_header.addLayout(identity)
+        self.nav_filter = QLineEdit()
+        self.nav_filter.setPlaceholderText("Раздел, модель, адрес")
+        self.nav_filter.setAccessibleName(tr("Найти раздел или прибор"))
+        self.nav_filter.setClearButtonEnabled(True)
+        rail_header.addWidget(self.nav_filter)
+        self.nav_empty = label("Разделы не найдены", "secondary")
+        self.nav_empty.setWordWrap(True)
+        self.nav_empty.hide()
+        side.addWidget(self.nav_empty)
+        self.nav_groups = {}
+        self.nav_history = []
+        self.nav_position = -1
+        self.nav_titles = {}
+        self.nav_sections = {}
         self.pages = QStackedWidget()
         for key, title in (("bench", "Рабочий стол"), ("devices", "Подключения"),
                            ("recipe", "Эксперимент"), ("results", "Результаты"),
                            *((kind, NAMES[kind]) for kind in SUBTITLES)):
+            if key in {"bench", "e7", "dmm"}:
+                group = {"bench": "Рабочая область", "e7": "Приборы стенда", "dmm": "Профили SCPI"}[key]
+                heading = label(group, "navGroup")
+                side.addWidget(heading)
+                self.nav_groups[group] = heading, []
             nav = button(title, "navigation")
+            nav.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+            nav.setToolTip(title)
             nav.setCheckable(True)
             nav.clicked.connect(lambda checked=False, page=key: self.switch_page(page))
             self.navigation[key] = nav
+            self.nav_titles[key] = nav.text()
+            self.nav_sections[key] = group
+            self.nav_groups[group][1].append(key)
             side.addWidget(nav)
             if key == "bench":
                 self.bench = page = Workbench(self.state_path / "workbench.json")
@@ -358,24 +407,51 @@ class Studio(QMainWindow):
             page.setObjectName("workspacePage")
             self.pages.addWidget(scroll(page))
         side.addStretch()
+        self.sidebar_scroll = scroll(sidebar)
+        self.sidebar_scroll.setObjectName("navigationScroll")
+        self.sidebar_scroll.setAccessibleName(tr(FOCUS_GROUPS[0]))
+        self.sidebar_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        rail.addWidget(self.sidebar_scroll, 1)
+        rail_footer = QVBoxLayout()
+        rail_footer.setContentsMargins(13, 6, 13, 12)
+        rail_footer.setSpacing(4)
+        rail.addLayout(rail_footer)
         self.stand_button = button(self.active_stand.name, "navigation")
+        self.stand_button.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.stand_button.setToolTip("Выбрать лабораторный стенд и назначить роли приборов")
         self.stand_button.clicked.connect(self.open_stands)
-        side.addWidget(self.stand_button)
+        rail_footer.addWidget(self.stand_button)
         self.mode = label("", "mode")
-        side.addWidget(self.mode)
+        rail_footer.addWidget(self.mode)
         self.toggle = button("Демо-режим" if not self.demo else "Реальные приборы")
         self.toggle.clicked.connect(self.toggle_demo)
-        side.addWidget(self.toggle)
-        self.sidebar_scroll = scroll(sidebar)
-        self.sidebar_scroll.setAccessibleName(tr(FOCUS_GROUPS[0]))
-        arrangement.addWidget(self.sidebar_scroll)
+        rail_footer.addWidget(self.toggle)
+        arrangement.addWidget(self.sidebar_rail)
         self.navigation_keys = NavigationKeys(list(self.navigation.values()))
+        self.nav_filter.textChanged.connect(self.filter_navigation)
+        self.nav_filter.returnPressed.connect(self.open_filtered_page)
         self.pages.setAccessibleName(tr(FOCUS_GROUPS[1]))
         workspace = QVBoxLayout()
         workspace.setContentsMargins(0, 0, 0, 0)
         workspace.setSpacing(0)
         arrangement.addLayout(workspace, 1)
+        workspace_bar = frame("workspaceBar")
+        bar = QHBoxLayout(workspace_bar)
+        bar.setContentsMargins(18, 7, 18, 7)
+        self.nav_back = button("‹")
+        self.nav_forward = button("›")
+        for control, name, delta in ((self.nav_back, "Назад", -1), (self.nav_forward, "Вперёд", 1)):
+            control.setAccessibleName(tr(name))
+            control.setToolTip(name)
+            control.setEnabled(False)
+            control.clicked.connect(lambda checked=False, move=delta: self.move_navigation(move))
+            bar.addWidget(control)
+        self.nav_location = label("Рабочий стол", "navLocation")
+        bar.addWidget(self.nav_location, 1)
+        commands = button("Поиск команд…")
+        commands.clicked.connect(self.show_commands)
+        bar.addWidget(commands)
+        workspace.addWidget(workspace_bar)
         workspace.addWidget(self.pages, 1)
         footer = frame("footer")
         footer_row = QHBoxLayout(footer)
@@ -385,6 +461,7 @@ class Studio(QMainWindow):
         self.status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         footer_row.addWidget(self.status)
         controls = QWidget()
+        controls.setObjectName("footerControls")
         controls_row = QHBoxLayout(controls)
         controls_row.setContentsMargins(0, 0, 0, 0)
         self.stop = button("Остановить", "stop")
@@ -403,6 +480,7 @@ class Studio(QMainWindow):
         controls_row.addWidget(self.power_stop_button)
         controls_row.addWidget(self.stop)
         self.footer_scroll = scroll(controls)
+        self.footer_scroll.setObjectName("footerScroll")
         self.footer_scroll.setAccessibleName(tr(FOCUS_GROUPS[2]))
         self.footer_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         footer_row.addWidget(self.footer_scroll, 3)
@@ -437,7 +515,7 @@ class Studio(QMainWindow):
 
     def fit_screen(self, available):
         self.setMinimumSize(min(560, available.width()), min(440, available.height()))
-        self.sidebar_scroll.setFixedWidth(self.view_scale.sidebar_width(available.width()))
+        self.sidebar_rail.setFixedWidth(self.view_scale.sidebar_width(available.width()))
         if not (self.isFullScreen() or self.isMaximized()):
             frame = self.frameGeometry().size() - self.size()
             self.resize(min(self.width(), available.width() - max(0, frame.width())),
@@ -1728,7 +1806,7 @@ class Studio(QMainWindow):
             dialog.chosen.trigger()
 
     def cycle_focus(self, direction):
-        groups = (self.sidebar_scroll.widget(), self.pages.currentWidget().widget(),
+        groups = (self.sidebar_rail, self.pages.currentWidget().widget(),
                   self.footer_scroll.widget())
         focused = QApplication.focusWidget()
         index = next((index for index, area in enumerate(groups) if focused and area.isAncestorOf(focused)),
@@ -1736,7 +1814,8 @@ class Studio(QMainWindow):
         for _ in groups:
             index = (index + direction) % len(groups)
             if index == 0:
-                list(self.navigation.values())[self.pages.currentIndex()].setFocus()
+                active = list(self.navigation.values())[self.pages.currentIndex()]
+                (self.nav_filter if active.isHidden() else active).setFocus()
                 return
             if focus_first(groups[index]):
                 return
@@ -1748,7 +1827,7 @@ class Studio(QMainWindow):
     def apply_view_style(self):
         scale = self.current_view().ui_scale
         self.view_scale = ViewScale(scale)
-        edge = self.view_scale.pixels(69)
+        edge = self.view_scale.pixels(42)
         self.mascot.setPixmap(QPixmap(str(MASCOT)).scaled(edge, edge, Qt.AspectRatioMode.KeepAspectRatio,
                                                         Qt.TransformationMode.SmoothTransformation))
         self.scale_action.setText(f"{tr('Масштаб…')}  {scale}%")
@@ -1765,7 +1844,7 @@ class Studio(QMainWindow):
             controls.sizeHint().height() + self.style().pixelMetric(self.style().PixelMetric.PM_ScrollBarExtent))
         screen = self.screen()
         if screen is not None:
-            self.sidebar_scroll.setFixedWidth(self.view_scale.sidebar_width(screen.availableGeometry().width()))
+            self.sidebar_rail.setFixedWidth(self.view_scale.sidebar_width(screen.availableGeometry().width()))
 
     def change_scale(self):
         scale, accepted = QInputDialog.getInt(self, "Масштаб интерфейса", "Процент",
@@ -1792,7 +1871,50 @@ class Studio(QMainWindow):
             if names[chosen] != language():
                 QMessageBox.information(self, "Язык интерфейса", "Язык изменится при следующем запуске Studio.")
 
-    def switch_page(self, name, focus=False):
+    def filter_navigation(self, text):
+        words = text.casefold().split()
+        matches = False
+        for heading, pages in self.nav_groups.values():
+            any_visible = False
+            for key in pages:
+                identities = " ".join(device.label for device in self.devices if device.kind == key)
+                haystack = " ".join((key, self.nav_titles[key], identities)).casefold()
+                visible = all(word in haystack for word in words)
+                self.navigation[key].setVisible(visible)
+                any_visible |= visible
+            heading.setVisible(any_visible)
+            matches |= any_visible
+        self.nav_empty.setVisible(not matches)
+
+    def open_filtered_page(self):
+        if self.nav_filter.text().strip():
+            match = next((key for key, nav in self.navigation.items() if not nav.isHidden()), None)
+            if match:
+                panel = self.panels.get(match)
+                if panel:
+                    words = self.nav_filter.text().casefold().split()
+                    prefix = f"{match} {self.nav_titles[match]}"
+                    devices = [device for device in panel.devices
+                               if all(word in f"{prefix} {device.label}".casefold() for word in words)]
+                    if len(devices) == 1:
+                        panel.target.setCurrentIndex(panel.target.findData(devices[0].address))
+                self.switch_page(match, focus=True)
+
+    def move_navigation(self, delta):
+        position = self.nav_position + delta
+        if 0 <= position < len(self.nav_history):
+            self.nav_position = position
+            self.switch_page(self.nav_history[position], focus=True, remember=False)
+
+    def switch_page(self, name, focus=False, *, remember=True):
+        if self.nav_filter.text() and self.navigation[name].isHidden():
+            self.nav_filter.clear()
+        if remember and (self.nav_position == -1 or self.nav_history[self.nav_position] != name):
+            self.nav_history = [*self.nav_history[:self.nav_position + 1], name][-40:]
+            self.nav_position = len(self.nav_history) - 1
+        self.nav_back.setEnabled(self.nav_position > 0)
+        self.nav_forward.setEnabled(self.nav_position < len(self.nav_history) - 1)
+        self.nav_location.setText(f"{tr(self.nav_sections[name])}  /  {self.nav_titles[name]}")
         for key, nav in self.navigation.items():
             nav.setChecked(key == name)
         self.pages.setCurrentIndex(list(self.navigation).index(name))
@@ -1807,6 +1929,7 @@ class Studio(QMainWindow):
 
     def update_devices(self, devices, inventory=None):
         self.devices = devices
+        self.filter_navigation(self.nav_filter.text())
         self.inventory = inventory
         usb = inventory.usb if inventory else []
         self.bench.set_devices(devices, self.demo, usb)

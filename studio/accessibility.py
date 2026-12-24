@@ -133,11 +133,14 @@ class NavigationKeys(QObject):
 
     def eventFilter(self, widget, event):
         if event.type() == QEvent.Type.KeyPress and event.modifiers() == Qt.KeyboardModifier.NoModifier:
-            index = self.buttons.index(widget)
+            visible = [button for button in self.buttons if button.isVisible() and button.isEnabled()]
+            if widget not in visible:
+                return super().eventFilter(widget, event)
+            index = visible.index(widget)
             targets = {Qt.Key.Key_Up: index - 1, Qt.Key.Key_Down: index + 1,
-                       Qt.Key.Key_Home: 0, Qt.Key.Key_End: len(self.buttons) - 1}
+                       Qt.Key.Key_Home: 0, Qt.Key.Key_End: len(visible) - 1}
             if event.key() in targets:
-                self.buttons[targets[event.key()] % len(self.buttons)].setFocus()
+                visible[targets[event.key()] % len(visible)].setFocus()
                 return True
         return super().eventFilter(widget, event)
 
