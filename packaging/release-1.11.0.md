@@ -8,6 +8,6 @@
 
 **Windows x64 или ARM64.** Выберите соответствующий `Setup.exe` для установки с ярлыками. Для переносного запуска скачайте `Offline.zip`, распакуйте и откройте `Start Portable.cmd`.
 
-**Linux x64 или ARM64.** Распакуйте соответствующий `.tar.gz` и из его каталога выполните `PYTHON=python3.12 ./packaging/install-linux.sh`. Нужны Python 3.12 с `venv` и системные библиотеки Qt. В Ubuntu 24.04 это пакеты `python3.12-venv libegl1 libgl1 libxkbcommon-x11-0 libxcb-cursor0`. Колёса Python входят в архив.
+**Linux x64 или ARM64.** Распакуйте соответствующий `.tar.gz` и из его каталога выполните `PYTHON=python3.12 ./packaging/install-linux.sh`. Нужны Python 3.12 с `venv` и системные библиотеки Qt. Список пакетов Ubuntu 24.04 для X11 приведён в [README](https://github.com/Morichill/RFE-Analytics-Studio/blob/v1.11.0/README.md#установка-1110). Колёса Python входят в архив.
 
 Для первого опыта включите «Демо-режим» на рабочем столе, откройте «Демо-эксперимент» или выберите «Справка → Гид по программе». Контрольные суммы файлов приведены в `SHA256SUMS.txt`.

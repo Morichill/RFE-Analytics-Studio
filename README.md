@@ -17,7 +17,14 @@
 
 **Windows.** Запустите мастер Setup. Он устанавливает Studio для текущего пользователя, добавляет запись в меню «Пуск» и предлагает создать ярлык на рабочем столе. Windows-комплект содержит Python и зависимости. ZIP с суффиксом `Offline.zip` также поддерживает переносной запуск. Экспорт Parquet на Windows ARM64 требует отдельной сборки PyArrow.
 
-**Linux.** Распакуйте архив своей архитектуры, откройте его каталог и выполните `PYTHON=python3.12 ./packaging/install-linux.sh`. Нужны системный Python 3.12 с поддержкой `venv` и библиотеки Qt для графического сеанса. В Ubuntu 24.04 установите `python3.12-venv libegl1 libgl1 libxkbcommon-x11-0 libxcb-cursor0`. Установщик использует колёса из архива, создаёт окружение в `~/.local/share/rfe-analytics-studio` и добавляет ярлыки. Для проверки архива сравните его SHA‑256 с `SHA256SUMS.txt` из релиза.
+**Linux.** Распакуйте архив своей архитектуры, откройте его каталог и выполните `PYTHON=python3.12 ./packaging/install-linux.sh`. Нужны системный Python 3.12 с поддержкой `venv` и библиотеки Qt для графического сеанса. Установщик использует колёса из архива, создаёт окружение в `~/.local/share/rfe-analytics-studio` и добавляет ярлыки. Для проверки архива сравните его SHA‑256 с `SHA256SUMS.txt` из релиза.
+
+Пакеты для Ubuntu 24.04 с X11 можно установить одной командой.
+
+```sh
+sudo apt install python3.12-venv libegl1 libgl1 libx11-xcb1 libxkbcommon-x11-0 \
+  libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-xkb1
+```
 
 Доступны 64-разрядные архитектуры. Графический стек Qt/PySide6 не предоставляет колёс для 32-разрядных x86 и ARM. Linux ARM64 требует glibc 2.39+, Linux x86_64 — glibc 2.28+ при использовании колёс PySide6 6.8.3. Физический S-100 требует совместимый Windows SDK. [Платформы Qt for Python](https://wiki.qt.io/Qt_for_Python) · [Колёса Qt для Windows ARM64](https://pypi.org/project/PySide6-Essentials/6.10.3/#files)
 

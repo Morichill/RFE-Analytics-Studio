@@ -113,7 +113,10 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install system Qt dependencies
-        run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1 libxkbcommon-x11-0 libxcb-cursor0 xvfb xauth
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libegl1 libgl1 libx11-xcb1 libxkbcommon-x11-0 libxcb-cursor0 \
+            libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-xkb1 xvfb xauth
       - name: Build the architecture-specific offline archive
         run: |
           version=$(python -c 'from studio.releases import VERSION; print(VERSION)')
@@ -140,6 +143,7 @@ jobs:
           test -x "$HOME/Desktop/rfe-analytics-studio.desktop"
           "$app/.venv/bin/python" "$app/Run Studio.pyw" run "$app/examples/demo-1000.json" --demo --output "$RUNNER_TEMP/runs" --format json
           cd "$app"
+          ldd .venv/lib/python3.12/site-packages/PySide6/Qt/plugins/platforms/libqxcb.so
           xvfb-run -a .venv/bin/python -B -c "import runpy, sys; runpy.run_path(sys.argv[1], run_name='__main__')" \
             "$GITHUB_WORKSPACE/packaging/smoke_installed.py" '${{ matrix.arch }}'
       - uses: actions/upload-artifact@v4
