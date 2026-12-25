@@ -5,6 +5,9 @@ from PySide6.QtCore import QAbstractTableModel, QDate, QModelIndex, Qt
 from PySide6.QtWidgets import QDateEdit, QHBoxLayout, QLabel, QTableView, QTableWidgetItem, QVBoxLayout, QWidget
 
 from .lab_history import CHECK_LABELS, export_check_history, sample_pass_counts
+from .lab_history_export import (
+    OUTSIDE_COLOR, SAMPLE_HEADERS, draw_metric, export_history_pdf, export_samples_xlsx, limit_curve, trend_groups,
+)
 from .localization import tr
 from .localized_widgets import (
     QCheckBox, QComboBox, QDialog, QFileDialog, QInputDialog, QMessageBox, PlotWidget, QTabWidget, QTableWidget,
@@ -14,7 +17,6 @@ from .widgets import button
 
 RMSE_COLOR = "#6ce2c0"
 MAX_COLOR = "#ffbd73"
-OUTSIDE_COLOR = "#ff6e7c"
 
 
 class CheckHistoryModel(QAbstractTableModel):
@@ -110,8 +112,8 @@ class CheckHistoryDialog(QDialog):
         legend.setColumnCount(2)
         self.rmse_curve = self.plot.plot(name="RMSE", pen=RMSE_COLOR, connect="finite")
         self.max_curve = self.plot.plot(name=tr("Макс. |Δ|"), pen=MAX_COLOR, connect="finite")
-        self.rmse_limit_curve = self.add_limit_curve("Допуск RMSE", RMSE_COLOR)
-        self.max_limit_curve = self.add_limit_curve("Допуск макс. |Δ|", MAX_COLOR)
+        self.rmse_limit_curve = limit_curve(self.plot, "Допуск RMSE", RMSE_COLOR)
+        self.max_limit_curve = limit_curve(self.plot, "Допуск макс. |Δ|", MAX_COLOR)
         legend.addItem(pg.ScatterPlotItem(symbol="t", size=9, brush=OUTSIDE_COLOR), tr("Превышение допуска"))
         layout.addWidget(self.plot, 3)
         self.model = CheckHistoryModel(self)
@@ -135,7 +137,7 @@ class CheckHistoryDialog(QDialog):
         self.sample_table = QTableWidget(0, 5)
         self.sample_table.setAccessibleName(tr("Доля прошедших по образцам"))
         self.sample_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.sample_table.setHorizontalHeaderLabels(("Образец", "В допуске", "Вне допуска", "Без оценки", "Доля прошедших"))
+        self.sample_table.setHorizontalHeaderLabels(SAMPLE_HEADERS)
         self.sample_table.setColumnWidth(0, 220)
         self.sample_table.setColumnWidth(4, 150)
         self.sample_table.setAlternatingRowColors(True)
@@ -152,6 +154,12 @@ class CheckHistoryDialog(QDialog):
         self.export_button = button("Экспорт сводки в CSV…")
         self.export_button.clicked.connect(self.export)
         actions.addWidget(self.export_button)
+        self.xlsx_button = button("Сводка по образцам в Excel…")
+        self.xlsx_button.clicked.connect(self.export_xlsx)
+        actions.addWidget(self.xlsx_button)
+        self.pdf_button = button("Графики в PDF…")
+        self.pdf_button.clicked.connect(self.export_pdf)
+        actions.addWidget(self.pdf_button)
         close = button("Закрыть")
         close.clicked.connect(self.accept)
         actions.addWidget(close)
@@ -167,11 +175,6 @@ class CheckHistoryDialog(QDialog):
         self.rmse_curve.sigPointsClicked.connect(self.open_point)
         self.max_curve.sigPointsClicked.connect(self.open_point)
         self.refresh()
-
-    def add_limit_curve(self, caption, color):
-        return self.plot.plot(name=tr(caption), pen=pg.mkPen(color, width=1.5, style=Qt.PenStyle.DashLine),
-                              connect="finite", stepMode="right", symbol="o", symbolSize=4,
-                              symbolPen=color, symbolBrush=None)
 
     def update_open_button(self):
         self.open_button.setEnabled(self.tabs.currentIndex() == 0 and self.table.currentIndex().isValid())
@@ -192,12 +195,15 @@ class CheckHistoryDialog(QDialog):
                          and (sample is None or row.run.sample.strip() == sample)
                          and (not use_period or since <= row.started.date() <= until))
         outside = sum(row.status == "out_of_tolerance" for row in filtered)
+        self.base_rows = filtered
         self.update_pass_rates(filtered)
         if self.only_outside.isChecked():
             filtered = tuple(row for row in filtered if row.status == "out_of_tolerance")
         self.model.replace(filtered)
         self.open_button.setEnabled(False)
         self.export_button.setEnabled(bool(filtered))
+        self.xlsx_button.setEnabled(bool(self.base_rows))
+        self.pdf_button.setEnabled(bool(trend_groups(filtered)))
         message = (tr("Дата начала позже даты окончания") if invalid_period else
                    tr("Показано проверок: {0} · вне допуска: {1}").format(len(filtered), outside))
         self.summary.setText(message)
@@ -214,28 +220,11 @@ class CheckHistoryDialog(QDialog):
             return
         self.chart_note.hide()
         samples = [row for row in filtered if row.digest in revisions]
-        x = [row.started.timestamp() for row in samples]
-        paths = [row.run.directory for row in samples]
         for curve, limit_curve, field, limit_field, color in (
             (self.rmse_curve, self.rmse_limit_curve, "rmse", "rmse_limit", RMSE_COLOR),
             (self.max_curve, self.max_limit_curve, "max_abs", "max_abs_limit", MAX_COLOR),
         ):
-            y = [getattr(row, field) for row in samples]
-            limits = [getattr(row, limit_field) for row in samples]
-            exceeded = [value is not None and limit is not None and value > limit
-                        for value, limit in zip(y, limits, strict=True)]
-            normal_size = 6 if len(samples) <= 150 else 4
-            curve.setData(x, [value if value is not None else float("nan") for value in y],
-                          data=paths, symbol=["t" if over else "o" for over in exceeded],
-                          symbolBrush=[OUTSIDE_COLOR if over else color for over in exceeded],
-                          symbolSize=[normal_size + 3 if over else normal_size for over in exceeded])
-            if all(value is None for value in limits):
-                limit_curve.clear()
-            elif len(x) == 1:
-                # Extend a single observed limit so it is visible as a line.
-                limit_curve.setData([x[0] - 1, x[0] + 1], [limits[0], limits[0]], symbol=None)
-            else:
-                limit_curve.setData(x, [value if value is not None else float("nan") for value in limits], symbol="o")
+            draw_metric(curve, limit_curve, samples, field, limit_field, color)
         self.plot.enableAutoRange()
 
     def update_pass_rates(self, rows):
@@ -273,5 +262,28 @@ class CheckHistoryDialog(QDialog):
         if target:
             try:
                 export_check_history(Path(target), self.model.rows, self.rows)
+            except (OSError, ValueError) as error:
+                QMessageBox.warning(self, self.windowTitle(), tr(str(error)))
+
+    def export_filters(self):
+        period = f"{self.since.text()} — {self.until.text()}" if self.period.isChecked() else tr("Весь период")
+        return ((tr("Шаблон анализа"), self.templates.currentText()), (tr("Образец"), self.samples.currentText()),
+                (tr("За период"), period),
+                (tr("Только вне допуска"), tr("Да") if self.only_outside.isChecked() else tr("Нет")))
+
+    def export_xlsx(self):
+        target, _ = QFileDialog.getSaveFileName(self, "Сводка по образцам в Excel", "analysis-samples.xlsx",
+                                                 "Excel (*.xlsx)")
+        if target:
+            try:
+                export_samples_xlsx(Path(target), self.base_rows, self.model.rows, self.export_filters(), self.rows)
+            except (OSError, ValueError, ImportError) as error:
+                QMessageBox.warning(self, self.windowTitle(), tr(str(error)))
+
+    def export_pdf(self):
+        target, _ = QFileDialog.getSaveFileName(self, "Графики в PDF", "analysis-trends.pdf", "PDF (*.pdf)")
+        if target:
+            try:
+                export_history_pdf(Path(target), self.model.rows, self.export_filters(), self.rows)
             except (OSError, ValueError) as error:
                 QMessageBox.warning(self, self.windowTitle(), tr(str(error)))

@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from io import StringIO
 import json
 import os
+import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -34,6 +35,7 @@ from studio.lab_history_dialog import CheckHistoryDialog
 from studio.lab_run import ANALYSIS_CHECK_FILE, ANALYSIS_TEMPLATE_FILE
 from studio.lab_templates import BatchTemplate, save_batch_template
 from studio.localized_widgets import QFileDialog, QMessageBox
+from studio.localization import tr
 from studio.planning import RunMetadata
 from studio.projects import prepare_project
 from studio.results import Run, Series, describe_run, index_run, read_series
@@ -590,6 +592,9 @@ class AnalysisWorkbenchTests(unittest.TestCase):
                             export_check_history(passed_dir / "results.csv", dialog.model.rows, dialog.rows)
                         with patch.object(QFileDialog, "getSaveFileName", return_value=(str(root / "history.csv"), "")):
                             dialog.export()
+                        for filename, export in (("samples.xlsx", dialog.export_xlsx), ("trends.pdf", dialog.export_pdf)):
+                            with patch.object(QFileDialog, "getSaveFileName", return_value=(str(root / filename), "")):
+                                export()
                         dialog.table.activated.emit(dialog.model.index(0, 1))
                         self.assertEqual(dialog.target_run, failed_dir)
                     except Exception as error:
@@ -613,6 +618,21 @@ class AnalysisWorkbenchTests(unittest.TestCase):
                 self.assertEqual(entry["sample"], "B")
                 self.assertEqual(float(entry["rmse"]), stored["metrics"]["rmse"])
                 self.assertEqual(float(entry["max_abs"]), stored["metrics"]["max_abs"])
+                from openpyxl import load_workbook
+
+                with (root / "samples.xlsx").open("rb") as stream:
+                    workbook = load_workbook(stream)
+                    self.assertEqual(list(workbook["By sample"].values)[1], ("B", 0, 1, 0, 0))
+                    self.assertEqual(workbook["By sample"]["E2"].number_format, "0.0%")
+                    exported_runs = list(workbook["Runs"].values)
+                    self.assertEqual(len(exported_runs), 2)
+                    self.assertEqual(exported_runs[1][1:3], (failed_dir.name, "B"))
+                    self.assertIn(("Out of tolerance only", tr("Да")), list(workbook["History filters"].values))
+                    workbook.close()
+                pdf = (root / "trends.pdf").read_bytes()
+                self.assertTrue(pdf.startswith(b"%PDF-"))
+                self.assertEqual(len(re.findall(rb"/Type /Page\b", pdf)), 1)
+                self.assertGreater(len(pdf), 3000)
 
                 def wait_selected(directory):
                     deadline = monotonic() + 15

@@ -151,6 +151,8 @@ Combine sample and date filters with the tolerance filter. Both dates are inclus
 
 Dashed lines show the archived tolerances. Red triangles mark measurements that exceed the corresponding limit. The By sample tab divides within-tolerance checks by all checks with a verdict for the selected template and period.
 
+Sample summary to Excel saves the pass rates, the filtered run list and the filter settings. Charts to PDF creates one page per template revision with data and uses the same filters as the run list.
+
 ## Command line
 
 Use `validate` to check a recipe and `run` to execute it. Add `--demo` for the simulator or use `--stand` to select an instrument bench. Live operations that can change instrument state require `--allow-changes`. You can pass commands to `Start Portable.cmd`, for example `Start Portable.cmd validate examples/demo-1000.json --demo`.
