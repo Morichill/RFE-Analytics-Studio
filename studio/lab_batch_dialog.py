@@ -5,7 +5,10 @@ import pyqtgraph as pg
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QHBoxLayout, QListWidget, QTableWidgetItem, QVBoxLayout
 
-from .lab_analysis import COMPARISON_FIELDS, MAX_BATCH_RUNS, Analysis, CurveDeviation, compare_to_reference, export_batch
+from .lab_analysis import (
+    COMPARISON_FIELDS, MAX_BATCH_RUNS, TOLERANCE_LABELS, Analysis, ComparisonLimits, CurveDeviation,
+    compare_to_reference, export_batch,
+)
 from .localization import tr
 from .localized_widgets import (
     QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QLabel, QLineEdit, QMessageBox, PlotWidget, QTableWidget,
@@ -85,6 +88,8 @@ class BatchResultsDialog(QDialog):
         self.resize(980, 670)
         self.result = result
         self.comparison = None
+        self.comparison_metrics = ()
+        self.limits = ComparisonLimits()
         layout = QVBoxLayout(self)
         passed = sum(not row.error for row in result.rows)
         layout.addWidget(QLabel(tr("{0} · обработано {1} из {2} прогонов").format(
@@ -111,6 +116,20 @@ class BatchResultsDialog(QDialog):
             self.comparison_note = QLabel()
             self.comparison_note.setWordWrap(True)
             comparison_form.addRow(self.comparison_note)
+            thresholds = QHBoxLayout()
+            self.rmse_limit, self.max_abs_limit = QLineEdit(), QLineEdit()
+            for label, field in (("Допуск RMSE", self.rmse_limit), ("Допуск макс. |Δ|", self.max_abs_limit)):
+                caption = QLabel(label)
+                field.setAccessibleName(tr(label))
+                field.setPlaceholderText(tr("Без ограничения"))
+                field.setEnabled(False)
+                thresholds.addWidget(caption)
+                thresholds.addWidget(field)
+            comparison_form.addRow(thresholds)
+            self.tolerance_note = QLabel()
+            self.tolerance_note.setWordWrap(True)
+            self.tolerance_note.hide()
+            comparison_form.addRow(self.tolerance_note)
         self.plot = PlotWidget(background="#101721")
         self.plot.setMinimumHeight(200)
         self.plot.showGrid(x=True, y=True, alpha=0.25)
@@ -127,7 +146,7 @@ class BatchResultsDialog(QDialog):
         headers = ["График", "Прогон", "Статус", "Точек", "Результат",
                    *(f"metric_{name}" for name in names), "Описание"]
         self.comparison_column = len(headers)
-        headers.extend(("Точек в общей области", "RMSE", "Среднее Δ", "Макс. |Δ|", "Сравнение"))
+        headers.extend(("Допуск", "Точек в общей области", "RMSE", "Среднее Δ", "Макс. |Δ|", "Сравнение"))
         self.table.setColumnCount(len(headers))
         self.table.setHorizontalHeaderLabels(headers)
         for index, row in enumerate(result.rows):
@@ -153,19 +172,21 @@ class BatchResultsDialog(QDialog):
         layout.addWidget(self.table, 2)
         self.table.itemChanged.connect(self.toggle_curve)
         self.axes.currentIndexChanged.connect(self.draw_curves)
-        if groups:
-            self.reference.currentIndexChanged.connect(self.set_reference)
-            self.differences.toggled.connect(self.draw_curves)
         self.draw_curves()
         actions = QHBoxLayout()
         layout.addLayout(actions)
         actions.addStretch()
-        export = button("Экспорт таблицы метрик…")
-        export.clicked.connect(self.export_metrics)
-        actions.addWidget(export)
+        self.export_button = button("Экспорт таблицы метрик…")
+        self.export_button.clicked.connect(self.export_metrics)
+        actions.addWidget(self.export_button)
         close = button("Закрыть")
         close.clicked.connect(self.accept)
         actions.addWidget(close)
+        if groups:
+            self.reference.currentIndexChanged.connect(self.set_reference)
+            self.differences.toggled.connect(self.draw_curves)
+            self.rmse_limit.textChanged.connect(self.update_tolerances)
+            self.max_abs_limit.textChanged.connect(self.update_tolerances)
 
     def toggle_curve(self, item):
         if item.column() == 0:
@@ -185,23 +206,47 @@ class BatchResultsDialog(QDialog):
             self.comparison_note.clear()
         self.differences.setEnabled(self.comparison is not None and
                                     any(isinstance(row, CurveDeviation) for row in self.comparison.rows))
+        self.rmse_limit.setEnabled(self.differences.isEnabled())
+        self.max_abs_limit.setEnabled(self.differences.isEnabled())
         if not self.differences.isEnabled():
             self.differences.setChecked(False)
         for column in range(self.comparison_column, self.table.columnCount()):
             self.table.setColumnHidden(column, self.comparison is None)
+        self.comparison_metrics = ()
         if self.comparison is not None:
-            for index, deviation in enumerate(self.comparison.rows):
-                if isinstance(deviation, CurveDeviation):
-                    metrics = deviation.metrics()
+            self.comparison_metrics = tuple(row.metrics() if isinstance(row, CurveDeviation) else {}
+                                            for row in self.comparison.rows)
+            for index, (deviation, metrics) in enumerate(zip(self.comparison.rows, self.comparison_metrics, strict=True)):
+                if metrics:
                     cells = (*(f"{metrics[field]:.8g}" for field in COMPARISON_FIELDS), tr("Готово"))
                 else:
                     cells = ("", "", "", "", tr("Опорная кривая" if deviation is None else deviation))
-                for offset, text in enumerate(cells):
+                for offset, text in enumerate(cells, start=1):
                     item = QTableWidgetItem(text)
-                    item.setToolTip(text)
+                    if metrics and offset <= len(COMPARISON_FIELDS):
+                        item.setToolTip(str(metrics[COMPARISON_FIELDS[offset - 1]]))
+                    else:
+                        item.setToolTip(text)
                     self.table.setItem(index, self.comparison_column + offset, item)
-            self.table.resizeColumnToContents(self.comparison_column)
+            self.table.resizeColumnToContents(self.comparison_column + 1)
+        self.update_tolerances()
         self.draw_curves()
+
+    def update_tolerances(self):
+        error = ""
+        self.limits = ComparisonLimits()
+        if self.rmse_limit.isEnabled():
+            try:
+                self.limits = ComparisonLimits.from_text(self.rmse_limit.text(), self.max_abs_limit.text())
+            except ValueError as invalid:
+                error = tr(str(invalid))
+        self.tolerance_note.setText(error)
+        self.tolerance_note.setVisible(bool(error))
+        self.export_button.setEnabled(not error)
+        for index, metrics in enumerate(self.comparison_metrics):
+            label = tr(TOLERANCE_LABELS.get(self.limits.verdict(metrics), ""))
+            self.table.setItem(index, self.comparison_column, QTableWidgetItem(label))
+        self.table.resizeColumnToContents(self.comparison_column)
 
     def draw_curves(self):
         labels = self.axes.currentData()
@@ -235,6 +280,6 @@ class BatchResultsDialog(QDialog):
         target, _ = QFileDialog.getSaveFileName(self, "Экспорт таблицы метрик", "lab-metrics.csv", "CSV (*.csv)")
         if target:
             try:
-                export_batch(Path(target), self.result, self.comparison)
+                export_batch(Path(target), self.result, self.comparison, self.limits)
             except (OSError, ValueError) as error:
                 QMessageBox.warning(self, self.windowTitle(), tr(str(error)))

@@ -1,6 +1,7 @@
 import csv
 from dataclasses import asdict, dataclass
 import json
+from math import isfinite
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -127,6 +128,33 @@ class BatchResult:
 
 
 COMPARISON_FIELDS = ("points", "rmse", "bias", "max_abs")
+TOLERANCE_LABELS = {"within_tolerance": "В допуске", "out_of_tolerance": "Вне допуска"}
+
+
+@dataclass(frozen=True)
+class ComparisonLimits:
+    rmse: float | None = None
+    max_abs: float | None = None
+
+    def __post_init__(self):
+        if any(value is not None and (not isfinite(value) or value < 0) for value in (self.rmse, self.max_abs)):
+            raise ValueError("Введите конечный неотрицательный допуск или оставьте поле пустым")
+
+    @classmethod
+    def from_text(cls, rmse, max_abs):
+        def parse(text):
+            return float(text.strip().replace(",", ".")) if text.strip() else None
+
+        try:
+            return cls(parse(rmse), parse(max_abs))
+        except ValueError:
+            raise ValueError("Введите конечный неотрицательный допуск или оставьте поле пустым") from None
+
+    def verdict(self, metrics):
+        limits = [(key, value) for key, value in (("rmse", self.rmse), ("max_abs", self.max_abs)) if value is not None]
+        if not metrics or not limits:
+            return None
+        return "within_tolerance" if all(metrics[key] <= value for key, value in limits) else "out_of_tolerance"
 
 
 @dataclass(frozen=True)
@@ -228,13 +256,14 @@ def write_analysis_csv(target, rows, metadata, source_directories):
             temporary.unlink(missing_ok=True)
 
 
-def export_batch(target, result, comparison=None):
+def export_batch(target, result, comparison=None, limits=ComparisonLimits()):
     names = result.metric_names
     headers = ("run", "title", "status", "cycle", "input_points", "result_points", "result", "error",
                *(f"metric_{name}" for name in names))
     if comparison is not None:
         headers += ("reference_run", "comparison_status", "comparison_error", "comparison_x_min", "comparison_x_max",
-                    *(f"comparison_{name}" for name in COMPARISON_FIELDS))
+                    *(f"comparison_{name}" for name in COMPARISON_FIELDS),
+                    "tolerance_rmse", "tolerance_max_abs", "tolerance_status")
 
     def csv_text(value):
         return "'" + value if value.lstrip().startswith(("=", "+", "-", "@")) or value.startswith(("\t", "\r", "\n")) else value
@@ -263,10 +292,12 @@ def export_batch(target, result, comparison=None):
                 comparison_status = "reference"
             else:
                 comparison_status, error = "unavailable", tr(deviation)
+            verdict = limits.verdict(point_metrics)
             cells += (csv_text(reference_run), comparison_status, csv_text(error), *bounds,
-                      *(point_metrics.get(name) for name in COMPARISON_FIELDS))
+                      *(point_metrics.get(name) for name in COMPARISON_FIELDS),
+                      limits.rmse, limits.max_abs, tr(TOLERANCE_LABELS.get(verdict, "")))
             detail["comparison"] = {"status": comparison_status, "error": error, "range": bounds,
-                                    "metrics": point_metrics}
+                                    "metrics": point_metrics, "tolerance_status": verdict}
         rows.append(cells)
         details.append(detail)
     metadata = {"schema": 1, "kind": "lab_batch", **result.analysis.record(), "series": asdict(result.series),
@@ -274,5 +305,5 @@ def export_batch(target, result, comparison=None):
     if comparison is not None:
         metadata["comparison"] = {"reference_run": reference_run, "grid": "reference_samples",
                                   "interpolation": "linear", "extrapolation": False,
-                                  "difference": "run_minus_reference"}
+                                  "difference": "run_minus_reference", "tolerances": asdict(limits)}
     write_analysis_csv(target, rows, metadata, (row.run.directory for row in result.rows))

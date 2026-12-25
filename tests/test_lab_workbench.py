@@ -18,7 +18,9 @@ from PySide6.QtWidgets import QApplication
 from studio.app import Studio
 from studio.experiment import Recipe, Step, run_recipe
 from studio.file_io import file_digest
-from studio.lab_analysis import Analysis, BatchResult, BatchRow, SavedFunction, analyze_batch, compare_to_reference, export_batch
+from studio.lab_analysis import (
+    Analysis, BatchResult, BatchRow, ComparisonLimits, SavedFunction, analyze_batch, compare_to_reference, export_batch,
+)
 from studio.lab_batch_dialog import BatchResultsDialog, BatchSelectionDialog
 from studio.lab_dialog import LabDialog
 from studio.lab_math import LabFunction
@@ -254,6 +256,24 @@ class AnalysisWorkbenchTests(unittest.TestCase):
                     dialog.reference.setCurrentIndex(dialog.reference.findData(1))
                     np.testing.assert_allclose(dialog.comparison.rows[0].delta, -left.curve[1])
                     dialog.reference.setCurrentIndex(dialog.reference.findData(0))
+                    metrics = dialog.comparison.rows[1].metrics()
+                    column = dialog.comparison_column
+                    dialog.rmse_limit.setText(repr(metrics["rmse"]))
+                    dialog.max_abs_limit.setText(repr(metrics["max_abs"]))
+                    self.assertEqual(dialog.table.item(1, column).text(), "Within tolerance")
+                    for index in (0, 2, 3):
+                        self.assertEqual(dialog.table.item(index, column).text(), "")
+                    with patch.object(QFileDialog, "getSaveFileName", return_value=(str(root / "within.csv"), "")):
+                        dialog.export_metrics()
+                    dialog.rmse_limit.setText("0")
+                    self.assertEqual(dialog.table.item(1, column).text(), "Out of tolerance")
+                    dialog.rmse_limit.clear()
+                    dialog.max_abs_limit.setText("-1")
+                    self.assertFalse(dialog.export_button.isEnabled())
+                    self.assertIn("nonnegative", dialog.tolerance_note.text())
+                    dialog.max_abs_limit.setText("0")
+                    self.assertTrue(dialog.export_button.isEnabled())
+                    self.assertEqual(dialog.table.item(1, column).text(), "Out of tolerance")
                     with patch.object(QFileDialog, "getSaveFileName", return_value=(str(root / "metrics.csv"), "")):
                         dialog.export_metrics()
                     with self.assertRaisesRegex(ValueError, "вне исходного прогона"):
@@ -292,12 +312,23 @@ class AnalysisWorkbenchTests(unittest.TestCase):
                 self.assertEqual([row["comparison_status"] for row in rows], ["reference", "ok", "unavailable", "unavailable"])
                 self.assertAlmostEqual(float(rows[1]["comparison_rmse"]), float(rows[0]["metric_rms"]))
                 self.assertEqual(rows[1]["reference_run"], runs[0].directory.name)
+                self.assertEqual([row["tolerance_status"] for row in rows], ["", "Out of tolerance", "", ""])
+                self.assertEqual(rows[1]["tolerance_rmse"], "")
+                self.assertEqual(float(rows[1]["tolerance_max_abs"]), 0)
+                with (root / "within.csv").open(newline="", encoding="utf-8-sig") as file:
+                    accepted = list(csv.DictReader(file, delimiter=";"))[1]
+                self.assertEqual(accepted["tolerance_status"], "Within tolerance")
+                self.assertEqual(float(accepted["tolerance_rmse"]), float(accepted["comparison_rmse"]))
+                self.assertEqual(float(accepted["tolerance_max_abs"]), float(accepted["comparison_max_abs"]))
                 meta = json.loads((root / "metrics.lab.json").read_text(encoding="utf-8"))
                 self.assertEqual(meta["bindings"], {"signal": "y", "gain": 3.0})
                 self.assertEqual(meta["export_sha256"], file_digest(root / "metrics.csv"))
                 self.assertEqual(meta["runs"][0]["input"]["results_sha256"], digests[runs[0].directory.name])
                 self.assertEqual(meta["comparison"]["grid"], "reference_samples")
                 self.assertFalse(meta["comparison"]["extrapolation"])
+                self.assertEqual(meta["comparison"]["tolerances"], {"rmse": None, "max_abs": 0.0})
+                self.assertEqual(meta["runs"][1]["comparison"]["tolerance_status"], "out_of_tolerance")
+                self.assertIsNone(meta["runs"][2]["comparison"]["tolerance_status"])
                 self.assertEqual(meta["runs"][1]["comparison"]["range"], list(region))
                 for run in runs:
                     self.assertEqual(file_digest(run.directory / "results.csv"), digests[run.directory.name])
@@ -336,3 +367,14 @@ class AnalysisWorkbenchTests(unittest.TestCase):
         self.assertIn("отличаются", mismatch)
         with self.assertRaisesRegex(ValueError, "возрастать"):
             compare_to_reference(batch, 3)
+
+    def test_comparison_limits_are_inclusive_and_can_be_set_independently(self):
+        metrics = {"rmse": 0.25, "max_abs": 0.5}
+        self.assertIsNone(ComparisonLimits().verdict(metrics))
+        self.assertIsNone(ComparisonLimits(rmse=0).verdict({}))
+        self.assertEqual(ComparisonLimits.from_text("0,25", "5e-1").verdict(metrics), "within_tolerance")
+        self.assertEqual(ComparisonLimits.from_text("0.24", "").verdict(metrics), "out_of_tolerance")
+        self.assertEqual(ComparisonLimits.from_text("", "0.499").verdict(metrics), "out_of_tolerance")
+        for invalid in ("-1", "nan", "inf", "1e1000", "bad"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                ComparisonLimits.from_text(invalid, "")

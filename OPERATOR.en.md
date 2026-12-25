@@ -139,6 +139,8 @@ To compare runs, choose Actions → Batch analysis. Select a saved function and 
 
 Choose a reference curve and turn on Show deviations to plot each compatible run minus the reference. Studio uses linear interpolation at reference coordinates within the shared X range. Comparisons require strictly increasing X and at least three reference points in the overlap. The metrics table and export include RMSE, mean deviation, maximum absolute deviation and the reference run.
 
+Set either or both tolerances for RMSE and maximum absolute deviation in the output units. A blank field disables its check. Equality with a limit is within tolerance. Exceeding any configured limit marks the run out of tolerance. The export records the limits and the status for each comparable row.
+
 ## Command line
 
 Use `validate` to check a recipe and `run` to execute it. Add `--demo` for the simulator or use `--stand` to select an instrument bench. Live operations that can change instrument state require `--allow-changes`. You can pass commands to `Start Portable.cmd`, for example `Start Portable.cmd validate examples/demo-1000.json --demo`.
