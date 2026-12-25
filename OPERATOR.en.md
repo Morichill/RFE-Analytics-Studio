@@ -137,6 +137,8 @@ In Results, select a run, a series, a cycle and, if needed, an X range. Choose A
 
 To compare runs, choose Actions → Batch analysis. Select a saved function and 2–16 runs. Traces use the selected cycle and X range across runs. Scalar measurement series use all their readings. The table shows each failed match and its reason. Use the Plot column to show or hide curves and Export metrics table to save one CSV with a JSON companion.
 
+Choose a reference curve and turn on Show deviations to plot each compatible run minus the reference. Studio uses linear interpolation at reference coordinates within the shared X range. Comparisons require strictly increasing X and at least three reference points in the overlap. The metrics table and export include RMSE, mean deviation, maximum absolute deviation and the reference run.
+
 ## Command line
 
 Use `validate` to check a recipe and `run` to execute it. Add `--demo` for the simulator or use `--stand` to select an instrument bench. Live operations that can change instrument state require `--allow-changes`. You can pass commands to `Start Portable.cmd`, for example `Start Portable.cmd validate examples/demo-1000.json --demo`.

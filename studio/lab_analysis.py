@@ -6,6 +6,7 @@ from tempfile import NamedTemporaryFile
 
 import numpy as np
 
+from .analysis_tools import samples
 from .file_io import atomic_json, file_digest
 from .lab_math import MAX_POINTS, LabFunction, compute, input_bindings
 from .localization import tr
@@ -125,6 +126,62 @@ class BatchResult:
         return sorted({name for row in self.rows for name in (row.metrics or {})})
 
 
+COMPARISON_FIELDS = ("points", "rmse", "bias", "max_abs")
+
+
+@dataclass(frozen=True)
+class CurveDeviation:
+    x: np.ndarray
+    delta: np.ndarray
+
+    def metrics(self):
+        scale = float(np.max(np.abs(self.delta)))
+        # Normalize before averaging to retain very large or very small readings.
+        unit = self.delta / scale if scale else self.delta
+        return {"points": len(self.x), "rmse": float(np.sqrt(np.mean(unit**2))) * scale,
+                "bias": float(np.mean(unit)) * scale, "max_abs": scale}
+
+
+@dataclass(frozen=True)
+class BatchComparison:
+    reference_index: int
+    rows: tuple[CurveDeviation | str | None, ...]
+
+
+def compare_to_reference(result, reference_index):
+    reference = result.rows[reference_index].curve
+    if reference is None:
+        raise ValueError("Для опорного прогона нужна кривая")
+    ref_x, ref_y = samples(*reference[:2])
+    deviations = []
+    for index, row in enumerate(result.rows):
+        if index == reference_index:
+            deviations.append(None)
+            continue
+        try:
+            if row.curve is None:
+                raise ValueError("Для сравнения нужна кривая")
+            if row.curve[2:] != reference[2:]:
+                raise ValueError("Оси кривой отличаются от опорных")
+            x, y = samples(*row.curve[:2])
+            # Compare at acquired reference coordinates, with no extrapolation.
+            lo = np.searchsorted(ref_x, x[0], side="left")
+            hi = np.searchsorted(ref_x, x[-1], side="right")
+            grid = ref_x[lo:hi]
+            if len(grid) < 3:
+                raise ValueError("В общей области меньше трёх точек опорной кривой")
+            with np.errstate(over="raise", invalid="raise"):
+                delta = np.interp(grid, x, y) - ref_y[lo:hi]
+            if not np.all(np.isfinite(delta)):
+                raise ValueError("Отклонение вышло за числовой диапазон")
+            deviations.append(CurveDeviation(grid, delta))
+        except FloatingPointError:
+            deviations.append("Отклонение вышло за числовой диапазон")
+        except ValueError as error:
+            deviations.append(str(error))
+    return BatchComparison(reference_index, tuple(deviations))
+
+
 def analyze_batch(analysis, runs, series, cycle, region, restore_order, *, check_cancel, progress):
     if not 2 <= len(runs) <= MAX_BATCH_RUNS or len({run.directory for run in runs}) != len(runs):
         raise ValueError(tr("Выберите от двух до {0} разных прогонов.").format(MAX_BATCH_RUNS))
@@ -171,26 +228,51 @@ def write_analysis_csv(target, rows, metadata, source_directories):
             temporary.unlink(missing_ok=True)
 
 
-def export_batch(target, result):
+def export_batch(target, result, comparison=None):
     names = result.metric_names
     headers = ("run", "title", "status", "cycle", "input_points", "result_points", "result", "error",
                *(f"metric_{name}" for name in names))
+    if comparison is not None:
+        headers += ("reference_run", "comparison_status", "comparison_error", "comparison_x_min", "comparison_x_max",
+                    *(f"comparison_{name}" for name in COMPARISON_FIELDS))
 
     def csv_text(value):
         return "'" + value if value.lstrip().startswith(("=", "+", "-", "@")) or value.startswith(("\t", "\r", "\n")) else value
 
     rows = [headers]
     details = []
-    for row in result.rows:
+    reference_run = result.rows[comparison.reference_index].run.directory.name if comparison is not None else None
+    for index, row in enumerate(result.rows):
         run = row.run
         state = "error" if row.error else "ok"
         metrics = row.metrics or {}
-        rows.append((csv_text(run.directory.name), csv_text(run.title), state, result.cycle,
-                     (row.provenance or {}).get("points"), row.result_points, row.scalar, csv_text(row.error),
-                     *(metrics.get(name) for name in names)))
-        details.append({"run": run.directory.name, "title": run.title, "status": state, "error": row.error,
-                        "input": row.provenance, "result": row.scalar, "result_points": row.result_points,
-                        "output_axes": row.curve[2:] if row.curve is not None else None, "metrics": metrics})
+        cells = (csv_text(run.directory.name), csv_text(run.title), state, result.cycle,
+                 (row.provenance or {}).get("points"), row.result_points, row.scalar, csv_text(row.error),
+                 *(metrics.get(name) for name in names))
+        detail = {"run": run.directory.name, "title": run.title, "status": state, "error": row.error,
+                  "input": row.provenance, "result": row.scalar, "result_points": row.result_points,
+                  "output_axes": row.curve[2:] if row.curve is not None else None, "metrics": metrics}
+        if comparison is not None:
+            deviation = comparison.rows[index]
+            point_metrics, bounds, error = {}, (None, None), ""
+            if isinstance(deviation, CurveDeviation):
+                point_metrics = deviation.metrics()
+                bounds = float(deviation.x[0]), float(deviation.x[-1])
+                comparison_status = "ok"
+            elif deviation is None:
+                comparison_status = "reference"
+            else:
+                comparison_status, error = "unavailable", tr(deviation)
+            cells += (csv_text(reference_run), comparison_status, csv_text(error), *bounds,
+                      *(point_metrics.get(name) for name in COMPARISON_FIELDS))
+            detail["comparison"] = {"status": comparison_status, "error": error, "range": bounds,
+                                    "metrics": point_metrics}
+        rows.append(cells)
+        details.append(detail)
     metadata = {"schema": 1, "kind": "lab_batch", **result.analysis.record(), "series": asdict(result.series),
                 "cycle": result.cycle, "region": result.region, "restore_order": result.restore_order, "runs": details}
+    if comparison is not None:
+        metadata["comparison"] = {"reference_run": reference_run, "grid": "reference_samples",
+                                  "interpolation": "linear", "extrapolation": False,
+                                  "difference": "run_minus_reference"}
     write_analysis_csv(target, rows, metadata, (row.run.directory for row in result.rows))

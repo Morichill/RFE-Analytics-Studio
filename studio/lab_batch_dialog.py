@@ -5,9 +5,11 @@ import pyqtgraph as pg
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QHBoxLayout, QListWidget, QTableWidgetItem, QVBoxLayout
 
-from .lab_analysis import MAX_BATCH_RUNS, Analysis, export_batch
+from .lab_analysis import COMPARISON_FIELDS, MAX_BATCH_RUNS, Analysis, CurveDeviation, compare_to_reference, export_batch
 from .localization import tr
-from .localized_widgets import QComboBox, QDialog, QFileDialog, QFormLayout, QLabel, QLineEdit, QMessageBox, PlotWidget, QTableWidget
+from .localized_widgets import (
+    QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QLabel, QLineEdit, QMessageBox, PlotWidget, QTableWidget,
+)
 from .widgets import button
 
 
@@ -82,6 +84,7 @@ class BatchResultsDialog(QDialog):
         self.setWindowTitle("Пакетный анализ")
         self.resize(980, 670)
         self.result = result
+        self.comparison = None
         layout = QVBoxLayout(self)
         passed = sum(not row.error for row in result.rows)
         layout.addWidget(QLabel(tr("{0} · обработано {1} из {2} прогонов").format(
@@ -93,6 +96,21 @@ class BatchResultsDialog(QDialog):
             self.axes.addItem(f"{xlabel} · {ylabel}", (xlabel, ylabel))
         self.axes.setVisible(len(groups) > 1)
         layout.addWidget(self.axes)
+        if groups:
+            comparison_form = QFormLayout()
+            layout.addLayout(comparison_form)
+            self.reference = QComboBox()
+            self.reference.addItem("Без опорной кривой", None)
+            for index, row in enumerate(result.rows):
+                if row.curve is not None:
+                    self.reference.addItem(f"{index + 1} · {row.run.caption}", index)
+            comparison_form.addRow("Опорная кривая", self.reference)
+            self.differences = QCheckBox("Показать отклонения")
+            self.differences.setEnabled(False)
+            comparison_form.addRow(self.differences)
+            self.comparison_note = QLabel()
+            self.comparison_note.setWordWrap(True)
+            comparison_form.addRow(self.comparison_note)
         self.plot = PlotWidget(background="#101721")
         self.plot.setMinimumHeight(200)
         self.plot.showGrid(x=True, y=True, alpha=0.25)
@@ -108,6 +126,8 @@ class BatchResultsDialog(QDialog):
         names = result.metric_names
         headers = ["График", "Прогон", "Статус", "Точек", "Результат",
                    *(f"metric_{name}" for name in names), "Описание"]
+        self.comparison_column = len(headers)
+        headers.extend(("Точек в общей области", "RMSE", "Среднее Δ", "Макс. |Δ|", "Сравнение"))
         self.table.setColumnCount(len(headers))
         self.table.setHorizontalHeaderLabels(headers)
         for index, row in enumerate(result.rows):
@@ -126,10 +146,16 @@ class BatchResultsDialog(QDialog):
                 self.table.setItem(index, column, cell)
         self.table.resizeColumnsToContents()
         self.table.setColumnWidth(1, min(320, self.table.columnWidth(1)))
-        self.table.setColumnWidth(len(headers) - 1, min(380, self.table.columnWidth(len(headers) - 1)))
+        description = self.comparison_column - 1
+        self.table.setColumnWidth(description, min(380, self.table.columnWidth(description)))
+        for column in range(self.comparison_column, self.table.columnCount()):
+            self.table.hideColumn(column)
         layout.addWidget(self.table, 2)
         self.table.itemChanged.connect(self.toggle_curve)
         self.axes.currentIndexChanged.connect(self.draw_curves)
+        if groups:
+            self.reference.currentIndexChanged.connect(self.set_reference)
+            self.differences.toggled.connect(self.draw_curves)
         self.draw_curves()
         actions = QHBoxLayout()
         layout.addLayout(actions)
@@ -145,25 +171,70 @@ class BatchResultsDialog(QDialog):
         if item.column() == 0:
             self.draw_curves()
 
+    def set_reference(self):
+        selected = self.reference.currentData()
+        self.comparison = None
+        if selected is not None:
+            try:
+                self.comparison = compare_to_reference(self.result, selected)
+            except ValueError as error:
+                self.comparison_note.setText(tr(str(error)))
+        if self.comparison is not None:
+            self.comparison_note.setText("Δ = кривая прогона − опорная кривая. Линейная интерполяция в общей области X.")
+        elif selected is None:
+            self.comparison_note.clear()
+        self.differences.setEnabled(self.comparison is not None and
+                                    any(isinstance(row, CurveDeviation) for row in self.comparison.rows))
+        if not self.differences.isEnabled():
+            self.differences.setChecked(False)
+        for column in range(self.comparison_column, self.table.columnCount()):
+            self.table.setColumnHidden(column, self.comparison is None)
+        if self.comparison is not None:
+            for index, deviation in enumerate(self.comparison.rows):
+                if isinstance(deviation, CurveDeviation):
+                    metrics = deviation.metrics()
+                    cells = (*(f"{metrics[field]:.8g}" for field in COMPARISON_FIELDS), tr("Готово"))
+                else:
+                    cells = ("", "", "", "", tr("Опорная кривая" if deviation is None else deviation))
+                for offset, text in enumerate(cells):
+                    item = QTableWidgetItem(text)
+                    item.setToolTip(text)
+                    self.table.setItem(index, self.comparison_column + offset, item)
+            self.table.resizeColumnToContents(self.comparison_column)
+        self.draw_curves()
+
     def draw_curves(self):
         labels = self.axes.currentData()
         self.plot.clear()
         if labels is None:
             return
+        show_differences = self.comparison is not None and self.differences.isChecked()
+        self.axes.setVisible(self.axes.count() > 1 and not show_differences)
+        if show_differences:
+            reference = self.result.rows[self.comparison.reference_index].curve
+            labels = reference[2], f"Δ {reference[3]}"
         self.plot.setLabel("bottom", labels[0])
         self.plot.setLabel("left", labels[1])
         for index, row in enumerate(self.result.rows):
-            if (row.curve is not None and row.curve[2:] == labels
-                    and self.table.item(index, 0).checkState() == Qt.CheckState.Checked):
+            if self.table.item(index, 0).checkState() != Qt.CheckState.Checked:
+                continue
+            if show_differences:
+                deviation = self.comparison.rows[index]
+                if not isinstance(deviation, CurveDeviation):
+                    continue
+                x, y = deviation.x, deviation.delta
+            else:
+                if row.curve is None or row.curve[2:] != labels:
+                    continue
                 x, y = row.curve[:2]
-                self.plot.plot(x, y, name=str(index + 1), pen=pg.intColor(index, hues=len(self.result.rows)),
-                               symbol="o" if len(x) < 32 else None, symbolSize=5)
+            self.plot.plot(x, y, name=str(index + 1), pen=pg.intColor(index, hues=len(self.result.rows)),
+                           symbol="o" if len(x) < 32 else None, symbolSize=5)
         self.plot.enableAutoRange()
 
     def export_metrics(self):
         target, _ = QFileDialog.getSaveFileName(self, "Экспорт таблицы метрик", "lab-metrics.csv", "CSV (*.csv)")
         if target:
             try:
-                export_batch(Path(target), self.result)
+                export_batch(Path(target), self.result, self.comparison)
             except (OSError, ValueError) as error:
                 QMessageBox.warning(self, self.windowTitle(), tr(str(error)))

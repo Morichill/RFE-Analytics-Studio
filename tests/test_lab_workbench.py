@@ -11,19 +11,20 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+import numpy as np
 from PySide6.QtCore import QSettings, Qt
 from PySide6.QtWidgets import QApplication
 
 from studio.app import Studio
 from studio.experiment import Recipe, Step, run_recipe
 from studio.file_io import file_digest
-from studio.lab_analysis import Analysis, SavedFunction, analyze_batch, export_batch
+from studio.lab_analysis import Analysis, BatchResult, BatchRow, SavedFunction, analyze_batch, compare_to_reference, export_batch
 from studio.lab_batch_dialog import BatchResultsDialog, BatchSelectionDialog
 from studio.lab_dialog import LabDialog
 from studio.lab_math import LabFunction
 from studio.localized_widgets import QFileDialog, QMessageBox
 from studio.projects import prepare_project
-from studio.results import describe_run, index_run, read_series
+from studio.results import Run, Series, describe_run, index_run, read_series
 from studio.simulator import Simulator
 
 
@@ -245,6 +246,14 @@ class AnalysisWorkbenchTests(unittest.TestCase):
                     self.assertEqual(left.provenance["region"], region)
                     self.assertIn("cycle", missing_cycle.error)
                     self.assertIn("compatible series", missing_series.error)
+                    dialog.reference.setCurrentIndex(dialog.reference.findData(0))
+                    self.assertAlmostEqual(dialog.comparison.rows[1].metrics()["rmse"], left.metrics["rms"])
+                    dialog.differences.setChecked(True)
+                    self.assertEqual(len(dialog.plot.listDataItems()), 1)
+                    np.testing.assert_allclose(dialog.plot.listDataItems()[0].getOriginalDataset()[1], left.curve[1])
+                    dialog.reference.setCurrentIndex(dialog.reference.findData(1))
+                    np.testing.assert_allclose(dialog.comparison.rows[0].delta, -left.curve[1])
+                    dialog.reference.setCurrentIndex(dialog.reference.findData(0))
                     with patch.object(QFileDialog, "getSaveFileName", return_value=(str(root / "metrics.csv"), "")):
                         dialog.export_metrics()
                     with self.assertRaisesRegex(ValueError, "вне исходного прогона"):
@@ -280,10 +289,16 @@ class AnalysisWorkbenchTests(unittest.TestCase):
                 self.assertEqual([row["cycle"] for row in rows], ["2"] * 4)
                 self.assertAlmostEqual(float(rows[1]["metric_rms"]), 2 * float(rows[0]["metric_rms"]))
                 self.assertEqual(rows[2]["metric_rms"], "")
+                self.assertEqual([row["comparison_status"] for row in rows], ["reference", "ok", "unavailable", "unavailable"])
+                self.assertAlmostEqual(float(rows[1]["comparison_rmse"]), float(rows[0]["metric_rms"]))
+                self.assertEqual(rows[1]["reference_run"], runs[0].directory.name)
                 meta = json.loads((root / "metrics.lab.json").read_text(encoding="utf-8"))
                 self.assertEqual(meta["bindings"], {"signal": "y", "gain": 3.0})
                 self.assertEqual(meta["export_sha256"], file_digest(root / "metrics.csv"))
                 self.assertEqual(meta["runs"][0]["input"]["results_sha256"], digests[runs[0].directory.name])
+                self.assertEqual(meta["comparison"]["grid"], "reference_samples")
+                self.assertFalse(meta["comparison"]["extrapolation"])
+                self.assertEqual(meta["runs"][1]["comparison"]["range"], list(region))
                 for run in runs:
                     self.assertEqual(file_digest(run.directory / "results.csv"), digests[run.directory.name])
 
@@ -295,3 +310,29 @@ class AnalysisWorkbenchTests(unittest.TestCase):
             finally:
                 app.close()
                 self.application.processEvents()
+
+    def test_reference_comparison_uses_only_acquired_reference_coordinates(self):
+        axes = ("Time", "Amplitude")
+
+        def row(name, x, y, labels=axes):
+            return BatchRow(Run(Path(name), name, "completed", True), curve=(np.asarray(x), np.asarray(y), *labels))
+
+        reference = row("reference", [0, 1, 2, 3, 4, 5], [0, 2, 4, 6, 8, 10])
+        shifted = row("shifted", [0.5, 2, 3.5, 4.5], [4, 7, 10, 12])
+        far = row("far", [6, 7, 8], [0, 1, 2])
+        duplicate = row("duplicate", [1, 1, 3], [0, 1, 2])
+        other_axes = row("other_axes", [1, 2, 3], [0, 1, 2], ("Frequency", "Amplitude"))
+        preset = SavedFunction(LabFunction("copy_series", ("y",), "out = y"))
+        series = Series("Scope", "1", "DEMO::SCOPE", "Capture", "", *axes, True)
+        batch = BatchResult(Analysis.prepare(preset, ()), series, 1, None, False,
+                            (reference, shifted, far, duplicate, other_axes))
+        base, deviation, no_overlap, bad_x, mismatch = compare_to_reference(batch, 0).rows
+        self.assertIsNone(base)
+        np.testing.assert_array_equal(deviation.x, [1, 2, 3, 4])
+        np.testing.assert_allclose(deviation.delta, [3, 3, 3, 3])
+        self.assertEqual(deviation.metrics(), {"points": 4, "rmse": 3, "bias": 3, "max_abs": 3})
+        self.assertIn("меньше трёх", no_overlap)
+        self.assertIn("возрастать", bad_x)
+        self.assertIn("отличаются", mismatch)
+        with self.assertRaisesRegex(ValueError, "возрастать"):
+            compare_to_reference(batch, 3)
