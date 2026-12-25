@@ -1,41 +1,17 @@
 import ast
-import csv
-from dataclasses import asdict, dataclass
-import json
+from dataclasses import asdict
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 
-import numpy as np
 from PySide6.QtGui import QFontDatabase, QKeySequence, QShortcut
 from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout
 
-from .file_io import atomic_json, file_digest
-from .lab_math import BUILTINS, LabFunction, TEMPLATES, compile_source, compute, input_bindings
+from .file_io import atomic_json
+from .lab_analysis import Analysis, SavedFunction, read_library, write_analysis_csv
+from .lab_math import BUILTINS, LabFunction, TEMPLATES, compile_source, input_bindings
 from .localized_widgets import QComboBox, QDialog, QFileDialog, QFormLayout, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, PlotWidget
 from .localization import tr
 from .resource_lock import ResourceBusy, resource_lease
 from .widgets import button
-
-
-@dataclass(frozen=True)
-class SavedFunction:
-    function: LabFunction
-    inputs: str = ""
-    axis_label: str = ""
-    result_label: str = ""
-
-    @classmethod
-    def from_record(cls, name, arguments, source, inputs="", axis_label="", result_label=""):
-        function = LabFunction(name, arguments, source).normalized()
-        if not all(isinstance(value, str) for value in (inputs, axis_label, result_label)):
-            raise ValueError("Неверные настройки сохранённой функции")
-        if inputs:
-            input_bindings(inputs, len(function.arguments))
-        return cls(function, inputs, axis_label, result_label)
-
-    def record(self):
-        return {**asdict(self.function), "inputs": self.inputs,
-                "axis_label": self.axis_label, "result_label": self.result_label}
 
 
 class LabDialog(QDialog):
@@ -120,20 +96,7 @@ class LabDialog(QDialog):
             field.textChanged.connect(self.invalidate)
 
     def read_library(self):
-        if not self.path.is_file():
-            return {}
-        data = json.loads(self.path.read_text(encoding="utf-8-sig"))
-        if (not isinstance(data, dict) or data.get("schema") != 1
-                or not isinstance(data.get("functions"), list) or len(data["functions"]) > 64):
-            raise ValueError("Неизвестный формат библиотеки функций")
-        library = {}
-        for row in data["functions"]:
-            item = SavedFunction.from_record(**row)
-            name = item.function.name
-            if name in library:
-                raise ValueError(f"Дублируется функция {name}")
-            library[name] = item
-        return library
+        return read_library(self.path)
 
     def invalidate(self):
         if self.result is not None:
@@ -268,22 +231,10 @@ class LabDialog(QDialog):
         self.result = None
         self.curve.clear()
         try:
-            item = self.definition()
-            sources = input_bindings(self.inputs.text(), len(item.arguments))
-            series = {"x": self.x, "y": self.y}
-            values, axis, metrics = compute(item, [series.get(source, source) for source in sources],
-                                            (fn.function for fn in self.library.values()))
-            if axis is None and values.ndim == 1:
-                axis = np.asarray(self.x) if len(values) == len(self.x) else np.arange(len(values))
-            if axis is not None and (axis.ndim != 1 or values.shape != axis.shape):
-                raise ValueError("axis и out должны быть рядами одинаковой длины")
-            metadata = {"schema": 1, "function": asdict(item),
-                        "functions": [asdict(fn.function) for fn in self.library.values() if fn.function.name != item.name],
-                        "input": self.provenance, "bindings": dict(zip(item.arguments, sources, strict=True)),
-                        "metrics": metrics}
-            default_axis = self.provenance["x_label"] if axis is not None and np.array_equal(axis, self.x) else ""
-            axis_caption = self.axis_label.text() or default_axis or tr("Отсчёт")
-            result_caption = self.result_label.text() or tr("Результат")
+            preset = SavedFunction(self.definition(), self.inputs.text(), self.axis_label.text(), self.result_label.text())
+            analysis = Analysis.prepare(preset, self.library.values())
+            axis, values, axis_caption, result_caption, metrics = analysis.evaluate((self.x, self.y, self.provenance))
+            metadata = {"schema": 1, **analysis.record(), "input": self.provenance, "metrics": metrics}
             self.result = axis, values, axis_caption, result_caption, metadata
             if axis is not None:
                 self.plot.setLabel("bottom", axis_caption)
@@ -308,27 +259,13 @@ class LabDialog(QDialog):
 
     def write_export(self, target):
         axis, values, xlabel, ylabel, metadata = self.result
-        if target.suffix.lower() != ".csv":
-            target = target.with_suffix(".csv")
-        sidecar = target.with_suffix(".lab.json")
-        if self.archive_directory and any(path.resolve().is_relative_to(self.archive_directory)
-                                          for path in (target, sidecar)):
-            raise ValueError("Выберите папку вне исходного прогона")
-        temporary = None
-        try:
-            with NamedTemporaryFile(mode="w", encoding="utf-8-sig", newline="", delete=False,
-                                     dir=target.parent, suffix=".tmp") as stream:
-                temporary = Path(stream.name)
-                writer = csv.writer(stream, delimiter=";")
-                if axis is None:
-                    writer.writerow([ylabel])
-                    writer.writerow([float(values)])
-                else:
-                    writer.writerow([xlabel, ylabel])
-                    writer.writerows(zip(axis, values, strict=True))
-            atomic_json(sidecar, {**metadata, "x_label": xlabel, "y_label": ylabel,
-                                  "export_sha256": file_digest(temporary)})
-            temporary.replace(target)
-        finally:
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
+        def rows():
+            if axis is None:
+                yield [ylabel]
+                yield [float(values)]
+            else:
+                yield [xlabel, ylabel]
+                yield from zip(axis, values, strict=True)
+
+        write_analysis_csv(target, rows(), {**metadata, "x_label": xlabel, "y_label": ylabel},
+                           (self.archive_directory,) if self.archive_directory else ())

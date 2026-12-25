@@ -1,4 +1,5 @@
 import csv
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -10,13 +11,16 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QSettings
+from PySide6.QtCore import QSettings, Qt
 from PySide6.QtWidgets import QApplication
 
 from studio.app import Studio
 from studio.experiment import Recipe, Step, run_recipe
 from studio.file_io import file_digest
+from studio.lab_analysis import Analysis, SavedFunction, analyze_batch, export_batch
+from studio.lab_batch_dialog import BatchResultsDialog, BatchSelectionDialog
 from studio.lab_dialog import LabDialog
+from studio.lab_math import LabFunction
 from studio.localized_widgets import QFileDialog, QMessageBox
 from studio.projects import prepare_project
 from studio.results import describe_run, index_run, read_series
@@ -188,3 +192,106 @@ class AnalysisWorkbenchTests(unittest.TestCase):
                 dialog.saved.setCurrentIndex(dialog.saved.findData("helper"))
                 dialog.delete_function()
             self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["functions"], [])
+
+    def test_batch_applies_function_compares_curves_and_exports_metrics(self):
+        with TemporaryDirectory() as work:
+            root = Path(work)
+            project = prepare_project(root / "Lab", "Lab")
+            template = Simulator(0).profile
+            runs = []
+            for name, peak, repeats, step in (
+                ("Scope A", 1.0, 2, Step("scope", "capture", {})),
+                ("Scope B", 2.0, 2, Step("scope", "capture", {})),
+                ("Missing cycle", 1.0, 1, Step("scope", "capture", {})),
+                ("Missing series", 1.0, 2, Step("owon", "measure", {"channel": 1})),
+            ):
+                sim = Simulator(0, profile=replace(template, signal_peak_v=peak))
+                devices, _ = sim.discover([])
+                status, details, directory = run_recipe(Recipe(name, repeats, (step,)), devices, sim,
+                                                        project.archive, Event(), lambda *_: None)
+                self.assertEqual(status, "completed", details)
+                runs.append(describe_run(directory))
+            digests = {run.directory.name: file_digest(run.directory / "results.csv") for run in runs}
+            index = index_run(runs[0].directory)
+            trace = next(series for series in index if series.trace)
+            full = read_series(runs[0].directory, trace, 2, exact_limit=200_000)
+            region = full.x[20], full.x[-20]
+            preset = SavedFunction(LabFunction("scaled", ("signal", "gain"), "out = signal * gain\nmetric_rms = rms(out)"),
+                                   "y, 2", result_label="Amplitude")
+            library = project.state / "lab-functions.json"
+            library.write_text(json.dumps({"schema": 1, "functions": [preset.record()]}), encoding="utf-8")
+            settings = QSettings(str(root / "settings.ini"), QSettings.Format.IniFormat)
+            with patch("studio.app.QSettings", return_value=settings):
+                app = Studio(demo=True, initial_scan=False, project=project, ui_language="en")
+
+            def select(dialog):
+                self.assertEqual(dialog.function.currentData(), "scaled")
+                dialog.inputs.setText("y, 3")
+                dialog.listing.selectAll()
+                dialog.apply()
+                return dialog.result()
+
+            finished = []
+
+            def compare(dialog):
+                try:
+                    self.assertEqual(len(dialog.plot.listDataItems()), 2)
+                    dialog.table.item(0, 0).setCheckState(Qt.CheckState.Unchecked)
+                    self.assertEqual(len(dialog.plot.listDataItems()), 1)
+                    dialog.table.item(0, 0).setCheckState(Qt.CheckState.Checked)
+                    self.assertEqual(len(dialog.plot.listDataItems()), 2)
+                    left, right, missing_cycle, missing_series = dialog.result.rows
+                    self.assertAlmostEqual(right.metrics["rms"], 2 * left.metrics["rms"])
+                    self.assertEqual(left.provenance["region"], region)
+                    self.assertIn("cycle", missing_cycle.error)
+                    self.assertIn("compatible series", missing_series.error)
+                    with patch.object(QFileDialog, "getSaveFileName", return_value=(str(root / "metrics.csv"), "")):
+                        dialog.export_metrics()
+                    with self.assertRaisesRegex(ValueError, "вне исходного прогона"):
+                        export_batch(runs[1].directory / "results.csv", dialog.result)
+                except Exception as error:
+                    finished.append(error)
+                else:
+                    finished.append(None)
+
+            try:
+                app.results.runs = runs
+                app.results.set_index(runs[0], index)
+                app.results.series.setCurrentIndex(app.results.series.findData(trace))
+                app.results.cycle.setCurrentIndex(app.results.cycle.findData(2))
+                app.results.scope_region = region
+                with (
+                    patch.object(BatchSelectionDialog, "exec", new=select),
+                    patch.object(BatchResultsDialog, "exec", new=compare),
+                    patch.object(QMessageBox, "warning") as warning,
+                ):
+                    app.results.lab_batch_requested.emit()
+                    deadline = monotonic() + 15
+                    while not finished and not warning.called and monotonic() < deadline:
+                        self.application.processEvents()
+                        sleep(0.01)
+                    self.assertFalse(warning.called, warning.call_args)
+                if finished and finished[0] is not None:
+                    raise finished[0]
+                self.assertEqual(finished, [None])
+                with (root / "metrics.csv").open(newline="", encoding="utf-8-sig") as file:
+                    rows = list(csv.DictReader(file, delimiter=";"))
+                self.assertEqual([row["status"] for row in rows], ["ok", "ok", "error", "error"])
+                self.assertEqual([row["cycle"] for row in rows], ["2"] * 4)
+                self.assertAlmostEqual(float(rows[1]["metric_rms"]), 2 * float(rows[0]["metric_rms"]))
+                self.assertEqual(rows[2]["metric_rms"], "")
+                meta = json.loads((root / "metrics.lab.json").read_text(encoding="utf-8"))
+                self.assertEqual(meta["bindings"], {"signal": "y", "gain": 3.0})
+                self.assertEqual(meta["export_sha256"], file_digest(root / "metrics.csv"))
+                self.assertEqual(meta["runs"][0]["input"]["results_sha256"], digests[runs[0].directory.name])
+                for run in runs:
+                    self.assertEqual(file_digest(run.directory / "results.csv"), digests[run.directory.name])
+
+                scalar = Analysis.prepare(SavedFunction(LabFunction("peak", ("y",), "out = max(y)")), ())
+                result = analyze_batch(scalar, runs[:2], trace, 2, region, False, check_cancel=lambda: None,
+                                       progress=lambda *_: None)
+                self.assertTrue(all(row.curve is None for row in result.rows))
+                self.assertAlmostEqual(result.rows[1].scalar, 2 * result.rows[0].scalar)
+            finally:
+                app.close()
+                self.application.processEvents()

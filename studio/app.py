@@ -389,6 +389,7 @@ class Studio(QMainWindow):
                 page.full_table_requested.connect(self.open_full_table)
                 page.analysis_requested.connect(self.open_analysis)
                 page.lab_requested.connect(self.open_lab)
+                page.lab_batch_requested.connect(self.open_lab_batch)
                 page.simulation_requested.connect(self.prepare_simulation_comparison)
                 page.statistics_requested.connect(self.open_statistics)
                 page.layers_requested.connect(self.load_layers)
@@ -824,6 +825,7 @@ class Studio(QMainWindow):
         methods.addAction("Результаты серий образцов…").triggered.connect(self.show_sample_groups)
         analysis = self.menuBar().addMenu("Анализ")
         analysis.addAction("Вычислительная лаборатория…").triggered.connect(self.open_lab)
+        analysis.addAction("Пакетный анализ…").triggered.connect(self.open_lab_batch)
         analysis.addAction("Редактор пользовательских функций…").triggered.connect(lambda: self.open_lab(editor=True))
         analysis.addAction("Анализ на примере…").triggered.connect(lambda: self.open_lab(example=True))
         release = self.menuBar().addMenu("Выпуск")
@@ -2141,7 +2143,7 @@ class Studio(QMainWindow):
         self.stop.setEnabled(not enabled and self.busy in ("manual", "experiment", "snapshot",
                                                           "archive_simulation_choices", "archive_simulation_fit",
                                                           "archive_recording_parts", "archive_recording_export",
-                                                          "archive_index", "archive_layers", "archive_backup",
+                                                          "archive_index", "archive_layers", "archive_lab_batch", "archive_backup",
                                                           "archive_backup_scheduled", "archive_restore",
                                                           "archive_restore_project", "archive_relocate"))
         self.pause_run.setEnabled(not enabled and self.busy == "experiment")
@@ -2870,10 +2872,8 @@ class Studio(QMainWindow):
                            "Подготовка ряда для анализа…")
 
     def open_lab(self, *, example=False, editor=False):
-        from .file_io import file_digest
+        from .lab_analysis import archive_source
         from .lab_dialog import LabDialog
-        from .lab_math import MAX_POINTS
-        from .results import read_series
 
         if self.busy:
             return
@@ -2900,19 +2900,43 @@ class Studio(QMainWindow):
         restore_order = bool(self.results.point_order.currentData())
 
         def work():
-            data = read_series(run.directory, series, cycle, restore_order=restore_order,
-                               region=region, exact_limit=MAX_POINTS,
-                               check_cancel=lambda: pause(self.cancel))
-            if not data.numeric:
-                raise ValueError("Выбранный ряд не содержит числовых значений")
-            source = (data.x, data.y, {"title": f"{run.caption} · {series.caption}", "run": run.directory.name,
-                    "results_sha256": file_digest(run.directory / "results.csv"),
-                    "series": asdict(series), "cycle": cycle, "region": region, "restore_order": restore_order,
-                    "x_label": data.axis_x or series.axis_x, "y_label": series.axis_y,
-                    "points": data.numeric, "demo": run.demo})
+            source = archive_source(run, series, cycle, region, restore_order, lambda: pause(self.cancel))
             return source, run.directory
 
         self.start_job("archive_lab", work, "Подготовка ряда для анализа…")
+
+    def open_lab_batch(self):
+        from .lab_analysis import analyze_batch, read_library
+        from .lab_batch_dialog import BatchSelectionDialog
+
+        if self.busy:
+            return
+        try:
+            reference, series, cycle = self.results.chosen_series()
+            library = read_library(self.state_path / "lab-functions.json")
+            if not library:
+                raise ValueError("Сохраните функцию в редакторе пользовательских функций")
+            runs = [reference, *(run for run in self.results.runs if run.directory != reference.directory)]
+            if len(runs) < 2:
+                raise ValueError("Для пакетного анализа нужны как минимум два прогона")
+            region = self.results.scope_region if series.trace else None
+            restore_order = bool(self.results.point_order.currentData())
+            dialog = BatchSelectionDialog(library, runs, reference, series, cycle, region, self)
+            accepted = dialog.exec() == QDialog.DialogCode.Accepted
+            analysis, selected = dialog.analysis, dialog.selected_runs
+            dialog.deleteLater()
+            if not accepted:
+                return
+        except (OSError, ValueError, TypeError) as error:
+            QMessageBox.warning(self, "Пакетный анализ", tr(str(error)))
+            return
+
+        def work():
+            return analyze_batch(analysis, selected, series, cycle, region, restore_order,
+                                 check_cancel=lambda: pause(self.cancel),
+                                 progress=lambda number, total, run: self.archive_copy_progress(number, total, run.caption))
+
+        self.start_job("archive_lab_batch", work, "Обработка архивных прогонов…")
 
     def open_statistics(self, run, series, cycle):
         if self.busy:
@@ -4011,6 +4035,14 @@ class Studio(QMainWindow):
                     LabDialog(self.state_path / "lab-functions.json", source, self, archive_directory=directory).exec()
                 except (OSError, ValueError, TypeError) as error:
                     QMessageBox.warning(self, "Вычислительная лаборатория", str(error))
+        elif job == "archive_lab_batch":
+            if not self.closed_requested:
+                from .lab_batch_dialog import BatchResultsDialog
+
+                self.status.setText("Пакетный анализ завершён")
+                dialog = BatchResultsDialog(result, self)
+                dialog.exec()
+                dialog.deleteLater()
         elif job == "archive_simulation_choices":
             if not self.closed_requested:
                 from .simulation_comparison_dialog import SimulationOptionsDialog
