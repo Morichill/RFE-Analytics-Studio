@@ -13,7 +13,7 @@ from .file_io import atomic_json, file_digest
 
 
 FILES = ("recipe.json", "results.csv", "journal.jsonl", "dataset.sqlite3", "traces.bin",
-         "import.json", "legacy-source.txt")
+         "import.json", "legacy-source.txt", "analysis-template.json", "analysis-check.json")
 RECORD_MODES = {"raw": "Исходное", "metrics": "Метрики без трасс", "both": "Исходное и метрики"}
 
 

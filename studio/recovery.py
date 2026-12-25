@@ -64,6 +64,8 @@ def resume_position(recipe, checkpoint, bound, stand):
         raise ValueError("Для продолжения нужен линейный сценарий без зависимостей от прошлых измерений")
     if any(item.drift_limit is not None for item in recipe.calibrations):
         raise ValueError("Для контроля дрейфа требуется непрерывная серия измерений")
+    if recipe.analysis_template:
+        raise ValueError("Для проверки по шаблону нужно выполнить сценарий целиком")
     if any(step.enabled and (step.kind, step.action) not in READ_ONLY and (step.kind, step.action) != ("wait", "wait")
            for step in recipe.steps):
         raise ValueError("Продолжение доступно для сценариев чтения без изменения уставок")

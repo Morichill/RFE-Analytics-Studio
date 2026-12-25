@@ -1,5 +1,7 @@
+from contextlib import redirect_stdout
 import csv
 from dataclasses import replace
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -16,15 +18,18 @@ from PySide6.QtCore import QSettings, Qt
 from PySide6.QtWidgets import QApplication
 
 from studio.app import Studio
+from studio.cli import main as cli_main
 from studio.experiment import Recipe, Step, run_recipe
 from studio.file_io import file_digest
 from studio.lab_analysis import (
-    Analysis, BatchResult, BatchRow, ComparisonLimits, SavedFunction, analyze_batch, compare_to_reference, export_batch,
+    Analysis, BatchResult, BatchRow, ComparisonLimits, SavedFunction, analyze_batch, archive_source, compare_to_reference,
+    export_batch,
 )
 from studio.lab_batch_dialog import BatchResultsDialog, BatchSelectionDialog
 from studio.lab_dialog import LabDialog
 from studio.lab_math import LabFunction
-from studio.lab_templates import BatchTemplate
+from studio.lab_run import ANALYSIS_CHECK_FILE, ANALYSIS_TEMPLATE_FILE
+from studio.lab_templates import BatchTemplate, save_batch_template
 from studio.localized_widgets import QFileDialog, QMessageBox
 from studio.projects import prepare_project
 from studio.results import Run, Series, describe_run, index_run, read_series
@@ -437,6 +442,104 @@ class AnalysisWorkbenchTests(unittest.TestCase):
         self.assertIn("отличаются", mismatch)
         with self.assertRaisesRegex(ValueError, "возрастать"):
             compare_to_reference(batch, 3)
+
+    def test_scenario_checks_template_and_archives_the_outcome(self):
+        with TemporaryDirectory() as work:
+            root = Path(work)
+            project = prepare_project(root / "Lab", "Lab")
+            sim = Simulator(0)
+            devices, _ = sim.discover([])
+            recipe = Recipe("Scope check", 1, (Step("scope", "capture", {}),))
+            state, detail, reference_dir = run_recipe(recipe, devices, sim, project.archive, Event(), lambda *_: None)
+            self.assertEqual(state, "completed", detail)
+            run = describe_run(reference_dir)
+            series = next(series for series in index_run(reference_dir) if series.trace)
+            analysis = Analysis.prepare(SavedFunction(LabFunction("signal", ("y",), "out = y")), ())
+            source = archive_source(run, series, 1, None, False, lambda: None)
+            x, y, xlabel, ylabel, metrics = analysis.evaluate(source)
+            row = BatchRow(run, source[2], (x, y, xlabel, ylabel), metrics=metrics)
+            batch = BatchResult(analysis, series, 1, None, False, (row,))
+            resource = project.resources / "control.lab-template.json"
+            save_batch_template(resource, batch, compare_to_reference(batch, 0), ComparisonLimits(0.01, 0.02))
+            settings = QSettings(str(root / "settings.ini"), QSettings.Format.IniFormat)
+            with patch("studio.app.QSettings", return_value=settings):
+                app = Studio(demo=True, initial_scan=False, project=project, ui_language="en")
+
+            def read_report(directory):
+                report_path = directory / ANALYSIS_CHECK_FILE
+                snapshot = directory / ANALYSIS_TEMPLATE_FILE
+                report = json.loads(report_path.read_text(encoding="utf-8"))
+                self.assertEqual(report["template_sha256"], file_digest(snapshot))
+                manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+                self.assertEqual(manifest["assets"][ANALYSIS_CHECK_FILE]["sha256"], file_digest(report_path))
+                self.assertEqual(manifest["assets"][ANALYSIS_TEMPLATE_FILE]["sha256"], file_digest(snapshot))
+                journal = [json.loads(line) for line in (directory / "journal.jsonl").read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(journal[-2]["event"], "analysis_check")
+                self.assertEqual(journal[-2]["status"], report["status"])
+                self.assertEqual(journal[-1]["event"], "finish")
+                return report
+
+            try:
+                app.apply_recipe(recipe)
+                app.simulation = sim
+                app.update_devices(devices)
+                with patch.object(QFileDialog, "getOpenFileName", return_value=(str(resource), "")):
+                    app.bind_lab_template()
+                path = project.plans / "checked.json"
+                with patch.object(QFileDialog, "getSaveFileName", return_value=(str(path), "")):
+                    app.save_recipe()
+                self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["analysis_template"],
+                                 "project:/resources/control.lab-template.json")
+                app.detach_lab_template()
+                self.assertEqual(app.recipe().analysis_template, "")
+                app.apply_recipe(Recipe.load(path))
+                app.run_experiment()
+                deadline = monotonic() + 15
+                while app.busy and monotonic() < deadline:
+                    self.application.processEvents()
+                    sleep(0.01)
+                self.assertFalse(app.busy)
+                self.assertTrue(app.last_directory)
+                passed_dir = Path(app.last_directory)
+                report = read_report(passed_dir)
+                self.assertEqual(report["status"], "within_tolerance")
+                self.assertAlmostEqual(report["metrics"]["rmse"], 0.0)
+                self.assertEqual(report["input"]["results_sha256"], file_digest(passed_dir / "results.csv"))
+                with patch.object(app, "show_json") as show:
+                    app.results.lab_check_requested.emit(describe_run(passed_dir))
+                    self.assertEqual(show.call_args.args[1]["status"], "within_tolerance")
+
+                profile = root / "outside.json"
+                replace(sim.profile, signal_peak_v=sim.profile.signal_peak_v * 2).save(profile)
+                output = StringIO()
+                with redirect_stdout(output):
+                    code = cli_main(["run", str(path), "--demo", "--sample-profile", str(profile), "--format", "events"])
+                events = [json.loads(line) for line in output.getvalue().splitlines()]
+                self.assertEqual((code, events[-1]["status"], events[-1]["analysis_status"]),
+                                 (3, "out_of_limit", "out_of_tolerance"))
+                self.assertEqual(next(event["status"] for event in events if event["event"] == "analysis_check"),
+                                 "out_of_tolerance")
+                failed_dir = Path(events[-1]["archive"])
+                self.assertEqual(read_report(failed_dir)["status"], "out_of_tolerance")
+                self.assertEqual(Path(events[-1]["analysis_check"]), failed_dir / ANALYSIS_CHECK_FILE)
+
+                incompatible = replace(recipe, steps=(Step("owon", "measure", {"channel": 1}),),
+                                       analysis_template=str(resource))
+                state, _, unmatched = run_recipe(incompatible, devices, sim, project.archive, Event(), lambda *_: None)
+                self.assertEqual(state, "failed")
+                self.assertEqual(read_report(unmatched)["status"], "unavailable")
+
+                resource.unlink()
+                snapshot_recipe = Recipe.load(passed_dir / "recipe.json")
+                self.assertEqual(Path(snapshot_recipe.analysis_template), passed_dir / ANALYSIS_TEMPLATE_FILE)
+                cancel = Event()
+                state, _, cancelled = run_recipe(snapshot_recipe, devices, sim, project.archive, cancel,
+                                                  lambda event, _: cancel.set() if event == "directory" else None)
+                self.assertEqual(state, "cancelled")
+                self.assertEqual(read_report(cancelled)["status"], "skipped")
+            finally:
+                app.close()
+                self.application.processEvents()
 
     def test_comparison_limits_are_inclusive_and_can_be_set_independently(self):
         metrics = {"rmse": 0.25, "max_abs": 0.5}

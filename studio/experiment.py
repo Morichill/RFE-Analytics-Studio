@@ -12,6 +12,7 @@ from uuid import uuid4
 from .formulas import calculate_columns, compile_formula, evaluate, ordered_calculations
 from .datasets import RECORD_MODES, RunDataset
 from .error_details import describe_error
+from .file_io import atomic_json
 from .flow import FlowBlock, Monitor, READ_ONLY, Retry, compile_flow, walk_flow
 from .model import ACTIONS, NAMES, Cancelled, Device, pause
 from .metrology import Calibration, Uncertainty
@@ -223,6 +224,7 @@ class Recipe:
     uncertainty: Uncertainty | None = None
     storage_mode: str = "both"
     repeat_of: str = ""
+    analysis_template: str = ""
 
     def normalized(self):
         if not isinstance(self.name, str) or not self.name.strip():
@@ -244,6 +246,8 @@ class Recipe:
             raise ValueError("Неизвестный режим записи данных")
         if not isinstance(self.repeat_of, str) or len(self.repeat_of) > 1024:
             raise ValueError("Некорректная ссылка на исходный прогон")
+        if not isinstance(self.analysis_template, str) or "\x00" in self.analysis_template:
+            raise ValueError("Некорректный путь к шаблону анализа")
         if not isinstance(self.calibrations, (list, tuple)) or len(self.calibrations) > 40:
             raise ValueError("Допустимо до 40 паспортов калибровки")
         calibrations = tuple(item.normalized() for item in self.calibrations)
@@ -318,7 +322,7 @@ class Recipe:
             metadata = RunMetadata(sample.code, metadata.operator, metadata.notes)
         return Recipe(self.name.strip(), repeats, tuple(normalized), sweep, metadata, table, sample,
                       self.revision, variables, generated, flow, self.disk_reserve_mib, telemetry, services, parallel, sync,
-                      calibrations, self.uncertainty, self.storage_mode, self.repeat_of)
+                      calibrations, self.uncertainty, self.storage_mode, self.repeat_of, self.analysis_template)
 
     def normalized_cycles(self, steps):
         if not isinstance(self.cycle_table, (tuple, list)):
@@ -371,10 +375,13 @@ class Recipe:
     @classmethod
     def load(cls, path):
         from .projects import map_plan_paths, project_root_for, resolve_reference
-        data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+        path = Path(path)
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
         if isinstance(data, dict):
             root = project_root_for(path)
             map_plan_paths(data, lambda value: resolve_reference(root, value))
+            if isinstance(data.get("analysis_template"), str) and data["analysis_template"]:
+                data["analysis_template"] = str((path.parent / data["analysis_template"]).resolve())
         return cls.from_data(data)
 
     @classmethod
@@ -396,7 +403,8 @@ class Recipe:
                        SyncSettings(**data.get("sync", {})),
                        tuple(Calibration.from_data(item) for item in data.get("calibrations", ())),
                        Uncertainty(**data["uncertainty"]) if data.get("uncertainty") else None,
-                       data.get("storage_mode", "both"), data.get("repeat_of", "")).normalized()
+                       data.get("storage_mode", "both"), data.get("repeat_of", ""),
+                       data.get("analysis_template", "")).normalized()
         except (KeyError, TypeError, AttributeError) as error:
             raise ValueError("Некорректная структура файла эксперимента") from error
 
@@ -516,6 +524,11 @@ def run_recipe(recipe, devices, instruments, directory, cancel, events, stand=No
     from .methods import MethodPoint, method_limit_message
 
     recipe = recipe.normalized()
+    template = None
+    if recipe.analysis_template:
+        from .lab_run import ANALYSIS_CHECK_FILE, ANALYSIS_TEMPLATE_FILE, analysis_report, check_run_analysis, load_run_template
+
+        template, template_snapshot = load_run_template(recipe)
     if recipe.parallel and getattr(instruments, "replay", None) is not None:
         raise ValueError("Для повтора записи отключите параллельные группы в сценарии")
     bound = bind_recipe(recipe, devices, stand)
@@ -544,7 +557,11 @@ def run_recipe(recipe, devices, instruments, directory, cancel, events, stand=No
     disk.check(base)
     directory = base / (datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid4().hex[:8])
     directory.mkdir(parents=True)
-    recipe.save(directory / "recipe.json")
+    archived_recipe = recipe
+    if template is not None:
+        (directory / ANALYSIS_TEMPLATE_FILE).write_bytes(template_snapshot)
+        archived_recipe = replace(recipe, analysis_template=ANALYSIS_TEMPLATE_FILE)
+    archived_recipe.save(directory / "recipe.json")
     events("directory", str(directory))
     owned = set()
     clock = RunClock(recipe.sync)
@@ -581,6 +598,7 @@ def run_recipe(recipe, devices, instruments, directory, cancel, events, stand=No
             **({"invocation": invocation} if invocation is not None else {}),
         })
         state = "completed"
+        measurements_finished = False
         detail = ""
         tolerance_failures = 0
         interval = None
@@ -967,6 +985,7 @@ def run_recipe(recipe, devices, instruments, directory, cancel, events, stand=No
                     if step_failed and step.limit.stop_on_fail:
                         raise LimitReached(f"Цикл {cycle}, шаг {index} · {method_limit_message(method, step.limit.parameter)}")
             pause(cancel)
+            measurements_finished = True
         except Cancelled as error:
             state, detail = "cancelled", control.cancel_reason if control and cancel.is_set() else str(error)
         except LimitReached as error:
@@ -1011,13 +1030,37 @@ def run_recipe(recipe, devices, instruments, directory, cancel, events, stand=No
                                     "endpoints": endpoints, "difference": difference, "status": status})
                 if state == "completed" and status in ("out_of_limit", "incomplete"):
                     state, detail = "out_of_limit", f"Контроль дрейфа · {item.reference} · {status}"
+            if template is not None:
+                report = analysis_report(template, template_snapshot)
+                if measurements_finished and state in ("completed", "out_of_limit"):
+                    stream.flush()
+                    try:
+                        report.update(check_run_analysis(template, directory, lambda: pause(cancel)))
+                    except Cancelled as error:
+                        state, detail = "cancelled", control.cancel_reason if control else str(error)
+                        report.update(status="skipped", detail=detail)
+                    except (OSError, ValueError, TypeError) as error:
+                        report.update(status="unavailable", detail=str(error))
+                else:
+                    report.update(status="skipped", detail=detail or state)
+                try:
+                    atomic_json(directory / ANALYSIS_CHECK_FILE, report)
+                except OSError as error:
+                    report.update(status="unavailable", detail=str(error))
+                if report["status"] in ("out_of_tolerance", "unavailable"):
+                    analysis_status = ("Проверка по шаблону · вне допуска" if report["status"] == "out_of_tolerance"
+                                       else f"Не удалось проверить допуски по шаблону · {report['detail']}")
+                    detail = "\n".join(filter(None, (detail, analysis_status)))
+                    if state == "completed":
+                        state = "out_of_limit" if report["status"] == "out_of_tolerance" else "failed"
+                json_line(journal, {"event": "analysis_check", "time": timestamp(), **report})
+                events("analysis_check", report)
             replay = getattr(instruments, "replay", None)
             json_line(journal, {"event": "finish", "time": timestamp(), "status": state,
                                 "detail": detail, "limit_failures": tolerance_failures,
                                 **({"replay": replay.context()} if replay is not None else {}),
                                 "elapsed_s": round(monotonic() - started, 3)})
             stream.flush()
-            from .datasets import atomic_json
             dataset.manifest(state, detail, monotonic() - started)
             try:
                 atomic_json(directory / "performance.json", timings.report())

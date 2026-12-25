@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
 )
 from .localized_widgets import (
     QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QInputDialog,
-    QLineEdit, QMainWindow, QMenuBar, QMessageBox, QPlainTextEdit, QSpinBox,
+    QLineEdit, QMainWindow, QMenu, QMenuBar, QMessageBox, QPlainTextEdit, QSpinBox,
     QTableWidget, PlotWidget,
 )
 
@@ -195,6 +195,7 @@ class Studio(QMainWindow):
         self.calibrations, self.uncertainty = (), None
         self.storage_mode = "both"
         self.repeat_of = ""
+        self.analysis_template = ""
         self.catalog_search = ""
         self.disk_reserve_mib = 64
         self.telemetry_settings = TelemetrySettings()
@@ -391,6 +392,7 @@ class Studio(QMainWindow):
                 page.lab_requested.connect(self.open_lab)
                 page.lab_batch_requested.connect(self.open_lab_batch)
                 page.lab_template_requested.connect(self.open_lab_template)
+                page.lab_check_requested.connect(self.show_lab_check)
                 page.simulation_requested.connect(self.prepare_simulation_comparison)
                 page.statistics_requested.connect(self.open_statistics)
                 page.layers_requested.connect(self.load_layers)
@@ -615,12 +617,19 @@ class Studio(QMainWindow):
         self.plan_button.clicked.connect(self.plan_options)
         self.sample_button = button("Образец…")
         self.sample_button.clicked.connect(self.select_sample)
+        self.analysis_template_button = button("Шаблон анализа")
+        analysis_menu = QMenu(self.analysis_template_button)
+        analysis_menu.addAction("Привязать шаблон анализа…").triggered.connect(self.bind_lab_template)
+        self.detach_lab_template_action = analysis_menu.addAction("Отвязать шаблон анализа")
+        self.detach_lab_template_action.triggered.connect(self.detach_lab_template)
+        self.analysis_template_button.setMenu(analysis_menu)
         self.load_button.clicked.connect(self.load_recipe)
         self.save_button.clicked.connect(self.save_recipe)
         setup.addWidget(self.load_button)
         setup.addWidget(self.save_button)
         setup.addWidget(self.plan_button)
         setup.addWidget(self.sample_button)
+        setup.addWidget(self.analysis_template_button)
         page.addLayout(setup)
         sweep = QHBoxLayout()
         self.frequency_plan = QCheckBox("Развёртка Е7-28 по циклам")
@@ -2132,6 +2141,7 @@ class Studio(QMainWindow):
     def set_enabled(self, enabled):
         for control in (self.toggle, self.scan, self.addresses, self.stand_button, self.recipe_name, self.repeats, self.load_button,
                         self.save_button, self.start_button, self.output, self.choose_output, self.plan_button,
+                        self.analysis_template_button,
                         self.validate_button, self.sample_button, self.blocks_button, self.revisions_button,
                         self.variables_button, self.queue_add, self.estimate_button, self.recovery_button, self.power_program,
                         self.recording_button,
@@ -2181,7 +2191,8 @@ class Studio(QMainWindow):
                       self.plan_metadata, self.cycle_table, self.sample, self.revision, self.variables,
                       self.sweep_plan, self.flow, self.disk_reserve_mib, self.telemetry_settings,
                       self.service_settings, self.parallel, self.sync_settings,
-                      self.calibrations, self.uncertainty, self.storage_mode, self.repeat_of).normalized()
+                      self.calibrations, self.uncertainty, self.storage_mode, self.repeat_of,
+                      self.analysis_template).normalized()
 
     def edit_variables(self):
         if self.busy:
@@ -2237,9 +2248,13 @@ class Studio(QMainWindow):
             self.redraw_steps(self.table.currentRow())
 
     def validate_plan(self):
+        from .lab_run import load_run_template
+
         try:
             recipe = self.recipe()
-        except ValueError as error:
+            if recipe.analysis_template:
+                load_run_template(recipe)
+        except (OSError, ValueError) as error:
             QMessageBox.warning(self, "Проверка плана", str(error))
             return
         active = sum(step.enabled for step in recipe.steps)
@@ -2287,7 +2302,8 @@ class Studio(QMainWindow):
         return (self.recipe_name.text(), self.repeats.value(), sweep, self.plan_metadata,
                 self.sample, tuple(self.steps), tuple(dict(row) for row in self.cycle_table), self.variables,
                 self.sweep_plan, self.flow, self.disk_reserve_mib, self.telemetry_settings, self.service_settings,
-                self.parallel, self.sync_settings, self.calibrations, self.uncertainty, self.storage_mode, self.repeat_of)
+                self.parallel, self.sync_settings, self.calibrations, self.uncertainty, self.storage_mode, self.repeat_of,
+                self.analysis_template)
 
     def refresh_plan_info(self):
         active = sum(step.enabled for step in self.steps)
@@ -2304,6 +2320,10 @@ class Studio(QMainWindow):
             text += f"  ·  Версия {self.revision[:8]}"
         if self.variables:
             text += f"  ·  Переменных: {len(self.variables)}"
+        if self.analysis_template:
+            text += f"  ·  {tr('Шаблон анализа')} {Path(self.analysis_template).name}"
+        self.detach_lab_template_action.setEnabled(bool(self.analysis_template))
+        self.analysis_template_button.setToolTip(self.analysis_template)
         if self.saved_draft is not None and self.saved_draft != self.draft_signature():
             text += "  ·  Изменён"
         self.plan_info.setText(text)
@@ -2755,6 +2775,7 @@ class Studio(QMainWindow):
         self.calibrations, self.uncertainty = recipe.calibrations, recipe.uncertainty
         self.storage_mode = recipe.storage_mode
         self.repeat_of = recipe.repeat_of
+        self.analysis_template = recipe.analysis_template
         self.disk_reserve_mib = recipe.disk_reserve_mib
         self.telemetry_settings = recipe.telemetry
         self.service_settings = recipe.services
@@ -2937,6 +2958,46 @@ class Studio(QMainWindow):
 
     def lab_template_folder(self):
         return (self.project.resources if self.project else self.state_path) / "lab-templates"
+
+    def bind_lab_template(self):
+        from .lab_run import load_analysis_template
+        from .lab_templates import TEMPLATE_FILTER
+
+        if self.busy:
+            return
+        folder = self.lab_template_folder()
+        path, _ = QFileDialog.getOpenFileName(self, "Привязать шаблон анализа",
+                                               self.analysis_template or str(folder if folder.is_dir() else folder.parent),
+                                               TEMPLATE_FILTER)
+        if not path:
+            return
+        try:
+            load_analysis_template(path)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "Шаблон анализа", tr(str(error)))
+            return
+        self.analysis_template = str(Path(path).resolve())
+        self.refresh_plan_info()
+
+    def detach_lab_template(self):
+        self.analysis_template = ""
+        self.refresh_plan_info()
+
+    def show_lab_check(self, run):
+        from .lab_run import ANALYSIS_CHECK_FILE
+
+        if run is None:
+            return
+        path = run.directory / ANALYSIS_CHECK_FILE
+        title = "Проверка по шаблону анализа"
+        if not path.is_file():
+            QMessageBox.information(self, title, "В архиве нет проверки по шаблону")
+            return
+        try:
+            report = json.loads(path.read_text(encoding="utf-8-sig"))
+            self.show_json(title, report)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, title, str(error))
 
     def open_lab_template(self):
         from .lab_batch_dialog import BatchSelectionDialog
@@ -3806,6 +3867,11 @@ class Studio(QMainWindow):
         dialog.open()
 
     def on_event(self, event, data):
+        if event == "analysis_check":
+            labels = {"within_tolerance": "В допуске", "out_of_tolerance": "Вне допуска",
+                      "unavailable": "Проверка недоступна", "skipped": "Проверка пропущена"}
+            self.log.appendPlainText(f"{tr('Проверка по шаблону анализа')} · {tr(labels[data['status']])}")
+            return
         if event == "problem":
             self.record_problem(*data)
         elif event == "failure_details":

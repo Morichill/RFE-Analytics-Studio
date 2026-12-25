@@ -320,6 +320,7 @@ class Scenario:
         self.inventory_notes = []
         self.unavailable_devices = []
         self.failure = None
+        self.analysis_status = None
         self.mode = "demo" if args.demo else "stand" if args.stand else "offline"
 
     def prepare(self, stack):
@@ -359,6 +360,13 @@ class Scenario:
                            path=str(record_path))
         if not args.replay:
             validate_resources(recipe)
+        if recipe.analysis_template:
+            from .lab_run import load_run_template
+
+            try:
+                load_run_template(recipe)
+            except (OSError, ValueError) as error:
+                raise CliError("analysis_template_invalid", str(error), path=recipe.analysis_template) from error
         changes = changing_steps(recipe)
         is_run = args.command == "run"
         allowed = getattr(args, "allow_changes", False)
@@ -448,6 +456,9 @@ class Scenario:
             self.emit.progress(event, data=data, cycle=cycle, step=step)
         elif event == "failure_details":
             self.failure = data
+        elif event == "analysis_check":
+            self.analysis_status = data["status"]
+            self.emit.progress(event, **data)
         elif event == "simulation_issue":
             cycle, detail = data
             self.emit.progress(event, cycle=cycle, **detail)
@@ -466,6 +477,13 @@ class Scenario:
                    "signal": self.interruption}
         if self.failure:
             outcome["technical"] = self.failure
+        if self.analysis_status is not None:
+            from .lab_run import ANALYSIS_CHECK_FILE
+
+            outcome["analysis_status"] = self.analysis_status
+            report = location / ANALYSIS_CHECK_FILE
+            if report.is_file():
+                outcome["analysis_check"] = str(report)
         if replay := getattr(backend, "replay", None):
             outcome["replay"] = replay.context()
         if isinstance(backend, ExchangeRecorder):

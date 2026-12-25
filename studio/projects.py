@@ -223,8 +223,9 @@ def map_plan_paths(data, transform):
         if (isinstance(item, dict) and isinstance(item.get("name"), str) and item["name"] in file_variables
                 and isinstance(item.get("value"), str) and item["value"]):
             item["value"] = transform(item["value"])
-    if isinstance(data.get("repeat_of"), str) and data["repeat_of"]:
-        data["repeat_of"] = transform(data["repeat_of"])
+    for key in ("repeat_of", "analysis_template"):
+        if isinstance(data.get(key), str) and data[key]:
+            data[key] = transform(data[key])
     return data
 
 

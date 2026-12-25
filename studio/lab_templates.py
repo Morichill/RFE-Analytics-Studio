@@ -28,9 +28,17 @@ class BatchTemplate:
 
     @classmethod
     def load(cls, path):
-        if path.stat().st_size > MAX_TEMPLATE_BYTES:
+        return cls.load_snapshot(path)[0]
+
+    @classmethod
+    def load_snapshot(cls, path):
+        if not path.is_file():
+            raise ValueError(f"Файл шаблона анализа недоступен · {path}")
+        with path.open("rb") as stream:
+            raw = stream.read(MAX_TEMPLATE_BYTES + 1)
+        if len(raw) > MAX_TEMPLATE_BYTES:
             raise ValueError("Файл шаблона пакетного анализа слишком велик")
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        data = json.loads(raw.decode("utf-8-sig"))
         try:
             if type(data["schema"]) is not int or data["schema"] != 1 or data["kind"] != TEMPLATE_KIND:
                 raise ValueError
@@ -68,9 +76,10 @@ class BatchTemplate:
                                              or not all(map(isfinite, base.metrics.values()))):
                 raise ValueError
             analysis = replace(Analysis.prepare(preset, ()), functions=functions, default_labels=defaults)
-            return cls(path.stem.removesuffix(".lab-template"), analysis, series, cycle,
-                       tuple(region) if region is not None else None, restore_order, base,
-                       ComparisonLimits(**data["limits"]))
+            template = cls(path.stem.removesuffix(".lab-template"), analysis, series, cycle,
+                           tuple(region) if region is not None else None, restore_order, base,
+                           ComparisonLimits(**data["limits"]))
+            return template, raw
         except (KeyError, TypeError, ValueError, OverflowError) as error:
             raise ValueError("Неверный формат шаблона пакетного анализа") from error
 

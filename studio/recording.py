@@ -140,6 +140,8 @@ def recover_active_part(location, manifest, boundary):
 
 def run_recording(recipe, plan, devices, backend, root, cancel, events, stand, resume=None):
     recipe = recipe.normalized()
+    if recipe.analysis_template:
+        raise ValueError("Проверка по шаблону доступна при обычном запуске сценария")
     plan = plan.normalized(recipe)
     bound = bind_recipe(recipe, devices, stand)
     snapshot = list(device_snapshot(bound))
