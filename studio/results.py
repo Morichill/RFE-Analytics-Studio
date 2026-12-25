@@ -349,6 +349,7 @@ class ResultsPage(QWidget):
     analysis_requested = Signal(object, object, int, object)
     lab_requested = Signal()
     lab_batch_requested = Signal()
+    lab_template_requested = Signal()
     statistics_requested = Signal(object, object, int)
     repeat_requested = Signal(object)
     layers_requested = Signal(object, object, int, object)
@@ -465,6 +466,7 @@ class ResultsPage(QWidget):
                                  ("Свести два способа измерения", self.compare_methods),
                                  ("Применить функцию к ряду…", self.lab_requested.emit),
                                  ("Пакетный анализ…", self.lab_batch_requested.emit),
+                                 ("Применить шаблон пакетного анализа…", self.lab_template_requested.emit),
                                  ("Повторить конфигурацию", self.repeat_run),
                                  ("Открыть исходный прогон", self.open_repeat_source),
                                  ("Собрать обзор", self.bundle), ("Сохранить векторный график", self.save_vector),

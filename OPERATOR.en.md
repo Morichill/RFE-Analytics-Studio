@@ -141,6 +141,8 @@ Choose a reference curve and turn on Show deviations to plot each compatible run
 
 Set either or both tolerances for RMSE and maximum absolute deviation in the output units. A blank field disables its check. Equality with a limit is within tolerance. Exceeding any configured limit marks the run out of tolerance. The export records the limits and the status for each comparable row.
 
+After selecting the reference curve, choose Save template. The JSON file contains its samples, the function and its dependencies, the input bindings, the series settings and the tolerances. To check new archived runs, choose Analysis → Apply batch analysis template, select the JSON file and select the runs. Studio restores the saved reference and tolerances.
+
 ## Command line
 
 Use `validate` to check a recipe and `run` to execute it. Add `--demo` for the simulator or use `--stand` to select an instrument bench. Live operations that can change instrument state require `--allow-changes`. You can pass commands to `Start Portable.cmd`, for example `Start Portable.cmd validate examples/demo-1000.json --demo`.

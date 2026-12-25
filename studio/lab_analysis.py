@@ -1,5 +1,5 @@
 import csv
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import json
 from math import isfinite
 from pathlib import Path
@@ -60,6 +60,7 @@ class Analysis:
     preset: SavedFunction
     sources: tuple[str | float, ...]
     functions: tuple[LabFunction, ...]
+    default_labels: tuple[str, str] = field(default_factory=lambda: (tr("Отсчёт"), tr("Результат")))
 
     @classmethod
     def prepare(cls, preset, library):
@@ -81,8 +82,8 @@ class Analysis:
         if axis is not None and (axis.ndim != 1 or values.shape != axis.shape):
             raise ValueError("axis и out должны быть рядами одинаковой длины")
         default_axis = provenance["x_label"] if axis is not None and np.array_equal(axis, x) else ""
-        xlabel = self.preset.axis_label or default_axis or tr("Отсчёт")
-        ylabel = self.preset.result_label or tr("Результат")
+        xlabel = self.preset.axis_label or default_axis or self.default_labels[0]
+        ylabel = self.preset.result_label or self.default_labels[1]
         return axis, values, xlabel, ylabel, metrics
 
 
@@ -107,6 +108,7 @@ class BatchRow:
     scalar: float | None = None
     metrics: dict | None = None
     error: str = ""
+    reference_snapshot: bool = False
 
     @property
     def result_points(self):
@@ -121,6 +123,7 @@ class BatchResult:
     region: tuple[float, float] | None
     restore_order: bool
     rows: tuple[BatchRow, ...]
+    template_name: str = ""
 
     @property
     def metric_names(self):
@@ -210,10 +213,11 @@ def compare_to_reference(result, reference_index):
     return BatchComparison(reference_index, tuple(deviations))
 
 
-def analyze_batch(analysis, runs, series, cycle, region, restore_order, *, check_cancel, progress):
-    if not 2 <= len(runs) <= MAX_BATCH_RUNS or len({run.directory for run in runs}) != len(runs):
-        raise ValueError(tr("Выберите от двух до {0} разных прогонов.").format(MAX_BATCH_RUNS))
-    rows = []
+def analyze_batch(analysis, runs, series, cycle, region, restore_order, *, check_cancel, progress, template=None):
+    rows = [template.reference] if template is not None else []
+    if not 2 <= len(runs) + len(rows) <= MAX_BATCH_RUNS or len({run.directory for run in runs}) != len(runs):
+        raise ValueError(tr("Выберите от одного до {0} новых прогонов.").format(MAX_BATCH_RUNS - 1) if rows
+                         else tr("Выберите от двух до {0} разных прогонов.").format(MAX_BATCH_RUNS))
     for number, run in enumerate(runs, 1):
         check_cancel()
         progress(number, len(runs), run)
@@ -233,7 +237,7 @@ def analyze_batch(analysis, runs, series, cycle, region, restore_order, *, check
         except (OSError, ValueError, TypeError) as error:
             rows.append(BatchRow(run, provenance, error=tr(str(error))))
     check_cancel()
-    return BatchResult(analysis, series, cycle, region, restore_order, tuple(rows))
+    return BatchResult(analysis, series, cycle, region, restore_order, tuple(rows), template.name if template else "")
 
 
 def write_analysis_csv(target, rows, metadata, source_directories):
@@ -302,8 +306,10 @@ def export_batch(target, result, comparison=None, limits=ComparisonLimits()):
         details.append(detail)
     metadata = {"schema": 1, "kind": "lab_batch", **result.analysis.record(), "series": asdict(result.series),
                 "cycle": result.cycle, "region": result.region, "restore_order": result.restore_order, "runs": details}
+    if result.template_name:
+        metadata["template"] = result.template_name
     if comparison is not None:
         metadata["comparison"] = {"reference_run": reference_run, "grid": "reference_samples",
                                   "interpolation": "linear", "extrapolation": False,
                                   "difference": "run_minus_reference", "tolerances": asdict(limits)}
-    write_analysis_csv(target, rows, metadata, (row.run.directory for row in result.rows))
+    write_analysis_csv(target, rows, metadata, (row.run.directory for row in result.rows if not row.reference_snapshot))

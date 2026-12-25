@@ -9,6 +9,7 @@ from .lab_analysis import (
     COMPARISON_FIELDS, MAX_BATCH_RUNS, TOLERANCE_LABELS, Analysis, ComparisonLimits, CurveDeviation,
     compare_to_reference, export_batch,
 )
+from .lab_templates import TEMPLATE_FILTER, save_batch_template
 from .localization import tr
 from .localized_widgets import (
     QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QLabel, QLineEdit, QMessageBox, PlotWidget, QTableWidget,
@@ -17,12 +18,13 @@ from .widgets import button
 
 
 class BatchSelectionDialog(QDialog):
-    def __init__(self, library, runs, reference, series, cycle, region, parent):
+    def __init__(self, library, runs, reference, series, cycle, region, parent, *, template=None):
         super().__init__(parent)
         self.setWindowTitle("Пакетный анализ")
         self.resize(690, 480)
         self.library = library
         self.runs = runs
+        self.template = template
         self.analysis = None
         self.selected_runs = ()
         layout = QVBoxLayout(self)
@@ -32,25 +34,31 @@ class BatchSelectionDialog(QDialog):
         if region is not None:
             description.append(f"X: {region[0]:.8g} … {region[1]:.8g}")
         layout.addWidget(QLabel(" · ".join(description)))
-        form = QFormLayout()
-        self.function = QComboBox()
-        for name in sorted(library):
-            self.function.addItem(name, name)
-        self.inputs = QLineEdit()
-        self.inputs.setPlaceholderText("x, y, 15")
-        form.addRow("Функции проекта", self.function)
-        form.addRow("Источники аргументов", self.inputs)
-        layout.addLayout(form)
-        self.arguments = QLabel()
-        layout.addWidget(self.arguments)
-        self.function.currentIndexChanged.connect(self.load_inputs)
-        self.load_inputs()
-        layout.addWidget(QLabel(tr("Выберите от двух до {0} разных прогонов.").format(MAX_BATCH_RUNS)))
+        if template is None:
+            form = QFormLayout()
+            self.function = QComboBox()
+            for name in sorted(library):
+                self.function.addItem(name, name)
+            self.inputs = QLineEdit()
+            self.inputs.setPlaceholderText("x, y, 15")
+            form.addRow("Функции проекта", self.function)
+            form.addRow("Источники аргументов", self.inputs)
+            layout.addLayout(form)
+            self.arguments = QLabel()
+            layout.addWidget(self.arguments)
+            self.function.currentIndexChanged.connect(self.load_inputs)
+            self.load_inputs()
+        else:
+            layout.addWidget(QLabel(f"{template.name} · {template.analysis.preset.function.name}"))
+            layout.addWidget(QLabel(f"{tr('Сохранённая опорная кривая')} · {template.reference.run.caption}"))
+        prompt = ("Выберите от двух до {0} разных прогонов." if template is None
+                  else "Выберите от одного до {0} новых прогонов.")
+        layout.addWidget(QLabel(tr(prompt).format(MAX_BATCH_RUNS - int(template is not None))))
         self.listing = QListWidget()
         self.listing.setAccessibleName(tr("Архивные прогоны"))
         self.listing.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
         self.listing.addItems([run.caption for run in runs])
-        self.listing.setCurrentRow(runs.index(reference))
+        self.listing.setCurrentRow(runs.index(reference) if reference in runs else 0)
         layout.addWidget(self.listing, 1)
         actions = QHBoxLayout()
         layout.addLayout(actions)
@@ -70,10 +78,15 @@ class BatchSelectionDialog(QDialog):
     def apply(self):
         selected = tuple(self.runs[item.row()] for item in sorted(self.listing.selectedIndexes(), key=lambda item: item.row()))
         try:
-            if not 2 <= len(selected) <= MAX_BATCH_RUNS:
-                raise ValueError(tr("Выберите от двух до {0} разных прогонов.").format(MAX_BATCH_RUNS))
-            preset = replace(self.library[self.function.currentData()], inputs=self.inputs.text())
-            self.analysis = Analysis.prepare(preset, self.library.values())
+            if self.template is None:
+                if not 2 <= len(selected) <= MAX_BATCH_RUNS:
+                    raise ValueError(tr("Выберите от двух до {0} разных прогонов.").format(MAX_BATCH_RUNS))
+                preset = replace(self.library[self.function.currentData()], inputs=self.inputs.text())
+                self.analysis = Analysis.prepare(preset, self.library.values())
+            else:
+                if not 1 <= len(selected) < MAX_BATCH_RUNS:
+                    raise ValueError(tr("Выберите от одного до {0} новых прогонов.").format(MAX_BATCH_RUNS - 1))
+                self.analysis = self.template.analysis
         except ValueError as error:
             QMessageBox.warning(self, self.windowTitle(), tr(str(error)))
             return
@@ -82,18 +95,20 @@ class BatchSelectionDialog(QDialog):
 
 
 class BatchResultsDialog(QDialog):
-    def __init__(self, result, parent):
+    def __init__(self, result, parent, *, template=None, template_folder=None):
         super().__init__(parent)
         self.setWindowTitle("Пакетный анализ")
         self.resize(980, 670)
         self.result = result
+        self.template_folder = template_folder
         self.comparison = None
         self.comparison_metrics = ()
         self.limits = ComparisonLimits()
         layout = QVBoxLayout(self)
-        passed = sum(not row.error for row in result.rows)
+        measured = [row for row in result.rows if not row.reference_snapshot]
+        passed = sum(not row.error for row in measured)
         layout.addWidget(QLabel(tr("{0} · обработано {1} из {2} прогонов").format(
-            result.analysis.preset.function.name, passed, len(result.rows))))
+            result.analysis.preset.function.name, passed, len(measured))))
         self.axes = QComboBox()
         self.axes.setAccessibleName(tr("Оси графиков"))
         groups = dict.fromkeys(row.curve[2:] for row in result.rows if row.curve is not None)
@@ -157,7 +172,8 @@ class BatchResultsDialog(QDialog):
             self.table.setItem(index, 0, checked)
             metrics = row.metrics or {}
             numbers = (row.scalar, *(metrics.get(name) for name in names))
-            cells = (row.run.caption, tr("Ошибка" if row.error else "Готово"), str(row.result_points),
+            status = "Сохранённая опорная кривая" if row.reference_snapshot else "Ошибка" if row.error else "Готово"
+            cells = (row.run.caption, tr(status), str(row.result_points),
                      *("" if value is None else f"{value:.8g}" for value in numbers), row.error)
             for column, value in enumerate(cells, 1):
                 cell = QTableWidgetItem(value)
@@ -179,6 +195,11 @@ class BatchResultsDialog(QDialog):
         self.export_button = button("Экспорт таблицы метрик…")
         self.export_button.clicked.connect(self.export_metrics)
         actions.addWidget(self.export_button)
+        self.save_template_button = button("Сохранить шаблон…")
+        self.save_template_button.setEnabled(False)
+        self.save_template_button.setVisible(template_folder is not None)
+        self.save_template_button.clicked.connect(self.save_template)
+        actions.addWidget(self.save_template_button)
         close = button("Закрыть")
         close.clicked.connect(self.accept)
         actions.addWidget(close)
@@ -187,6 +208,11 @@ class BatchResultsDialog(QDialog):
             self.differences.toggled.connect(self.draw_curves)
             self.rmse_limit.textChanged.connect(self.update_tolerances)
             self.max_abs_limit.textChanged.connect(self.update_tolerances)
+            if template is not None:
+                for field, value in ((self.rmse_limit, template.limits.rmse), (self.max_abs_limit, template.limits.max_abs)):
+                    if value is not None:
+                        field.setText(str(value))
+                self.reference.setCurrentIndex(self.reference.findData(0))
 
     def toggle_curve(self, item):
         if item.column() == 0:
@@ -206,8 +232,8 @@ class BatchResultsDialog(QDialog):
             self.comparison_note.clear()
         self.differences.setEnabled(self.comparison is not None and
                                     any(isinstance(row, CurveDeviation) for row in self.comparison.rows))
-        self.rmse_limit.setEnabled(self.differences.isEnabled())
-        self.max_abs_limit.setEnabled(self.differences.isEnabled())
+        self.rmse_limit.setEnabled(self.comparison is not None)
+        self.max_abs_limit.setEnabled(self.comparison is not None)
         if not self.differences.isEnabled():
             self.differences.setChecked(False)
         for column in range(self.comparison_column, self.table.columnCount()):
@@ -243,6 +269,7 @@ class BatchResultsDialog(QDialog):
         self.tolerance_note.setText(error)
         self.tolerance_note.setVisible(bool(error))
         self.export_button.setEnabled(not error)
+        self.save_template_button.setEnabled(self.comparison is not None and not error)
         for index, metrics in enumerate(self.comparison_metrics):
             label = tr(TOLERANCE_LABELS.get(self.limits.verdict(metrics), ""))
             self.table.setItem(index, self.comparison_column, QTableWidgetItem(label))
@@ -283,3 +310,16 @@ class BatchResultsDialog(QDialog):
                 export_batch(Path(target), self.result, self.comparison, self.limits)
             except (OSError, ValueError) as error:
                 QMessageBox.warning(self, self.windowTitle(), tr(str(error)))
+
+    def save_template(self):
+        if not self.save_template_button.isEnabled() or self.template_folder is None:
+            return
+        try:
+            self.template_folder.mkdir(parents=True, exist_ok=True)
+            filename = self.result.analysis.preset.function.name + ".lab-template.json"
+            target, _ = QFileDialog.getSaveFileName(self, "Сохранить шаблон пакетного анализа",
+                                                     str(self.template_folder / filename), TEMPLATE_FILTER)
+            if target:
+                save_batch_template(Path(target), self.result, self.comparison, self.limits)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, self.windowTitle(), tr(str(error)))

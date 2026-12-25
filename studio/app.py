@@ -390,6 +390,7 @@ class Studio(QMainWindow):
                 page.analysis_requested.connect(self.open_analysis)
                 page.lab_requested.connect(self.open_lab)
                 page.lab_batch_requested.connect(self.open_lab_batch)
+                page.lab_template_requested.connect(self.open_lab_template)
                 page.simulation_requested.connect(self.prepare_simulation_comparison)
                 page.statistics_requested.connect(self.open_statistics)
                 page.layers_requested.connect(self.load_layers)
@@ -826,6 +827,7 @@ class Studio(QMainWindow):
         analysis = self.menuBar().addMenu("Анализ")
         analysis.addAction("Вычислительная лаборатория…").triggered.connect(self.open_lab)
         analysis.addAction("Пакетный анализ…").triggered.connect(self.open_lab_batch)
+        analysis.addAction("Применить шаблон пакетного анализа…").triggered.connect(self.open_lab_template)
         analysis.addAction("Редактор пользовательских функций…").triggered.connect(lambda: self.open_lab(editor=True))
         analysis.addAction("Анализ на примере…").triggered.connect(lambda: self.open_lab(example=True))
         release = self.menuBar().addMenu("Выпуск")
@@ -2906,7 +2908,7 @@ class Studio(QMainWindow):
         self.start_job("archive_lab", work, "Подготовка ряда для анализа…")
 
     def open_lab_batch(self):
-        from .lab_analysis import analyze_batch, read_library
+        from .lab_analysis import read_library
         from .lab_batch_dialog import BatchSelectionDialog
 
         if self.busy:
@@ -2931,10 +2933,52 @@ class Studio(QMainWindow):
             QMessageBox.warning(self, "Пакетный анализ", tr(str(error)))
             return
 
+        self.start_lab_batch(analysis, selected, series, cycle, region, restore_order)
+
+    def lab_template_folder(self):
+        return (self.project.resources if self.project else self.state_path) / "lab-templates"
+
+    def open_lab_template(self):
+        from .lab_batch_dialog import BatchSelectionDialog
+        from .lab_templates import TEMPLATE_FILTER, BatchTemplate
+
+        if self.busy:
+            return
+        folder = self.lab_template_folder()
+        target, _ = QFileDialog.getOpenFileName(self, "Применить шаблон пакетного анализа",
+                                                 str(folder if folder.is_dir() else folder.parent), TEMPLATE_FILTER)
+        if not target:
+            return
+        try:
+            template = BatchTemplate.load(Path(target))
+            root = self.output.text().strip()
+            known = {run.directory: run for run in discover_runs(root)} if root else {}
+            known.update({path: run for path, run in self.external_runs.items() if path not in known})
+            runs = list(known.values())
+            if not runs:
+                raise ValueError("Для применения шаблона нужен хотя бы один архивный прогон")
+            dialog = BatchSelectionDialog({}, runs, self.results.visible_run, template.series,
+                                          template.cycle, template.region, self, template=template)
+            accepted = dialog.exec() == QDialog.DialogCode.Accepted
+            selected = dialog.selected_runs
+            dialog.deleteLater()
+            if not accepted:
+                return
+        except (OSError, ValueError, TypeError) as error:
+            QMessageBox.warning(self, "Применить шаблон пакетного анализа", tr(str(error)))
+            return
+
+        self.start_lab_batch(template.analysis, selected, template.series, template.cycle,
+                             template.region, template.restore_order, template=template)
+
+    def start_lab_batch(self, analysis, selected, series, cycle, region, restore_order, *, template=None):
+        from .lab_analysis import analyze_batch
+
         def work():
-            return analyze_batch(analysis, selected, series, cycle, region, restore_order,
-                                 check_cancel=lambda: pause(self.cancel),
-                                 progress=lambda number, total, run: self.archive_copy_progress(number, total, run.caption))
+            result = analyze_batch(analysis, selected, series, cycle, region, restore_order, template=template,
+                                   check_cancel=lambda: pause(self.cancel),
+                                   progress=lambda number, total, run: self.archive_copy_progress(number, total, run.caption))
+            return result, template
 
         self.start_job("archive_lab_batch", work, "Обработка архивных прогонов…")
 
@@ -4040,7 +4084,8 @@ class Studio(QMainWindow):
                 from .lab_batch_dialog import BatchResultsDialog
 
                 self.status.setText("Пакетный анализ завершён")
-                dialog = BatchResultsDialog(result, self)
+                batch, template = result
+                dialog = BatchResultsDialog(batch, self, template=template, template_folder=self.lab_template_folder())
                 dialog.exec()
                 dialog.deleteLater()
         elif job == "archive_simulation_choices":

@@ -24,6 +24,7 @@ from studio.lab_analysis import (
 from studio.lab_batch_dialog import BatchResultsDialog, BatchSelectionDialog
 from studio.lab_dialog import LabDialog
 from studio.lab_math import LabFunction
+from studio.lab_templates import BatchTemplate
 from studio.localized_widgets import QFileDialog, QMessageBox
 from studio.projects import prepare_project
 from studio.results import Run, Series, describe_run, index_run, read_series
@@ -219,15 +220,18 @@ class AnalysisWorkbenchTests(unittest.TestCase):
             trace = next(series for series in index if series.trace)
             full = read_series(runs[0].directory, trace, 2, exact_limit=200_000)
             region = full.x[20], full.x[-20]
-            preset = SavedFunction(LabFunction("scaled", ("signal", "gain"), "out = signal * gain\nmetric_rms = rms(out)"),
+            preset = SavedFunction(LabFunction("scaled", ("signal", "gain"), "out = apply_gain(signal, gain)\nmetric_rms = rms(out)"),
                                    "y, 2", result_label="Amplitude")
+            dependency = SavedFunction(LabFunction("apply_gain", ("signal", "gain"), "out = signal * gain"))
             library = project.state / "lab-functions.json"
-            library.write_text(json.dumps({"schema": 1, "functions": [preset.record()]}), encoding="utf-8")
+            library.write_text(json.dumps({"schema": 1, "functions": [preset.record(), dependency.record()]}), encoding="utf-8")
+            template_path = project.resources / "lab-templates" / "scope.lab-template.json"
             settings = QSettings(str(root / "settings.ini"), QSettings.Format.IniFormat)
             with patch("studio.app.QSettings", return_value=settings):
                 app = Studio(demo=True, initial_scan=False, project=project, ui_language="en")
 
             def select(dialog):
+                dialog.function.setCurrentIndex(dialog.function.findData("scaled"))
                 self.assertEqual(dialog.function.currentData(), "scaled")
                 dialog.inputs.setText("y, 3")
                 dialog.listing.selectAll()
@@ -276,6 +280,10 @@ class AnalysisWorkbenchTests(unittest.TestCase):
                     self.assertEqual(dialog.table.item(1, column).text(), "Out of tolerance")
                     with patch.object(QFileDialog, "getSaveFileName", return_value=(str(root / "metrics.csv"), "")):
                         dialog.export_metrics()
+                    dialog.rmse_limit.setText("0.1")
+                    dialog.max_abs_limit.setText("0.5")
+                    with patch.object(QFileDialog, "getSaveFileName", return_value=(str(template_path), "")):
+                        dialog.save_template()
                     with self.assertRaisesRegex(ValueError, "вне исходного прогона"):
                         export_batch(runs[1].directory / "results.csv", dialog.result)
                 except Exception as error:
@@ -338,6 +346,68 @@ class AnalysisWorkbenchTests(unittest.TestCase):
                                        progress=lambda *_: None)
                 self.assertTrue(all(row.curve is None for row in result.rows))
                 self.assertAlmostEqual(result.rows[1].scalar, 2 * result.rows[0].scalar)
+
+                saved = BatchTemplate.load(template_path)
+                self.assertEqual(saved.analysis.sources, ("y", 3.0))
+                self.assertEqual(saved.analysis.functions, (dependency.function,))
+                self.assertEqual((saved.cycle, saved.region, saved.limits), (2, region, ComparisonLimits(0.1, 0.5)))
+                self.assertEqual(saved.reference.provenance["results_sha256"], digests[runs[0].directory.name])
+                broken = json.loads(template_path.read_text(encoding="utf-8"))
+                broken["reference"]["x"] = [0, 0, 1]
+                damaged_path = root / "damaged.json"
+                damaged_path.write_text(json.dumps(broken), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "Неверный формат шаблона"):
+                    BatchTemplate.load(damaged_path)
+                runs[0].directory.rename(root / "Archived reference")
+                library.unlink()
+                fresh = Simulator(0, profile=replace(template, signal_peak_v=1.2))
+                devices, _ = fresh.discover([])
+                status, details, fresh_run = run_recipe(Recipe("New scope", 2, (Step("scope", "capture", {}),)),
+                                                        devices, fresh, project.archive, Event(), lambda *_: None)
+                self.assertEqual(status, "completed", details)
+
+                def select_fresh(dialog):
+                    position = next(i for i, run in enumerate(dialog.runs) if run.directory == fresh_run)
+                    dialog.listing.setCurrentRow(position)
+                    dialog.apply()
+                    return dialog.result()
+
+                def compare_template(dialog):
+                    try:
+                        self.assertEqual(len(dialog.result.rows), 2)
+                        self.assertTrue(dialog.result.rows[0].reference_snapshot)
+                        self.assertEqual(dialog.result.rows[1].run.directory, fresh_run)
+                        self.assertEqual(dialog.reference.currentData(), 0)
+                        self.assertEqual(dialog.limits, ComparisonLimits(0.1, 0.5))
+                        self.assertEqual(dialog.table.item(1, dialog.comparison_column).text(), "Out of tolerance")
+                        self.assertAlmostEqual(dialog.comparison.rows[1].metrics()["max_abs"], 0.6)
+                        with patch.object(QFileDialog, "getSaveFileName", return_value=(str(root / "from-template.csv"), "")):
+                            dialog.export_metrics()
+                    except Exception as error:
+                        finished.append(error)
+                    else:
+                        finished.append(None)
+
+                finished.clear()
+                with (
+                    patch.object(QFileDialog, "getOpenFileName", return_value=(str(template_path), "")),
+                    patch.object(BatchSelectionDialog, "exec", new=select_fresh),
+                    patch.object(BatchResultsDialog, "exec", new=compare_template),
+                    patch.object(QMessageBox, "warning") as warning,
+                ):
+                    app.results.lab_template_requested.emit()
+                    deadline = monotonic() + 15
+                    while not finished and not warning.called and monotonic() < deadline:
+                        self.application.processEvents()
+                        sleep(0.01)
+                    self.assertFalse(warning.called, warning.call_args)
+                if finished and finished[0] is not None:
+                    raise finished[0]
+                self.assertEqual(finished, [None])
+                exported = json.loads((root / "from-template.lab.json").read_text(encoding="utf-8"))
+                self.assertEqual(exported["template"], "scope")
+                self.assertTrue(exported["runs"][0]["input"]["reference_snapshot"])
+                self.assertEqual(exported["comparison"]["tolerances"], {"rmse": 0.1, "max_abs": 0.5})
             finally:
                 app.close()
                 self.application.processEvents()
