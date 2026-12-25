@@ -1,4 +1,4 @@
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 import json
 from pathlib import Path
@@ -6,7 +6,7 @@ import re
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
-from .file_io import atomic_json
+from .file_io import atomic_json, file_digest
 from .lab_history import CheckHistoryRow, load_check_history, run_start
 from .lab_history_export import export_history_pdf, export_samples_xlsx
 from .localization import tr
@@ -17,6 +17,7 @@ from .run_queue import SeriesJob
 
 IDENTIFIER = re.compile(r"[0-9a-f]{32}")
 FILES = ("samples.xlsx", "trends.pdf")
+INPUT_FILES = ("results.csv", "journal.jsonl", "analysis-check.json", "analysis-template.json")
 
 
 @dataclass(frozen=True)
@@ -27,6 +28,8 @@ class SeriesReport:
     generated: datetime
     status: str
     jobs: tuple[SeriesJob, ...]
+    inputs: dict = field(default_factory=dict)
+    outputs: dict = field(default_factory=dict)
 
 
 def report_status(jobs):
@@ -37,14 +40,28 @@ def report_status(jobs):
 def read_series_report(folder, series, revision=""):
     manifest = folder / "series.json"
     data = json.loads(manifest.read_text(encoding="utf-8-sig"))
-    if data["schema"] != 1 or data["series"] != series or tuple(data["reports"]) != FILES:
+    if data["schema"] not in (1, 2) or data["series"] != series or tuple(data["reports"]) != FILES:
         raise ValueError("Неизвестный формат отчёта серии")
     jobs = tuple(SeriesJob(**job) for job in data["jobs"])
     if not jobs or any(job.state not in {"completed", "failed", "out_of_limit", "cancelled"} for job in jobs):
         raise ValueError("Неизвестный статус задания серии")
     generated = (datetime.fromisoformat(data["generated"]).astimezone() if data.get("generated")
                  else datetime.fromtimestamp(manifest.stat().st_mtime).astimezone())
-    return SeriesReport(series, revision, folder, generated, report_status(jobs), jobs)
+    inputs, outputs = (data.get("inputs", {}), data.get("outputs", {})) if data["schema"] == 2 else ({}, {})
+    if not isinstance(inputs, dict) or not isinstance(outputs, dict):
+        raise ValueError("Неизвестный формат отчёта серии")
+    if data["schema"] == 2:
+        def hashes_valid(hashes, allowed):
+            return isinstance(hashes, dict) and all(name in allowed and isinstance(digest, str)
+                                                   and re.fullmatch(r"[a-f0-9]{64}", digest)
+                                                   for name, digest in hashes.items())
+
+        if (set(outputs) != set(FILES) or not hashes_valid(outputs, FILES)
+                or set(inputs) - {str(job.position) for job in jobs if job.result}
+                or any(not isinstance(item, dict) or not hashes_valid(item.get("files"), INPUT_FILES)
+                       or "results.csv" not in item["files"] for item in inputs.values())):
+            raise ValueError("Неизвестный формат отчёта серии")
+    return SeriesReport(series, revision, folder, generated, report_status(jobs), jobs, inputs, outputs)
 
 
 def series_report_history(archive):
@@ -66,20 +83,75 @@ def series_report_history(archive):
     return tuple(sorted(reports, key=lambda report: (report.generated, report.series, report.revision), reverse=True)), errors
 
 
+def resolve_series_run(archive, stored):
+    root = Path(archive).resolve()
+    value = Path(stored)
+    path = (root / value).resolve()
+    if not value.is_absolute() and not path.is_relative_to(root):
+        raise ValueError("Путь прогона выходит за пределы архива")
+    return path
+
+
 def rebuild_series_report(archive, report):
-    archive = Path(archive).resolve()
     jobs = []
     for job in report.jobs:
         if job.result:
-            stored = Path(job.result)
-            path = stored if stored.is_absolute() else (archive / stored).resolve()
-            if not stored.is_absolute() and not path.is_relative_to(archive):
-                raise ValueError("Путь прогона выходит за пределы архива")
+            path = resolve_series_run(archive, job.result)
             if not (path / "results.csv").is_file():
                 raise ValueError(f"{tr('Исходный прогон недоступен')} · {path}")
             job = replace(job, result=str(path))
         jobs.append(job)
     return save_series_reports(archive, report.series, jobs, revision=uuid4().hex)
+
+
+def input_hashes(folder):
+    return {name: file_digest(folder / name) for name in INPUT_FILES
+            if name == "results.csv" or (folder / name).is_file()}
+
+
+def verify_series_report(archive, report):
+    def compare(folder, expected, names):
+        rows = {}
+        for name in names:
+            reference = expected.get(name)
+            path = folder / name
+            try:
+                actual = file_digest(path) if path.is_file() else None
+                status = ("unrecorded" if reference is None else "missing" if actual is None else
+                          "verified" if actual == reference else "changed")
+            except OSError:
+                actual, status = None, "unreadable"
+            rows[name] = {"status": status, "expected_sha256": reference, "actual_sha256": actual}
+        return rows
+
+    return {"series": report.series, "revision": report.revision or "original",
+            "outputs": compare(report.folder, report.outputs, FILES),
+            "inputs": [{"position": job.position, "run": job.result,
+                        "files": compare(resolve_series_run(archive, job.result),
+                                         report.inputs.get(str(job.position), {}).get("files", {}),
+                                         INPUT_FILES)}
+                       for job in report.jobs if job.result]}
+
+
+def compare_series_reports(before, after):
+    if before.series != after.series or before.revision == after.revision:
+        raise ValueError("Выберите две редакции одной серии")
+
+    def delta(left, right):
+        return {key: {"before": left.get(key), "after": right.get(key)}
+                for key in dict.fromkeys((*left, *right)) if left.get(key) != right.get(key)}
+
+    old = {job.position: job for job in before.jobs}
+    new = {job.position: job for job in after.jobs}
+    changes = []
+    for position in sorted(old.keys() | new.keys()):
+        jobs = delta(asdict(old[position]) if position in old else {}, asdict(new[position]) if position in new else {})
+        inputs = delta(before.inputs.get(str(position), {}), after.inputs.get(str(position), {}))
+        if jobs or inputs:
+            changes.append({"position": position, "job": jobs, "input": inputs})
+    return {"series": before.series, "before": before.revision or "original", "after": after.revision or "original",
+            "status": delta({"status": before.status}, {"status": after.status}),
+            "changed_runs": changes, "output_hashes": delta(before.outputs, after.outputs)}
 
 
 def save_series_reports(archive, series, jobs, *, revision=""):
@@ -94,9 +166,12 @@ def save_series_reports(archive, series, jobs, *, revision=""):
         if (destination / "series.json").is_file():
             return None
         runs = []
+        snapshots = {}
         for job in jobs:
             if job.result and (Path(job.result) / "results.csv").is_file():
-                runs.append(describe_run(job.result))
+                path = Path(job.result).resolve()
+                snapshots[path] = input_hashes(path)
+                runs.append(describe_run(path))
         checks = {row.run.directory: row for row in load_check_history(runs)}
         rows = []
         for run in runs:
@@ -117,7 +192,20 @@ def save_series_reports(archive, series, jobs, *, revision=""):
                 path = Path(job.result).resolve() if job.result else None
                 stored = str(path.relative_to(root.parent)) if path and path.is_relative_to(root.parent) else job.result
                 entries.append(asdict(replace(job, result=stored)))
-            atomic_json(stage / "series.json", {"schema": 1, "series": series, "jobs": entries,
+            for path, hashes in snapshots.items():
+                if hashes != input_hashes(path):
+                    raise ValueError("Исходные файлы изменились во время формирования отчёта")
+            inputs = {}
+            for job in jobs:
+                path = Path(job.result).resolve() if job.result else None
+                if path in snapshots:
+                    check = checks.get(path)
+                    inputs[str(job.position)] = {"files": snapshots[path], "analysis_status": check.status if check else None,
+                                                 "rmse": check.rmse if check else None, "max_abs": check.max_abs if check else None,
+                                                 "rmse_limit": check.rmse_limit if check else None,
+                                                 "max_abs_limit": check.max_abs_limit if check else None}
+            atomic_json(stage / "series.json", {"schema": 2, "series": series, "jobs": entries, "inputs": inputs,
+                                                "outputs": {name: file_digest(stage / name) for name in FILES},
                                                 "reports": FILES, "generated": datetime.now().astimezone().isoformat()})
             if revision:
                 destination.parent.mkdir(exist_ok=True)

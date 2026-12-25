@@ -43,6 +43,7 @@ from studio.results import Run, Series, describe_run, index_run, read_series
 from studio.simulator import Simulator
 from studio.samples import Sample
 from studio.series_report_dialog import SeriesReportDialog
+from studio.series_reports import read_series_report, verify_series_report
 
 
 class AnalysisWorkbenchTests(unittest.TestCase):
@@ -703,6 +704,20 @@ class AnalysisWorkbenchTests(unittest.TestCase):
                 stamp = (folder / "trends.pdf").stat().st_mtime_ns
                 app.finish_series_reports()
                 self.assertEqual((folder / "trends.pdf").stat().st_mtime_ns, stamp)
+                original_report = read_series_report(folder, series_id)
+                verified = verify_series_report(project.archive, original_report)
+                self.assertEqual(verified["outputs"]["samples.xlsx"]["status"], "verified")
+                self.assertEqual(verified["inputs"][0]["files"]["analysis-template.json"]["status"], "verified")
+                legacy = verify_series_report(project.archive, replace(original_report, inputs={}, outputs={}))
+                self.assertEqual(legacy["outputs"]["trends.pdf"]["status"], "unrecorded")
+                first_run = Path(jobs[job_ids[0]].result)
+                changed_path = first_run / ANALYSIS_CHECK_FILE
+                changed = json.loads(changed_path.read_text(encoding="utf-8"))
+                changed["metrics"]["rmse"] += 0.1
+                changed_path.write_text(json.dumps(changed), encoding="utf-8")
+                verified = verify_series_report(project.archive, original_report)
+                self.assertEqual(verified["inputs"][0]["files"][ANALYSIS_CHECK_FILE]["status"], "changed")
+
                 def review_series(dialog):
                     self.assertEqual(dialog.table.rowCount(), 1)
                     dialog.status.setCurrentIndex(dialog.status.findData("completed"))
@@ -721,13 +736,32 @@ class AnalysisWorkbenchTests(unittest.TestCase):
                     self.assertTrue(revision.revision)
                     self.assertTrue((revision.folder / "trends.pdf").read_bytes().startswith(b"%PDF-"))
                     self.assertEqual((folder / "trends.pdf").stat().st_mtime_ns, stamp)
+                    with patch.object(app, "show_json") as show:
+                        dialog.verify.click()
+                        self.assertEqual(show.call_args.args[1]["inputs"][0]["files"][ANALYSIS_CHECK_FILE]["status"],
+                                         "verified")
+                    with (
+                        patch("studio.series_report_dialog.QInputDialog.getItem",
+                              side_effect=lambda *args, **kwargs: (args[3][0], True)),
+                        patch.object(app, "show_json") as show,
+                    ):
+                        dialog.compare.click()
+                        changes = show.call_args.args[1]["changed_runs"]
+                        self.assertEqual([item["position"] for item in changes], [1])
+                        self.assertAlmostEqual(changes[0]["input"]["rmse"]["after"], changed["metrics"]["rmse"])
                     dialog.until.setDate(dialog.since.date().addDays(-1))
                     self.assertEqual(dialog.table.rowCount(), 0)
+                    dialog.period.setChecked(False)
+                    with patch("studio.series_report_dialog.QInputDialog.getItem",
+                               side_effect=lambda *args, **kwargs: (args[3][0], True)):
+                        dialog.sources.click()
+                    self.assertEqual(dialog.target_run, first_run)
 
                 with patch.object(SeriesReportDialog, "exec", new=review_series), \
                         patch.object(QMessageBox, "warning") as warn:
                     app.open_series_report_history()
                     warn.assert_not_called()
+                wait_selected(first_run)
             finally:
                 app.close()
                 self.application.processEvents()

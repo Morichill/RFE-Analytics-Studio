@@ -1567,7 +1567,10 @@ class Studio(QMainWindow):
             self.finish_series_reports()
             dialog = SeriesReportDialog(self.archive_path, self)
             dialog.exec()
+            target = dialog.target_run
             dialog.deleteLater()
+            if target is not None:
+                QTimer.singleShot(0, lambda: self.open_archive_folder(target, show_results=True))
         except OSError as error:
             QMessageBox.warning(self, "История отчётов серий", str(error))
 
