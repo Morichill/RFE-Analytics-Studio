@@ -1550,7 +1550,23 @@ class Studio(QMainWindow):
     def show_sample_groups(self):
         from .methods import sample_run_groups
 
-        self.show_json("Результаты серий образцов", sample_run_groups(self.results.runs))
+        self.finish_series_reports()
+        groups = sample_run_groups(self.archive_runs(self.output.text().strip()))
+        root = self.archive_path / "series-reports"
+        links = {f"{tr('Отчёты серии')} · {path.parent.name[:8]}": QUrl.fromLocalFile(str(path.parent)).toString()
+                 for path in sorted(root.glob("*/series.json"))}
+        self.show_json("Результаты серий образцов", groups, links=links)
+
+    def finish_series_reports(self):
+        from .series_reports import save_series_reports
+
+        try:
+            for series, jobs in self.run_queue.finished_series().items():
+                folder = save_series_reports(self.archive_path, series, jobs)
+                if folder is not None:
+                    self.log.appendPlainText(f"{tr('Отчёты серии сохранены')} · {folder}")
+        except (OSError, ValueError, ImportError, sqlite3.Error, ResourceBusy) as error:
+            self.log.appendPlainText(f"{tr('Не удалось сохранить отчёты серии')} · {error}")
 
     def open_profile_report(self):
         run = self.results.visible_run
@@ -3652,6 +3668,7 @@ class Studio(QMainWindow):
         self.refresh_queue()
 
     def open_queue(self):
+        self.finish_series_reports()
         if self.queue_dialog is None:
             dialog = self.queue_dialog = QueueDialog(self)
             dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
@@ -3684,6 +3701,7 @@ class Studio(QMainWindow):
         except (OSError, sqlite3.Error) as error:
             QMessageBox.warning(self, "Очередь прогонов", str(error))
         self.refresh_queue()
+        self.finish_series_reports()
 
     def start_queue(self):
         self.queue_active = True
@@ -3742,6 +3760,7 @@ class Studio(QMainWindow):
         except (OSError, sqlite3.Error) as error:
             QMessageBox.warning(self, "Очередь прогонов", str(error))
         self.refresh_queue()
+        self.finish_series_reports()
 
     def open_timeline(self):
         if self.timeline_dialog is None:
@@ -4048,13 +4067,20 @@ class Studio(QMainWindow):
                     self.manual_power.own_output(item)
             self.run_control = None
             if self.active_queue_job is not None:
+                from .lab_run import ANALYSIS_LIMIT_MESSAGE
+                from .methods import sample_series_marker
+
                 state, reason, output = result if error is None else ("failed", str(error), self.last_directory)
+                continue_series = False
                 try:
                     self.run_queue.finish(self.active_queue_job.id, state, reason, output)
-                except (OSError, sqlite3.Error) as update_error:
+                    if state == "out_of_limit" and reason == ANALYSIS_LIMIT_MESSAGE:
+                        queued_recipe, _ = self.run_queue.load(self.active_queue_job)
+                        continue_series = sample_series_marker(queued_recipe.metadata.notes) is not None
+                except (OSError, ValueError, sqlite3.Error) as update_error:
                     self.log.appendPlainText(f"Ошибка записи очереди · {update_error}")
                     self.queue_active = False
-                if state != "completed":
+                if state != "completed" and not continue_series:
                     self.queue_active = False
         if error:
             if isinstance(error, Cancelled):
@@ -4300,6 +4326,8 @@ class Studio(QMainWindow):
         else:
             self.status.setText(f"Измерение завершено · записей: {result}")
         if job == "experiment":
+            if self.active_queue_job is not None:
+                self.finish_series_reports()
             self.active_queue_job = None
             self.run_foreign = False
             self.refresh_queue()

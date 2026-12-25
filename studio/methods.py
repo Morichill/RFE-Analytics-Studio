@@ -177,13 +177,21 @@ def sample_series(recipe, samples, operator):
     return tuple(plans)
 
 
+def sample_series_marker(notes):
+    match = re.fullmatch(rf"{re.escape(SERIES_PREFIX)}(\d+) / (\d+) · ([0-9a-f]{{32}}) · (\d+)",
+                         notes.partition("\n")[0])
+    if match:
+        order, total, series, repeat = match.groups()
+        return int(order), int(total), series, int(repeat)
+    return None
+
+
 def sample_run_groups(runs):
     groups = {}
     for run in runs:
-        match = re.fullmatch(rf"{re.escape(SERIES_PREFIX)}(\d+) / (\d+) · ([0-9a-f]{{32}}) · (\d+)",
-                             run.notes.partition("\n")[0])
+        match = sample_series_marker(run.notes)
         if match:
-            order, total, series, repeat = match.groups()
+            order, total, series, repeat = match
             group = groups.setdefault(series, {"planned": int(total), "samples": {}})
             records = group["samples"].setdefault(run.sample, [])
             records.append({"position": int(order), "repeat": int(repeat), "operator": run.operator,

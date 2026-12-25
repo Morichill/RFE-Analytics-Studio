@@ -23,6 +23,16 @@ class Job:
     result: str
 
 
+@dataclass(frozen=True)
+class SeriesJob:
+    position: int
+    title: str
+    sample: str
+    state: str
+    reason: str
+    result: str
+
+
 class RunQueue:
     def __init__(self, path):
         self.path = Path(path)
@@ -77,6 +87,25 @@ class RunQueue:
         if row is None:
             raise ValueError(f"Задание {job.id} удалено")
         return Recipe.from_data(json.loads(row[0])), Stand(**json.loads(row[1])).normalized()
+
+    def finished_series(self):
+        from .methods import SERIES_PREFIX, sample_series_marker
+
+        groups = {}
+        with closing(self.connect()) as db:
+            for title, notes, sample, state, reason, result in db.execute("""
+                SELECT title, json_extract(recipe, '$.metadata.notes'), json_extract(recipe, '$.metadata.sample'),
+                       state, reason, result
+                FROM jobs WHERE instr(json_extract(recipe, '$.metadata.notes'), ?) = 1 ORDER BY id
+            """, (SERIES_PREFIX,)):
+                marker = sample_series_marker(notes)
+                if marker is not None:
+                    position, planned, series, _ = marker
+                    group = groups.setdefault(series, (planned, {}))[1]
+                    group.setdefault(position, SeriesJob(position, title, sample, state, reason, result))
+        return {key: tuple(sorted(jobs.values(), key=lambda job: job.position))
+                for key, (planned, jobs) in groups.items()
+                if len(jobs) == planned and all(job.state not in ("queued", "running") for job in jobs.values())}
 
     def move(self, identity, delta):
         with closing(self.connect()) as db, db:

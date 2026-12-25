@@ -9,6 +9,7 @@ from .results import describe_run
 
 ANALYSIS_TEMPLATE_FILE = "analysis-template.json"
 ANALYSIS_CHECK_FILE = "analysis-check.json"
+ANALYSIS_LIMIT_MESSAGE = "Проверка по шаблону · вне допуска"
 
 
 def load_analysis_template(path):

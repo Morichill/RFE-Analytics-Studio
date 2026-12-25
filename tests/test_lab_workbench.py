@@ -37,9 +37,11 @@ from studio.lab_templates import BatchTemplate, save_batch_template
 from studio.localized_widgets import QFileDialog, QMessageBox
 from studio.localization import tr
 from studio.planning import RunMetadata
+from studio.methods import sample_series, sample_series_marker
 from studio.projects import prepare_project
 from studio.results import Run, Series, describe_run, index_run, read_series
 from studio.simulator import Simulator
+from studio.samples import Sample
 
 
 class AnalysisWorkbenchTests(unittest.TestCase):
@@ -666,6 +668,40 @@ class AnalysisWorkbenchTests(unittest.TestCase):
                 if histories[-1] is not None:
                     raise histories[-1]
                 self.assertEqual(histories, [None, None])
+
+                plans = sample_series(snapshot_recipe, [Sample("QC-1"), Sample("QC-2")], "Operator")
+                _, _, series_id, _ = sample_series_marker(plans[0].metadata.notes)
+                job_ids = app.run_queue.add_many(plans, app.active_stand, True, project.archive)
+                self.assertNotIn(series_id, app.run_queue.finished_series())
+                measurements = iter((Simulator(0, profile=replace(sim.profile, signal_peak_v=sim.profile.signal_peak_v * 2)),
+                                     Simulator(0, profile=sim.profile)))
+
+                def confirm(*_):
+                    app.simulation = next(measurements)
+                    return QMessageBox.StandardButton.Yes
+
+                with patch.object(QMessageBox, "question", side_effect=confirm):
+                    app.start_queue()
+                    deadline = monotonic() + 20
+                    while (app.busy or app.queue_active) and monotonic() < deadline:
+                        self.application.processEvents()
+                        sleep(0.01)
+                self.assertFalse(app.busy or app.queue_active)
+                jobs = {job.id: job for job in app.run_queue.jobs()}
+                self.assertEqual([jobs[key].state for key in job_ids], ["out_of_limit", "completed"])
+                folder = project.archive / "series-reports" / series_id
+                manifest = json.loads((folder / "series.json").read_text(encoding="utf-8"))
+                self.assertEqual([row["sample"] for row in manifest["jobs"]], ["QC-1", "QC-2"])
+                self.assertEqual(manifest["reports"], ["samples.xlsx", "trends.pdf"])
+                with (folder / "samples.xlsx").open("rb") as stream:
+                    book = load_workbook(stream)
+                    self.assertEqual(list(book["By sample"].values)[1:], [("QC-1", 0, 1, 0, 0), ("QC-2", 1, 0, 0, 1)])
+                    self.assertEqual(book["Runs"].max_row, 3)
+                    book.close()
+                self.assertTrue((folder / "trends.pdf").read_bytes().startswith(b"%PDF-"))
+                stamp = (folder / "trends.pdf").stat().st_mtime_ns
+                app.finish_series_reports()
+                self.assertEqual((folder / "trends.pdf").stat().st_mtime_ns, stamp)
             finally:
                 app.close()
                 self.application.processEvents()

@@ -526,7 +526,10 @@ def run_recipe(recipe, devices, instruments, directory, cancel, events, stand=No
     recipe = recipe.normalized()
     template = None
     if recipe.analysis_template:
-        from .lab_run import ANALYSIS_CHECK_FILE, ANALYSIS_TEMPLATE_FILE, analysis_report, check_run_analysis, load_run_template
+        from .lab_run import (
+            ANALYSIS_CHECK_FILE, ANALYSIS_LIMIT_MESSAGE, ANALYSIS_TEMPLATE_FILE, analysis_report, check_run_analysis,
+            load_run_template,
+        )
 
         template, template_snapshot = load_run_template(recipe)
     if recipe.parallel and getattr(instruments, "replay", None) is not None:
@@ -1048,7 +1051,7 @@ def run_recipe(recipe, devices, instruments, directory, cancel, events, stand=No
                 except OSError as error:
                     report.update(status="unavailable", detail=str(error))
                 if report["status"] in ("out_of_tolerance", "unavailable"):
-                    analysis_status = ("Проверка по шаблону · вне допуска" if report["status"] == "out_of_tolerance"
+                    analysis_status = (ANALYSIS_LIMIT_MESSAGE if report["status"] == "out_of_tolerance"
                                        else f"Не удалось проверить допуски по шаблону · {report['detail']}")
                     detail = "\n".join(filter(None, (detail, analysis_status)))
                     if state == "completed":

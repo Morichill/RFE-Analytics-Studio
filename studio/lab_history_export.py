@@ -1,4 +1,5 @@
 from datetime import datetime
+from pathlib import Path
 from uuid import uuid4
 
 import pyqtgraph as pg
@@ -22,7 +23,7 @@ def export_path(path, suffix, all_rows):
     return path
 
 
-def export_samples_xlsx(path, base_rows, filtered_rows, filters, all_rows):
+def export_samples_xlsx(path, base_rows, filtered_rows, filters, all_rows, *, series_jobs=()):
     from openpyxl import Workbook
     from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
     from openpyxl.styles import Font
@@ -56,6 +57,14 @@ def export_samples_xlsx(path, base_rows, filtered_rows, filters, all_rows):
             append(info, (label, value))
         append(info, (tr("Доля прошедших"), tr("В допуске / проверки с вердиктом")))
         append(info, (tr("Только вне допуска"), tr("Фильтр применяется к листу прогонов")))
+        if series_jobs:
+            jobs = workbook.create_sheet(tr("Задания серии"))
+            append(jobs, tuple(map(tr, ("Позиция", "Прогон", "Образец", "Статус", "Описание", "Архив результатов"))))
+            for job in series_jobs:
+                append(jobs, (job.position, job.title, job.sample, job.state, job.reason,
+                              Path(job.result).name if job.result else ""))
+            jobs.freeze_panes = "B2"
+            jobs.auto_filter.ref = jobs.dimensions
         for sheet in (samples, runs):
             sheet.freeze_panes = "B2"
             sheet.auto_filter.ref = sheet.dimensions
@@ -169,10 +178,12 @@ def paint_trend(painter, rect, rows, title, field, limit_field, color):
             painter.drawEllipse(center, 2.5, 2.5)
 
 
-def export_history_pdf(path, rows, filters, all_rows):
+def export_history_pdf(path, rows, filters, all_rows, *, allow_empty=False):
     groups = trend_groups(rows)
     if not groups:
-        raise ValueError("В выбранных проверках нет данных для графика")
+        if not allow_empty:
+            raise ValueError("В выбранных проверках нет данных для графика")
+        groups = [()]
     path = export_path(path, ".pdf", all_rows)
     temporary = path.with_suffix(f".{uuid4().hex}.pdf")
     try:
@@ -193,16 +204,19 @@ def export_history_pdf(path, rows, filters, all_rows):
                     raise OSError("Не удалось добавить страницу PDF")
                 painter.setPen(pg.mkColor("#172635"))
                 for y, size, label in (
-                    (20, 15, title), (43, 11, group[-1].template_caption),
+                    (20, 15, title), (43, 11, group[-1].template_caption if group else
+                                      tr("В выбранных проверках нет данных для графика")),
                     (63, 9, "  ·  ".join(f"{key} — {value}" for key, value in filters[:2])),
                     (80, 9, "  ·  ".join(f"{key} — {value}" for key, value in filters[2:])),
-                    (97, 9, tr("Пунктир — допуск. Красный треугольник — превышение.")),
+                    (97, 9, tr("Пунктир — допуск. Красный треугольник — превышение.") if group else ""),
                     (height - 5, 9, f"{index} / {len(groups)}"),
                 ):
                     font = report_font()
                     font.setPointSize(size)
                     painter.setFont(font)
                     painter.drawText(0, y, painter.fontMetrics().elidedText(label, Qt.TextElideMode.ElideRight, width))
+                if not group:
+                    continue
                 chart_height = (height - 127) / 2
                 paint_trend(painter, QRectF(0, 107, width, chart_height), group, "RMSE", "rmse", "rmse_limit", "#15706b")
                 paint_trend(painter, QRectF(0, 111 + chart_height, width, chart_height), group,

@@ -153,6 +153,8 @@ Dashed lines show the archived tolerances. Red triangles mark measurements that 
 
 Sample summary to Excel saves the pass rates, the filtered run list and the filter settings. Charts to PDF creates one page per template revision with data and uses the same filters as the run list.
 
+Once all jobs in a sample series reach a final state, Studio saves Excel and PDF reports under `series-reports` in the project archive. Find the links under Methods → Sample series results. A template tolerance failure after a successful acquisition is recorded and the series queue continues.
+
 ## Command line
 
 Use `validate` to check a recipe and `run` to execute it. Add `--demo` for the simulator or use `--stand` to select an instrument bench. Live operations that can change instrument state require `--allow-changes`. You can pass commands to `Start Portable.cmd`, for example `Start Portable.cmd validate examples/demo-1000.json --demo`.
