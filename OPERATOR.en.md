@@ -149,6 +149,8 @@ Open Archive → Analysis template check history. Select a template by name and 
 
 Combine sample and date filters with the tolerance filter. Both dates are inclusive in local time. Double-click a table row or click a plot marker to open the source run in Results.
 
+Dashed lines show the archived tolerances. Red triangles mark measurements that exceed the corresponding limit. The By sample tab divides within-tolerance checks by all checks with a verdict for the selected template and period.
+
 ## Command line
 
 Use `validate` to check a recipe and `run` to execute it. Add `--demo` for the simulator or use `--stand` to select an instrument bench. Live operations that can change instrument state require `--allow-changes`. You can pass commands to `Start Portable.cmd`, for example `Start Portable.cmd validate examples/demo-1000.json --demo`.

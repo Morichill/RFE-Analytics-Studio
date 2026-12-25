@@ -1,3 +1,4 @@
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import datetime
 import json
@@ -31,6 +32,30 @@ class CheckHistoryRow:
     @property
     def template_caption(self):
         return f"{self.template} · {self.digest[:8]}" if self.digest else tr("Неизвестный шаблон")
+
+
+@dataclass(frozen=True)
+class SamplePassCount:
+    sample: str
+    passed: int
+    failed: int
+    unscored: int
+
+    @property
+    def pass_rate(self):
+        evaluated = self.passed + self.failed
+        return self.passed / evaluated if evaluated else None
+
+
+def sample_pass_counts(rows):
+    results = defaultdict(Counter)
+    for row in rows:
+        results[row.run.sample.strip()][row.status] += 1
+    counts = []
+    for sample, statuses in sorted(results.items(), key=lambda item: (not item[0], item[0].casefold())):
+        passed, failed = (statuses[key] for key in ("within_tolerance", "out_of_tolerance"))
+        counts.append(SamplePassCount(sample, passed, failed, sum(statuses.values()) - passed - failed))
+    return tuple(counts)
 
 
 def run_start(run, report_path):

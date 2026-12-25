@@ -2,12 +2,19 @@ from pathlib import Path
 
 import pyqtgraph as pg
 from PySide6.QtCore import QAbstractTableModel, QDate, QModelIndex, Qt
-from PySide6.QtWidgets import QDateEdit, QHBoxLayout, QLabel, QTableView, QVBoxLayout
+from PySide6.QtWidgets import QDateEdit, QHBoxLayout, QLabel, QTableView, QTableWidgetItem, QVBoxLayout, QWidget
 
-from .lab_history import CHECK_LABELS, export_check_history
+from .lab_history import CHECK_LABELS, export_check_history, sample_pass_counts
 from .localization import tr
-from .localized_widgets import QCheckBox, QComboBox, QDialog, QFileDialog, QInputDialog, QMessageBox, PlotWidget
+from .localized_widgets import (
+    QCheckBox, QComboBox, QDialog, QFileDialog, QInputDialog, QMessageBox, PlotWidget, QTabWidget, QTableWidget,
+)
 from .widgets import button
+
+
+RMSE_COLOR = "#6ce2c0"
+MAX_COLOR = "#ffbd73"
+OUTSIDE_COLOR = "#ff6e7c"
 
 
 class CheckHistoryModel(QAbstractTableModel):
@@ -99,9 +106,13 @@ class CheckHistoryDialog(QDialog):
         self.plot = PlotWidget(background="#101721", axisItems={"bottom": pg.DateAxisItem(orientation="bottom")})
         self.plot.setLabel("left", tr("Отклонение"))
         self.plot.showGrid(x=True, y=True, alpha=0.25)
-        self.plot.addLegend(offset=(12, 12))
-        self.rmse_curve = self.plot.plot(name="RMSE", pen="#6ce2c0", symbolBrush="#6ce2c0", connect="finite")
-        self.max_curve = self.plot.plot(name=tr("Макс. |Δ|"), pen="#ffbd73", symbolBrush="#ffbd73", connect="finite")
+        legend = self.plot.addLegend(offset=(12, 12))
+        legend.setColumnCount(2)
+        self.rmse_curve = self.plot.plot(name="RMSE", pen=RMSE_COLOR, connect="finite")
+        self.max_curve = self.plot.plot(name=tr("Макс. |Δ|"), pen=MAX_COLOR, connect="finite")
+        self.rmse_limit_curve = self.add_limit_curve("Допуск RMSE", RMSE_COLOR)
+        self.max_limit_curve = self.add_limit_curve("Допуск макс. |Δ|", MAX_COLOR)
+        legend.addItem(pg.ScatterPlotItem(symbol="t", size=9, brush=OUTSIDE_COLOR), tr("Превышение допуска"))
         layout.addWidget(self.plot, 3)
         self.model = CheckHistoryModel(self)
         self.table = QTableView()
@@ -114,7 +125,23 @@ class CheckHistoryDialog(QDialog):
         self.table.setColumnWidth(3, 195)
         self.table.setColumnWidth(4, 150)
         self.table.setAlternatingRowColors(True)
-        layout.addWidget(self.table, 2)
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self.table, "Прогоны")
+        sample_page = QWidget()
+        sample_layout = QVBoxLayout(sample_page)
+        note = QLabel(tr("Доля прошедших = в допуске / (в допуске + вне допуска). Фильтр «Только вне допуска» меняет список прогонов и график."))
+        note.setWordWrap(True)
+        sample_layout.addWidget(note)
+        self.sample_table = QTableWidget(0, 5)
+        self.sample_table.setAccessibleName(tr("Доля прошедших по образцам"))
+        self.sample_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.sample_table.setHorizontalHeaderLabels(("Образец", "В допуске", "Вне допуска", "Без оценки", "Доля прошедших"))
+        self.sample_table.setColumnWidth(0, 220)
+        self.sample_table.setColumnWidth(4, 150)
+        self.sample_table.setAlternatingRowColors(True)
+        sample_layout.addWidget(self.sample_table)
+        self.tabs.addTab(sample_page, "По образцам")
+        layout.addWidget(self.tabs, 2)
         actions = QHBoxLayout()
         layout.addLayout(actions)
         actions.addStretch()
@@ -135,10 +162,19 @@ class CheckHistoryDialog(QDialog):
         self.since.dateChanged.connect(self.refresh)
         self.until.dateChanged.connect(self.refresh)
         self.table.activated.connect(self.open_row)
-        self.table.selectionModel().currentChanged.connect(lambda index, _: self.open_button.setEnabled(index.isValid()))
+        self.table.selectionModel().currentChanged.connect(self.update_open_button)
+        self.tabs.currentChanged.connect(self.update_open_button)
         self.rmse_curve.sigPointsClicked.connect(self.open_point)
         self.max_curve.sigPointsClicked.connect(self.open_point)
         self.refresh()
+
+    def add_limit_curve(self, caption, color):
+        return self.plot.plot(name=tr(caption), pen=pg.mkPen(color, width=1.5, style=Qt.PenStyle.DashLine),
+                              connect="finite", stepMode="right", symbol="o", symbolSize=4,
+                              symbolPen=color, symbolBrush=None)
+
+    def update_open_button(self):
+        self.open_button.setEnabled(self.tabs.currentIndex() == 0 and self.table.currentIndex().isValid())
 
     def toggle_period(self, enabled):
         self.since.setEnabled(enabled)
@@ -156,6 +192,7 @@ class CheckHistoryDialog(QDialog):
                          and (sample is None or row.run.sample.strip() == sample)
                          and (not use_period or since <= row.started.date() <= until))
         outside = sum(row.status == "out_of_tolerance" for row in filtered)
+        self.update_pass_rates(filtered)
         if self.only_outside.isChecked():
             filtered = tuple(row for row in filtered if row.status == "out_of_tolerance")
         self.model.replace(filtered)
@@ -168,8 +205,8 @@ class CheckHistoryDialog(QDialog):
         show_trends = len(revisions) == 1 and any(row.rmse is not None for row in filtered)
         self.plot.setVisible(show_trends)
         if not show_trends:
-            self.rmse_curve.clear()
-            self.max_curve.clear()
+            for curve in (self.rmse_curve, self.max_curve, self.rmse_limit_curve, self.max_limit_curve):
+                curve.clear()
             message = ("Выберите шаблон для графика динамики" if len(revisions) > 1
                        else "В выбранных проверках нет данных для графика")
             self.chart_note.setText(tr(message))
@@ -179,11 +216,37 @@ class CheckHistoryDialog(QDialog):
         samples = [row for row in filtered if row.digest in revisions]
         x = [row.started.timestamp() for row in samples]
         paths = [row.run.directory for row in samples]
-        for curve, field in ((self.rmse_curve, "rmse"), (self.max_curve, "max_abs")):
+        for curve, limit_curve, field, limit_field, color in (
+            (self.rmse_curve, self.rmse_limit_curve, "rmse", "rmse_limit", RMSE_COLOR),
+            (self.max_curve, self.max_limit_curve, "max_abs", "max_abs_limit", MAX_COLOR),
+        ):
             y = [getattr(row, field) for row in samples]
+            limits = [getattr(row, limit_field) for row in samples]
+            exceeded = [value is not None and limit is not None and value > limit
+                        for value, limit in zip(y, limits, strict=True)]
+            normal_size = 6 if len(samples) <= 150 else 4
             curve.setData(x, [value if value is not None else float("nan") for value in y],
-                          data=paths, symbol="o", symbolSize=6 if len(samples) <= 150 else 4)
+                          data=paths, symbol=["t" if over else "o" for over in exceeded],
+                          symbolBrush=[OUTSIDE_COLOR if over else color for over in exceeded],
+                          symbolSize=[normal_size + 3 if over else normal_size for over in exceeded])
+            if all(value is None for value in limits):
+                limit_curve.clear()
+            elif len(x) == 1:
+                # Extend a single observed limit so it is visible as a line.
+                limit_curve.setData([x[0] - 1, x[0] + 1], [limits[0], limits[0]], symbol=None)
+            else:
+                limit_curve.setData(x, [value if value is not None else float("nan") for value in limits], symbol="o")
         self.plot.enableAutoRange()
+
+    def update_pass_rates(self, rows):
+        counts = sample_pass_counts(rows)
+        self.sample_table.setRowCount(len(counts))
+        for index, item in enumerate(counts):
+            ratio = item.pass_rate
+            cells = (item.sample or tr("Без образца"), str(item.passed), str(item.failed), str(item.unscored),
+                     "—" if ratio is None else f"{ratio:.1%}")
+            for column, value in enumerate(cells):
+                self.sample_table.setItem(index, column, QTableWidgetItem(value))
 
     def open_row(self, index):
         if index.isValid():

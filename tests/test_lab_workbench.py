@@ -573,6 +573,8 @@ class AnalysisWorkbenchTests(unittest.TestCase):
                         self.assertGreater(rmse_values[1], 0.01)
                         self.assertGreater(max_values[1], 0.02)
                         self.assertTrue(np.isnan(rmse_values[2:]).all())
+                        np.testing.assert_array_equal(dialog.rmse_limit_curve.getOriginalDataset()[1], [0.01] * 4)
+                        np.testing.assert_array_equal(dialog.max_limit_curve.getOriginalDataset()[1], [0.02] * 4)
                         dialog.samples.setCurrentIndex(dialog.samples.findData("B"))
                         self.assertEqual(dialog.model.rowCount(), 1)
                         date = dialog.model.rows[0].started.date()
@@ -680,6 +682,43 @@ class AnalysisWorkbenchTests(unittest.TestCase):
         dialog.only_outside.setChecked(False)
         dialog.samples.setCurrentIndex(dialog.samples.findData(""))
         self.assertEqual([row.run.title for row in dialog.model.rows], ["2"])
+
+    def test_check_history_limit_lines_markers_and_sample_pass_rates(self):
+        x = datetime(2026, 1, 2, tzinfo=timezone.utc)
+        observations = (
+            ("A", "within_tolerance", 0.1, 0.2, 0.1, 0.2),
+            ("A", "out_of_tolerance", 0.3, 0.25, 0.15, 0.3),
+            ("A", "skipped", None, None, None, None),
+            ("B", "out_of_tolerance", 0.05, 0.3, None, 0.2),
+            ("B", "within_tolerance", 0.05, 0.1, None, 0.2),
+            ("Z", "unavailable", None, None, None, None),
+        )
+        rows = tuple(CheckHistoryRow(Run(Path(f"run-{index}"), str(index), "completed", True, sample),
+                                     x + timedelta(minutes=index), status, "Template", "a" * 64,
+                                     rmse, max_abs, rmse_limit, max_limit)
+                     for index, (sample, status, rmse, max_abs, rmse_limit, max_limit) in enumerate(observations))
+        dialog = CheckHistoryDialog(rows, None)
+        self.addCleanup(dialog.close)
+        np.testing.assert_allclose(dialog.rmse_limit_curve.getOriginalDataset()[1],
+                                   [0.1, 0.15, np.nan, np.nan, np.nan, np.nan], equal_nan=True)
+        np.testing.assert_allclose(dialog.max_limit_curve.getOriginalDataset()[1],
+                                   [0.2, 0.3, np.nan, 0.2, 0.2, np.nan], equal_nan=True)
+        self.assertEqual(list(dialog.rmse_curve.opts["symbol"])[:4], ["o", "t", "o", "o"])
+        self.assertEqual(list(dialog.max_curve.opts["symbol"])[:4], ["o", "o", "o", "t"])
+        self.assertEqual(dialog.rmse_curve.scatter.points()[1].data(), rows[1].run.directory)
+
+        def table_values():
+            return [[dialog.sample_table.item(row, col).text() for col in range(5)]
+                    for row in range(dialog.sample_table.rowCount())]
+
+        counts = [["A", "1", "1", "1", "50.0%"], ["B", "1", "1", "0", "50.0%"], ["Z", "0", "0", "1", "—"]]
+        self.assertEqual(table_values(), counts)
+        dialog.only_outside.setChecked(True)
+        self.assertEqual(dialog.model.rows, (rows[1], rows[3]))
+        self.assertEqual(table_values(), counts)
+        dialog.samples.setCurrentIndex(dialog.samples.findData("B"))
+        self.assertEqual(table_values(), [counts[1]])
+        self.assertEqual(list(dialog.max_limit_curve.getOriginalDataset()[1]), [0.2, 0.2])
 
     def test_comparison_limits_are_inclusive_and_can_be_set_independently(self):
         metrics = {"rmse": 0.25, "max_abs": 0.5}
