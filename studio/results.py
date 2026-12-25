@@ -462,7 +462,7 @@ class ResultsPage(QWidget):
                                  ("Повторить анализ", self.replay),
                                  ("Сравнить синтетику и опыт", self.fit_simulation),
                                  ("Свести два способа измерения", self.compare_methods),
-                                 ("Вычислительная лаборатория…", self.lab_requested.emit),
+                                 ("Применить функцию к ряду…", self.lab_requested.emit),
                                  ("Повторить конфигурацию", self.repeat_run),
                                  ("Открыть исходный прогон", self.open_repeat_source),
                                  ("Собрать обзор", self.bundle), ("Сохранить векторный график", self.save_vector),

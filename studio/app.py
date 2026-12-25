@@ -824,6 +824,7 @@ class Studio(QMainWindow):
         methods.addAction("Результаты серий образцов…").triggered.connect(self.show_sample_groups)
         analysis = self.menuBar().addMenu("Анализ")
         analysis.addAction("Вычислительная лаборатория…").triggered.connect(self.open_lab)
+        analysis.addAction("Редактор пользовательских функций…").triggered.connect(lambda: self.open_lab(editor=True))
         analysis.addAction("Анализ на примере…").triggered.connect(lambda: self.open_lab(example=True))
         release = self.menuBar().addMenu("Выпуск")
         for title, action in (("Посмотреть поддержку…", self.open_compatibility),
@@ -2868,7 +2869,7 @@ class Studio(QMainWindow):
             self.start_job("archive_analysis", lambda: (prepare_analysis(run, series, cycle, comparison), series),
                            "Подготовка ряда для анализа…")
 
-    def open_lab(self, *, example=False):
+    def open_lab(self, *, example=False, editor=False):
         from .file_io import file_digest
         from .lab_dialog import LabDialog
         from .lab_math import MAX_POINTS
@@ -2877,14 +2878,15 @@ class Studio(QMainWindow):
         if self.busy:
             return
         library = self.state_path / "lab-functions.json"
-        if example:
+        if example or editor:
             import numpy as np
 
             x = np.arange(2048) / 2048
             y = np.sin(2 * np.pi * 48 * x) + 0.25 * np.sin(2 * np.pi * 160 * x) + x
             try:
                 LabDialog(library, (x, y, {"title": tr("Учебный сигнал · 48 и 160 Гц"),
-                                          "x_label": tr("Время, с"), "example": "two_tones_v1"}), self).exec()
+                                          "x_label": tr("Время, с"), "example": "two_tones_v1"}),
+                          self, editor=editor).exec()
             except (OSError, ValueError, TypeError) as error:
                 QMessageBox.warning(self, "Вычислительная лаборатория", str(error))
             return
@@ -2895,16 +2897,20 @@ class Studio(QMainWindow):
             return
 
         region = self.results.scope_region if series.trace else None
+        restore_order = bool(self.results.point_order.currentData())
 
         def work():
-            data = read_series(run.directory, series, cycle, region=region, exact_limit=MAX_POINTS,
+            data = read_series(run.directory, series, cycle, restore_order=restore_order,
+                               region=region, exact_limit=MAX_POINTS,
                                check_cancel=lambda: pause(self.cancel))
             if not data.numeric:
                 raise ValueError("Выбранный ряд не содержит числовых значений")
-            return (data.x, data.y, {"title": f"{run.caption} · {series.caption}", "run": run.directory.name,
+            source = (data.x, data.y, {"title": f"{run.caption} · {series.caption}", "run": run.directory.name,
                     "results_sha256": file_digest(run.directory / "results.csv"),
-                    "series": asdict(series), "cycle": cycle, "region": region,
-                    "x_label": series.axis_x, "y_label": series.axis_y})
+                    "series": asdict(series), "cycle": cycle, "region": region, "restore_order": restore_order,
+                    "x_label": data.axis_x or series.axis_x, "y_label": series.axis_y,
+                    "points": data.numeric, "demo": run.demo})
+            return source, run.directory
 
         self.start_job("archive_lab", work, "Подготовка ряда для анализа…")
 
@@ -4001,7 +4007,8 @@ class Studio(QMainWindow):
             if not self.closed_requested:
                 from .lab_dialog import LabDialog
                 try:
-                    LabDialog(self.state_path / "lab-functions.json", result, self).exec()
+                    source, directory = result
+                    LabDialog(self.state_path / "lab-functions.json", source, self, archive_directory=directory).exec()
                 except (OSError, ValueError, TypeError) as error:
                     QMessageBox.warning(self, "Вычислительная лаборатория", str(error))
         elif job == "archive_simulation_choices":

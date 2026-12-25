@@ -1,24 +1,50 @@
+import ast
 import csv
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 import json
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import numpy as np
+from PySide6.QtGui import QFontDatabase, QKeySequence, QShortcut
 from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout
 
-from .file_io import atomic_json
-from .lab_math import BUILTINS, LabFunction, TEMPLATES, compute
+from .file_io import atomic_json, file_digest
+from .lab_math import BUILTINS, LabFunction, TEMPLATES, compile_source, compute, input_bindings
 from .localized_widgets import QComboBox, QDialog, QFileDialog, QFormLayout, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, PlotWidget
 from .localization import tr
+from .resource_lock import ResourceBusy, resource_lease
 from .widgets import button
 
 
+@dataclass(frozen=True)
+class SavedFunction:
+    function: LabFunction
+    inputs: str = ""
+    axis_label: str = ""
+    result_label: str = ""
+
+    @classmethod
+    def from_record(cls, name, arguments, source, inputs="", axis_label="", result_label=""):
+        function = LabFunction(name, arguments, source).normalized()
+        if not all(isinstance(value, str) for value in (inputs, axis_label, result_label)):
+            raise ValueError("Неверные настройки сохранённой функции")
+        if inputs:
+            input_bindings(inputs, len(function.arguments))
+        return cls(function, inputs, axis_label, result_label)
+
+    def record(self):
+        return {**asdict(self.function), "inputs": self.inputs,
+                "axis_label": self.axis_label, "result_label": self.result_label}
+
+
 class LabDialog(QDialog):
-    def __init__(self, path, source, parent):
+    def __init__(self, path, source, parent, *, editor=False, archive_directory=None):
         super().__init__(parent)
-        self.setWindowTitle("Вычислительная лаборатория")
+        self.setWindowTitle("Редактор пользовательских функций" if editor else "Вычислительная лаборатория")
         self.resize(930, 760)
         self.path = Path(path)
+        self.archive_directory = Path(archive_directory).resolve() if archive_directory else None
         self.x, self.y, self.provenance = source
         self.result = None
         self.library = self.read_library()
@@ -26,9 +52,16 @@ class LabDialog(QDialog):
         description = QLabel(self.provenance["title"])
         description.setWordWrap(True)
         layout.addWidget(description)
+        layout.addWidget(QLabel(f"{tr('Точек')} · {len(self.y):,}"))
         chooser = QHBoxLayout()
         self.saved = QComboBox()
         chooser.addWidget(self.saved, 1)
+        create = button("Новая функция")
+        create.clicked.connect(self.new_function)
+        chooser.addWidget(create)
+        self.delete_button = button("Удалить функцию")
+        self.delete_button.clicked.connect(self.delete_function)
+        chooser.addWidget(self.delete_button)
         self.templates = QComboBox()
         self.templates.addItem("Примеры вычислений", None)
         for caption in TEMPLATES:
@@ -38,22 +71,32 @@ class LabDialog(QDialog):
         form = QFormLayout()
         self.name = QLineEdit("my_analysis")
         self.arguments = QLineEdit("x, y")
+        self.inputs = QLineEdit()
+        self.inputs.setPlaceholderText("x, y, 15")
+        self.inputs.setToolTip("Укажите x, y или число для каждого аргумента, в порядке объявления.")
         self.axis_label = QLineEdit()
         self.result_label = QLineEdit()
         form.addRow("Имя функции", self.name)
         form.addRow("Аргументы через запятую", self.arguments)
+        form.addRow("Источники аргументов", self.inputs)
         form.addRow("Подпись оси X", self.axis_label)
         form.addRow("Подпись результата", self.result_label)
         layout.addLayout(form)
         self.code = QPlainTextEdit(TEMPLATES["Скользящее среднее и СКЗ"])
         self.code.setAccessibleName(tr("Редактор кода анализа"))
+        self.code.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
         layout.addWidget(self.code, 2)
+        self.position = QLabel()
+        layout.addWidget(self.position)
+        self.code.cursorPositionChanged.connect(self.update_position)
+        self.update_position()
         hint = QLabel("Запишите итог в out, новую ось в axis, скалярные метрики в metric_*. "
-                      "Входы предпросмотра: y либо x, y. Дополнительные аргументы передавайте из другой функции.")
+                      "Источники по умолчанию: y для одного аргумента, x и y для двух.")
         hint.setWordWrap(True)
         layout.addWidget(hint)
         actions = QHBoxLayout()
-        for caption, handler in (("Выполнить анализ", self.run_analysis), ("Сохранить функцию", self.save_function),
+        for caption, handler in (("Выполнить анализ", self.run_analysis), ("Проверить синтаксис", self.check_syntax),
+                                 ("Сохранить функцию", self.save_function),
                                  ("Доступные функции", self.help_functions), ("Экспорт анализа…", self.export)):
             control = button(caption)
             control.clicked.connect(handler)
@@ -71,7 +114,9 @@ class LabDialog(QDialog):
         self.refresh_saved()
         self.saved.currentIndexChanged.connect(self.load_selected)
         self.templates.currentIndexChanged.connect(self.load_example)
-        for field in (self.name, self.arguments, self.axis_label, self.result_label, self.code):
+        QShortcut(QKeySequence("Ctrl+Return"), self, activated=self.run_analysis)
+        QShortcut(QKeySequence.StandardKey.Save, self, activated=self.save_function)
+        for field in (self.name, self.arguments, self.inputs, self.axis_label, self.result_label, self.code):
             field.textChanged.connect(self.invalidate)
 
     def read_library(self):
@@ -83,10 +128,11 @@ class LabDialog(QDialog):
             raise ValueError("Неизвестный формат библиотеки функций")
         library = {}
         for row in data["functions"]:
-            item = LabFunction(**row).normalized()
-            if item.name in library:
-                raise ValueError(f"Дублируется функция {item.name}")
-            library[item.name] = item
+            item = SavedFunction.from_record(**row)
+            name = item.function.name
+            if name in library:
+                raise ValueError(f"Дублируется функция {name}")
+            library[name] = item
         return library
 
     def invalidate(self):
@@ -95,25 +141,48 @@ class LabDialog(QDialog):
             self.note.setText("Код изменён. Выполните анализ снова.")
             self.curve.clear()
 
-    def refresh_saved(self):
+    def update_position(self):
+        cursor = self.code.textCursor()
+        self.position.setText(tr("Строка {0} · столбец {1}").format(
+            cursor.blockNumber() + 1, cursor.positionInBlock() + 1))
+
+    def refresh_saved(self, selected=None):
         self.saved.blockSignals(True)
         self.saved.clear()
         self.saved.addItem("Функции проекта", None)
         for name in sorted(self.library):
             self.saved.addItem(name, name)
+        self.saved.setCurrentIndex(max(0, self.saved.findData(selected)))
         self.saved.blockSignals(False)
+        self.delete_button.setEnabled(selected in self.library)
 
     def load_selected(self):
         item = self.library.get(self.saved.currentData())
+        self.delete_button.setEnabled(item is not None)
         if item:
-            self.name.setText(item.name)
-            self.arguments.setText(", ".join(item.arguments))
-            self.code.setPlainText(item.source)
+            self.name.setText(item.function.name)
+            self.arguments.setText(", ".join(item.function.arguments))
+            self.inputs.setText(item.inputs)
+            self.axis_label.setText(item.axis_label)
+            self.result_label.setText(item.result_label)
+            self.code.setPlainText(item.function.source)
+            self.note.setText("")
+
+    def new_function(self):
+        self.saved.setCurrentIndex(0)
+        self.templates.setCurrentIndex(0)
+        self.name.clear()
+        self.arguments.setText("x, y")
+        for field in (self.inputs, self.axis_label, self.result_label):
+            field.clear()
+        self.code.setPlainText("out = y")
+        self.name.setFocus()
 
     def load_example(self):
         caption = self.templates.currentData()
         if caption:
             self.arguments.setText("x, y")
+            self.inputs.clear()
             self.code.setPlainText(TEMPLATES[caption])
             self.axis_label.setText(tr("Частота, Гц") if caption == "Спектральная плотность Уэлча" else "")
             self.result_label.setText(tr("Спектральная плотность") if caption == "Спектральная плотность Уэлча" else "")
@@ -122,24 +191,70 @@ class LabDialog(QDialog):
         return LabFunction(self.name.text().strip(), tuple(arg.strip() for arg in self.arguments.text().split(",")),
                            self.code.toPlainText()).normalized()
 
-    def save_function(self):
+    def check_syntax(self):
         try:
             item = self.definition()
+            if self.inputs.text().strip():
+                input_bindings(self.inputs.text(), len(item.arguments))
+            self.note.setText("Синтаксис проверен. Выполните анализ для проверки вычислений.")
+        except (ValueError, TypeError) as error:
+            self.note.setText(tr(str(error)))
+
+    def update_library(self, library):
+        atomic_json(self.path, {"schema": 1, "functions": [fn.record() for fn in library.values()]})
+        self.library = library
+
+    def library_lease(self):
+        return resource_lease(str(self.path.resolve()), "Библиотека функций", self.path.parent / "locks")
+
+    def save_function(self):
+        try:
+            function = self.definition()
+            item = SavedFunction.from_record(**asdict(function), inputs=self.inputs.text().strip(),
+                                             axis_label=self.axis_label.text(), result_label=self.result_label.text())
             library = self.read_library()
-            if item.name in library and library[item.name] != item and QMessageBox.question(
+            previous = library.get(function.name)
+            if previous is not None and previous != item and QMessageBox.question(
                     self, "Сохранить функцию", "Заменить сохранённую редакцию функции?",
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No
             ) != QMessageBox.StandardButton.Yes:
                 return
-            library[item.name] = item
-            if len(library) > 64:
-                raise ValueError("В проекте допустимо до 64 пользовательских функций")
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            atomic_json(self.path, {"schema": 1, "functions": [asdict(fn) for fn in library.values()]})
-            self.library = library
+            with self.library_lease():
+                library = self.read_library()
+                if library.get(function.name) != previous:
+                    raise ValueError("Функция изменилась в другом окне. Откройте редактор снова.")
+                library[function.name] = item
+                if len(library) > 64:
+                    raise ValueError("В проекте допустимо до 64 пользовательских функций")
+                self.update_library(library)
+            self.refresh_saved(function.name)
+            self.note.setText(f"{tr('Функция сохранена')} · {function.name}")
+        except (OSError, ValueError, TypeError, ResourceBusy) as error:
+            QMessageBox.warning(self, self.windowTitle(), str(error))
+
+    def delete_function(self):
+        name = self.saved.currentData()
+        if name is None or QMessageBox.question(
+                self, "Удалить функцию", tr("Удалить сохранённую функцию {0}?").format(name),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            with self.library_lease():
+                library = self.read_library()
+                if library.get(name) != self.library[name]:
+                    raise ValueError("Функция изменилась в другом окне. Откройте редактор снова.")
+                dependents = [key for key, preset in library.items() if key != name and any(
+                    isinstance(node, ast.Call) and node.func.id == name
+                    for line in compile_source(preset.function.source) for node in ast.walk(line)
+                )]
+                if dependents:
+                    raise ValueError(tr("Функцию используют: {0}").format(", ".join(sorted(dependents))))
+                del library[name]
+                self.update_library(library)
             self.refresh_saved()
-            self.note.setText(f"{tr('Функция сохранена')} · {item.name}")
-        except (OSError, ValueError, TypeError) as error:
+            self.new_function()
+        except (OSError, ValueError, TypeError, ResourceBusy) as error:
             QMessageBox.warning(self, self.windowTitle(), str(error))
 
     def help_functions(self):
@@ -154,18 +269,20 @@ class LabDialog(QDialog):
         self.curve.clear()
         try:
             item = self.definition()
-            if len(item.arguments) > 2:
-                raise ValueError("Для предпросмотра вызовите эту функцию из выражения с входами x, y")
-            values, axis, metrics = compute(item, [self.y] if len(item.arguments) == 1 else [self.x, self.y],
-                                            self.library.values())
+            sources = input_bindings(self.inputs.text(), len(item.arguments))
+            series = {"x": self.x, "y": self.y}
+            values, axis, metrics = compute(item, [series.get(source, source) for source in sources],
+                                            (fn.function for fn in self.library.values()))
             if axis is None and values.ndim == 1:
                 axis = np.asarray(self.x) if len(values) == len(self.x) else np.arange(len(values))
             if axis is not None and (axis.ndim != 1 or values.shape != axis.shape):
                 raise ValueError("axis и out должны быть рядами одинаковой длины")
-            metadata = {"schema": 1, "function": asdict(item), "functions": [asdict(fn) for fn in self.library.values()],
-                        "input": self.provenance, "metrics": metrics}
-            default_axis = self.provenance["x_label"] if axis is not None and np.array_equal(axis, self.x) else tr("Отсчёт")
-            axis_caption = self.axis_label.text() or default_axis
+            metadata = {"schema": 1, "function": asdict(item),
+                        "functions": [asdict(fn.function) for fn in self.library.values() if fn.function.name != item.name],
+                        "input": self.provenance, "bindings": dict(zip(item.arguments, sources, strict=True)),
+                        "metrics": metrics}
+            default_axis = self.provenance["x_label"] if axis is not None and np.array_equal(axis, self.x) else ""
+            axis_caption = self.axis_label.text() or default_axis or tr("Отсчёт")
             result_caption = self.result_label.text() or tr("Результат")
             self.result = axis, values, axis_caption, result_caption, metadata
             if axis is not None:
@@ -184,16 +301,34 @@ class LabDialog(QDialog):
             return
         target, _ = QFileDialog.getSaveFileName(self, "Экспорт анализа", "lab-analysis.csv", "CSV (*.csv)")
         if target:
-            axis, values, xlabel, ylabel, metadata = self.result
             try:
-                with Path(target).open("w", encoding="utf-8-sig", newline="") as stream:
-                    writer = csv.writer(stream, delimiter=";")
-                    if axis is None:
-                        writer.writerow([ylabel])
-                        writer.writerow([float(values)])
-                    else:
-                        writer.writerow([xlabel, ylabel])
-                        writer.writerows(zip(axis, values, strict=True))
-                atomic_json(Path(target).with_suffix(".lab.json"), {**metadata, "x_label": xlabel, "y_label": ylabel})
+                self.write_export(Path(target))
             except (OSError, ValueError) as error:
                 QMessageBox.warning(self, self.windowTitle(), str(error))
+
+    def write_export(self, target):
+        axis, values, xlabel, ylabel, metadata = self.result
+        if target.suffix.lower() != ".csv":
+            target = target.with_suffix(".csv")
+        sidecar = target.with_suffix(".lab.json")
+        if self.archive_directory and any(path.resolve().is_relative_to(self.archive_directory)
+                                          for path in (target, sidecar)):
+            raise ValueError("Выберите папку вне исходного прогона")
+        temporary = None
+        try:
+            with NamedTemporaryFile(mode="w", encoding="utf-8-sig", newline="", delete=False,
+                                     dir=target.parent, suffix=".tmp") as stream:
+                temporary = Path(stream.name)
+                writer = csv.writer(stream, delimiter=";")
+                if axis is None:
+                    writer.writerow([ylabel])
+                    writer.writerow([float(values)])
+                else:
+                    writer.writerow([xlabel, ylabel])
+                    writer.writerows(zip(axis, values, strict=True))
+            atomic_json(sidecar, {**metadata, "x_label": xlabel, "y_label": ylabel,
+                                  "export_sha256": file_digest(temporary)})
+            temporary.replace(target)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)

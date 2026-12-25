@@ -131,7 +131,9 @@ For a sample series, enter the measurement order and operator. Confirm repeated 
 
 Scan Connections first. If an instrument stays undiscovered, enter its resource address in connection settings. Studio selects a profile using the `*IDN?` reply. For an unrecognized model, use Other SCPI instruments and enter one query from the instrument manual. Actions from each panel can be added to a recipe. The additional supplies expose output readings. Switch off the generator output before setting its waveform and level.
 
-Open Analysis → Analyze an example or choose an archived series and open the Analysis workbench. Assign the result to `out` and an optional independent axis to `axis`. Names with the `metric_` prefix display scalar metrics. Save reusable project functions and call them from other expressions. CSV export includes a JSON companion with the source code and data provenance.
+Open Analysis → Custom function editor to write a formula, check its syntax and run it on the example signal. For arguments `signal, width`, enter sources such as `y, 15`. The sources `x` and `y` use the series coordinates and readings. Assign the result to `out`, an optional new axis to `axis` and scalar metrics to `metric_*` variables. Press **Ctrl+S** to save the function to the project.
+
+In Results, select a run, a series, a cycle and, if needed, an X range. Choose Actions → Apply a function to the series, select a project function and press **Ctrl+Enter**. Export CSV to a separate directory. The companion `.lab.json` records the source code, arguments, selected input and checksums.
 
 ## Command line
 

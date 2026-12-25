@@ -1,6 +1,7 @@
 import ast
 from dataclasses import dataclass
 from functools import lru_cache
+from math import isfinite
 import operator
 import re
 
@@ -147,6 +148,30 @@ class LabFunction:
             raise ValueError("Допустимо от одного до шести уникальных входных имён")
         compile_source(self.source)
         return LabFunction(self.name, arguments, self.source.strip())
+
+
+def input_bindings(text, count):
+    """Resolve the editor's positional argument sources."""
+    if not text.strip():
+        if count <= 2:
+            return ("y",) if count == 1 else ("x", "y")
+        raise ValueError("Укажите источник для каждого аргумента")
+    sources = tuple(value.strip() for value in text.split(","))
+    if len(sources) != count:
+        raise ValueError("Число источников должно совпадать с числом аргументов")
+    values = []
+    for source in sources:
+        if source in {"x", "y"}:
+            values.append(source)
+            continue
+        try:
+            value = float(source)
+        except ValueError:
+            raise ValueError("Источником может быть x, y или конечное число") from None
+        if not isfinite(value):
+            raise ValueError("Источником может быть x, y или конечное число")
+        values.append(value)
+    return tuple(values)
 
 
 def numeric(value):
