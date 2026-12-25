@@ -147,6 +147,8 @@ To check tolerances after each complete run, attach a template under Experiment 
 
 Open Archive → Analysis template check history. Select a template by name and checksum to view the RMSE and maximum deviation trends. Out of tolerance only filters both the table and the plot. Export history to CSV saves the rows selected by those filters.
 
+Combine sample and date filters with the tolerance filter. Both dates are inclusive in local time. Double-click a table row or click a plot marker to open the source run in Results.
+
 ## Command line
 
 Use `validate` to check a recipe and `run` to execute it. Add `--demo` for the simulator or use `--stand` to select an instrument bench. Live operations that can change instrument state require `--allow-changes`. You can pass commands to `Start Portable.cmd`, for example `Start Portable.cmd validate examples/demo-1000.json --demo`.

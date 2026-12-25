@@ -2844,7 +2844,7 @@ class Studio(QMainWindow):
         except (OSError, ValueError) as error:
             self.results.summary.setText(f"Не удалось открыть архив · {error}")
 
-    def open_archive_folder(self, path):
+    def open_archive_folder(self, path, *, show_results=False):
         if self.busy:
             return
         try:
@@ -2854,6 +2854,8 @@ class Studio(QMainWindow):
             return
         self.external_runs[run.directory] = run
         self.refresh_archive(run.directory)
+        if show_results and self.busy == "archive_index":
+            self.switch_page("results", focus=True)
 
     def load_archive_index(self, run):
         if not self.busy:
@@ -4181,7 +4183,10 @@ class Studio(QMainWindow):
                 self.status.setText("Сводка проверок готова")
                 dialog = CheckHistoryDialog(result, self)
                 dialog.exec()
+                target = dialog.target_run
                 dialog.deleteLater()
+                if target is not None:
+                    QTimer.singleShot(0, lambda: self.open_archive_folder(target, show_results=True))
         elif job == "archive_simulation_choices":
             if not self.closed_requested:
                 from .simulation_comparison_dialog import SimulationOptionsDialog

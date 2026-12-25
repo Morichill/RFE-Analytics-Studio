@@ -1,6 +1,7 @@
 from contextlib import redirect_stdout
 import csv
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from io import StringIO
 import json
 import os
@@ -14,7 +15,7 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
-from PySide6.QtCore import QSettings, Qt
+from PySide6.QtCore import QDate, QSettings, Qt
 from PySide6.QtWidgets import QApplication
 
 from studio.app import Studio
@@ -28,11 +29,12 @@ from studio.lab_analysis import (
 from studio.lab_batch_dialog import BatchResultsDialog, BatchSelectionDialog
 from studio.lab_dialog import LabDialog
 from studio.lab_math import LabFunction
-from studio.lab_history import export_check_history
+from studio.lab_history import CheckHistoryRow, export_check_history
 from studio.lab_history_dialog import CheckHistoryDialog
 from studio.lab_run import ANALYSIS_CHECK_FILE, ANALYSIS_TEMPLATE_FILE
 from studio.lab_templates import BatchTemplate, save_batch_template
 from studio.localized_widgets import QFileDialog, QMessageBox
+from studio.planning import RunMetadata
 from studio.projects import prepare_project
 from studio.results import Run, Series, describe_run, index_run, read_series
 from studio.simulator import Simulator
@@ -451,7 +453,7 @@ class AnalysisWorkbenchTests(unittest.TestCase):
             project = prepare_project(root / "Lab", "Lab")
             sim = Simulator(0)
             devices, _ = sim.discover([])
-            recipe = Recipe("Scope check", 1, (Step("scope", "capture", {}),))
+            recipe = Recipe("Scope check", 1, (Step("scope", "capture", {}),), metadata=RunMetadata(sample="A"))
             state, detail, reference_dir = run_recipe(recipe, devices, sim, project.archive, Event(), lambda *_: None)
             self.assertEqual(state, "completed", detail)
             run = describe_run(reference_dir)
@@ -513,9 +515,11 @@ class AnalysisWorkbenchTests(unittest.TestCase):
 
                 profile = root / "outside.json"
                 replace(sim.profile, signal_peak_v=sim.profile.signal_peak_v * 2).save(profile)
+                failed_plan = project.plans / "checked-b.json"
+                replace(Recipe.load(path), metadata=RunMetadata(sample="B")).save(failed_plan, project.root)
                 output = StringIO()
                 with redirect_stdout(output):
-                    code = cli_main(["run", str(path), "--demo", "--sample-profile", str(profile), "--format", "events"])
+                    code = cli_main(["run", str(failed_plan), "--demo", "--sample-profile", str(profile), "--format", "events"])
                 events = [json.loads(line) for line in output.getvalue().splitlines()]
                 self.assertEqual((code, events[-1]["status"], events[-1]["analysis_status"]),
                                  (3, "out_of_limit", "out_of_tolerance"))
@@ -569,6 +573,13 @@ class AnalysisWorkbenchTests(unittest.TestCase):
                         self.assertGreater(rmse_values[1], 0.01)
                         self.assertGreater(max_values[1], 0.02)
                         self.assertTrue(np.isnan(rmse_values[2:]).all())
+                        dialog.samples.setCurrentIndex(dialog.samples.findData("B"))
+                        self.assertEqual(dialog.model.rowCount(), 1)
+                        date = dialog.model.rows[0].started.date()
+                        day = QDate(date.year, date.month, date.day)
+                        dialog.since.setDate(day)
+                        dialog.until.setDate(day)
+                        dialog.period.setChecked(True)
                         dialog.only_outside.setChecked(True)
                         self.assertEqual(dialog.model.rowCount(), 1)
                         self.assertEqual(dialog.model.rows[0].run.directory, failed_dir)
@@ -577,6 +588,8 @@ class AnalysisWorkbenchTests(unittest.TestCase):
                             export_check_history(passed_dir / "results.csv", dialog.model.rows, dialog.rows)
                         with patch.object(QFileDialog, "getSaveFileName", return_value=(str(root / "history.csv"), "")):
                             dialog.export()
+                        dialog.table.activated.emit(dialog.model.index(0, 1))
+                        self.assertEqual(dialog.target_run, failed_dir)
                     except Exception as error:
                         histories.append(error)
                     else:
@@ -595,11 +608,78 @@ class AnalysisWorkbenchTests(unittest.TestCase):
                     [entry] = list(csv.DictReader(file, delimiter=";"))
                 stored = read_report(failed_dir)
                 self.assertEqual((entry["run"], entry["status_label"]), (failed_dir.name, "Out of tolerance"))
+                self.assertEqual(entry["sample"], "B")
                 self.assertEqual(float(entry["rmse"]), stored["metrics"]["rmse"])
                 self.assertEqual(float(entry["max_abs"]), stored["metrics"]["max_abs"])
+
+                def wait_selected(directory):
+                    deadline = monotonic() + 15
+                    while monotonic() < deadline:
+                        self.application.processEvents()
+                        visible = app.results.visible_run
+                        if not app.busy and visible and visible.directory == directory:
+                            break
+                        sleep(0.01)
+                    self.assertFalse(app.busy)
+                    self.assertTrue(app.navigation["results"].isChecked())
+                    self.assertEqual(app.results.visible_run.directory, directory)
+
+                wait_selected(failed_dir)
+
+                def open_from_plot(dialog):
+                    try:
+                        dialog.templates.setCurrentIndex(dialog.templates.findData(report["template_sha256"]))
+                        dialog.samples.setCurrentIndex(dialog.samples.findData("A"))
+                        point = next(point for point in dialog.rmse_curve.scatter.points() if point.data() == passed_dir)
+                        dialog.rmse_curve.sigPointsClicked.emit(dialog.rmse_curve, [point], None)
+                        self.assertEqual(dialog.target_run, passed_dir)
+                    except Exception as error:
+                        histories.append(error)
+                    else:
+                        histories.append(None)
+
+                with patch.object(CheckHistoryDialog, "exec", new=open_from_plot):
+                    app.results.lab_history_requested.emit()
+                    wait_selected(passed_dir)
+                if histories[-1] is not None:
+                    raise histories[-1]
+                self.assertEqual(histories, [None, None])
             finally:
                 app.close()
                 self.application.processEvents()
+
+    def test_check_history_period_includes_both_dates_and_combines_filters(self):
+        timezone_fixture = timezone(timedelta(hours=3))
+        observations = (
+            (1, 23, 59, "A", "out_of_tolerance"),
+            (2, 0, 0, "A", "out_of_tolerance"),
+            (2, 12, 0, "", "within_tolerance"),
+            (2, 23, 59, "B", "out_of_tolerance"),
+            (3, 0, 0, "A", "out_of_tolerance"),
+        )
+        rows = tuple(CheckHistoryRow(Run(Path(f"run-{index}"), str(index), "completed", True, sample),
+                                     datetime(2026, 1, day, hour, minute, tzinfo=timezone_fixture),
+                                     status, "Template", "a" * 64, 1.0, 2.0)
+                     for index, (day, hour, minute, sample, status) in enumerate(observations))
+        dialog = CheckHistoryDialog(rows, None)
+        self.addCleanup(dialog.close)
+        dialog.since.setDate(QDate(2026, 1, 2))
+        dialog.until.setDate(QDate(2026, 1, 2))
+        dialog.period.setChecked(True)
+        self.assertEqual([row.run.title for row in dialog.model.rows], ["1", "2", "3"])
+        self.assertEqual(len(dialog.max_curve.getOriginalDataset()[0]), 3)
+        dialog.only_outside.setChecked(True)
+        self.assertEqual([row.run.title for row in dialog.model.rows], ["1", "3"])
+        dialog.samples.setCurrentIndex(dialog.samples.findData("A"))
+        self.assertEqual([row.run.title for row in dialog.model.rows], ["1"])
+        dialog.until.setDate(QDate(2026, 1, 1))
+        self.assertFalse(dialog.export_button.isEnabled())
+        self.assertTrue(dialog.plot.isHidden())
+        dialog.period.setChecked(False)
+        self.assertEqual([row.run.title for row in dialog.model.rows], ["0", "1", "4"])
+        dialog.only_outside.setChecked(False)
+        dialog.samples.setCurrentIndex(dialog.samples.findData(""))
+        self.assertEqual([row.run.title for row in dialog.model.rows], ["2"])
 
     def test_comparison_limits_are_inclusive_and_can_be_set_independently(self):
         metrics = {"rmse": 0.25, "max_abs": 0.5}

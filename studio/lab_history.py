@@ -96,10 +96,11 @@ def export_check_history(path, rows, all_rows):
 
     def records():
         yield ("started", "run", "title", "mode", "template", "template_sha256", "status", "status_label",
-               "rmse", "max_abs", "rmse_limit", "max_abs_limit", "detail")
+               "rmse", "max_abs", "rmse_limit", "max_abs_limit", "detail", "sample")
         for row in rows:
             yield (row.started.isoformat(timespec="milliseconds"), csv_text(row.run.directory.name), csv_text(row.run.title),
                    "demo" if row.run.demo else "live", csv_text(row.template), row.digest, row.status,
-                   tr(CHECK_LABELS[row.status]), row.rmse, row.max_abs, row.rmse_limit, row.max_abs_limit, csv_text(row.detail))
+                   tr(CHECK_LABELS[row.status]), row.rmse, row.max_abs, row.rmse_limit, row.max_abs_limit,
+                   csv_text(row.detail), csv_text(row.run.sample))
 
     atomic_csv(path, records())
