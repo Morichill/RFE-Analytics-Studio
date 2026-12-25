@@ -23,7 +23,7 @@
 
 ```sh
 sudo apt install python3.12-venv libegl1 libgl1 libx11-xcb1 libxkbcommon-x11-0 \
-  libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-xkb1
+  libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-shape0 libxcb-xkb1
 ```
 
 Доступны 64-разрядные архитектуры. Графический стек Qt/PySide6 не предоставляет колёс для 32-разрядных x86 и ARM. Linux ARM64 требует glibc 2.39+, Linux x86_64 — glibc 2.28+ при использовании колёс PySide6 6.8.3. Физический S-100 требует совместимый Windows SDK. [Платформы Qt for Python](https://wiki.qt.io/Qt_for_Python) · [Колёса Qt для Windows ARM64](https://pypi.org/project/PySide6-Essentials/6.10.3/#files)
