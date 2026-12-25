@@ -821,6 +821,7 @@ class Studio(QMainWindow):
         project.addAction("Локальные адаптеры…").triggered.connect(self.open_adapters)
         project.addAction("Отвязать сценарий от исходного прогона").triggered.connect(self.detach_repeat)
         archive = self.menuBar().addMenu("Архив")
+        archive.addAction("История отчётов серий…").triggered.connect(self.open_series_report_history)
         archive.addAction("Сводка проверок по шаблонам…").triggered.connect(self.open_lab_history)
         for title, action in (("Создать резервную копию…", self.backup_archive),
                               ("Восстановить проект…", self.restore_archive),
@@ -1556,6 +1557,19 @@ class Studio(QMainWindow):
         links = {f"{tr('Отчёты серии')} · {path.parent.name[:8]}": QUrl.fromLocalFile(str(path.parent)).toString()
                  for path in sorted(root.glob("*/series.json"))}
         self.show_json("Результаты серий образцов", groups, links=links)
+
+    def open_series_report_history(self):
+        from .series_report_dialog import SeriesReportDialog
+
+        if self.busy:
+            return
+        try:
+            self.finish_series_reports()
+            dialog = SeriesReportDialog(self.archive_path, self)
+            dialog.exec()
+            dialog.deleteLater()
+        except OSError as error:
+            QMessageBox.warning(self, "История отчётов серий", str(error))
 
     def finish_series_reports(self):
         from .series_reports import save_series_reports

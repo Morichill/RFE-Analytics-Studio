@@ -42,6 +42,7 @@ from studio.projects import prepare_project
 from studio.results import Run, Series, describe_run, index_run, read_series
 from studio.simulator import Simulator
 from studio.samples import Sample
+from studio.series_report_dialog import SeriesReportDialog
 
 
 class AnalysisWorkbenchTests(unittest.TestCase):
@@ -702,6 +703,31 @@ class AnalysisWorkbenchTests(unittest.TestCase):
                 stamp = (folder / "trends.pdf").stat().st_mtime_ns
                 app.finish_series_reports()
                 self.assertEqual((folder / "trends.pdf").stat().st_mtime_ns, stamp)
+                def review_series(dialog):
+                    self.assertEqual(dialog.table.rowCount(), 1)
+                    dialog.status.setCurrentIndex(dialog.status.findData("completed"))
+                    self.assertEqual(dialog.table.rowCount(), 0)
+                    dialog.status.setCurrentIndex(dialog.status.findData("out_of_limit"))
+                    dialog.period.setChecked(True)
+                    self.assertEqual(dialog.table.rowCount(), 1)
+                    with patch("studio.series_report_dialog.QDesktopServices.openUrl", return_value=True) as opened:
+                        dialog.excel.click()
+                        dialog.pdf.click()
+                    self.assertEqual([Path(call.args[0].toLocalFile()).name for call in opened.call_args_list],
+                                     ["samples.xlsx", "trends.pdf"])
+                    dialog.rebuild.click()
+                    self.assertEqual(dialog.table.rowCount(), 2)
+                    revision = dialog.visible[0]
+                    self.assertTrue(revision.revision)
+                    self.assertTrue((revision.folder / "trends.pdf").read_bytes().startswith(b"%PDF-"))
+                    self.assertEqual((folder / "trends.pdf").stat().st_mtime_ns, stamp)
+                    dialog.until.setDate(dialog.since.date().addDays(-1))
+                    self.assertEqual(dialog.table.rowCount(), 0)
+
+                with patch.object(SeriesReportDialog, "exec", new=review_series), \
+                        patch.object(QMessageBox, "warning") as warn:
+                    app.open_series_report_history()
+                    warn.assert_not_called()
             finally:
                 app.close()
                 self.application.processEvents()
