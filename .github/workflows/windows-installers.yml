@@ -1,7 +1,9 @@
-name: Windows offline installers
+name: Offline installers and release
 
 on:
   push:
+    branches: ['**']
+    tags: ['v*']
   pull_request:
 
 permissions:
@@ -57,7 +59,7 @@ jobs:
         run: |
           $pack = $env:RFE_PACK_ROOT
           $version = python -c "from studio.releases import VERSION; print(VERSION)"
-          $stem = "RFE-Analytics-Studio-$version-${{ matrix.arch }}"
+          $stem = "RFE-Analytics-Studio-$version-Windows-${{ matrix.arch }}"
           $bundle = Join-Path $pack 'offline bundle'
           $deliver = Join-Path $pack 'deliver'
           $setup = Join-Path $deliver "$stem-Setup.exe"
@@ -78,7 +80,7 @@ jobs:
         run: |
           $extracted = Join-Path $env:RFE_PACK_ROOT 'extracted offline'
           Expand-Archive -LiteralPath $env:RFE_OFFLINE_ZIP -DestinationPath $extracted
-          .\packaging\test_windows_setup.ps1 -Bundle $extracted -Setup $env:RFE_SETUP -Location (Join-Path $env:RFE_PACK_ROOT 'Проверка установки')
+          .\packaging\test_windows_setup.ps1 -Bundle $extracted -Setup $env:RFE_SETUP -Location (Join-Path $env:RFE_PACK_ROOT 'Проверка установки') -Arch ${{ matrix.arch }}
       - uses: actions/upload-artifact@v4
         with:
           name: rfe-windows-${{ matrix.arch }}
@@ -90,3 +92,90 @@ jobs:
           name: rfe-install-log-${{ matrix.arch }}
           path: ${{ env.RFE_PACK_ROOT }}/Проверка установки/install-log.jsonl
           if-no-files-found: ignore
+
+  linux:
+    name: Linux ${{ matrix.arch }} offline install
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x64
+            machine: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            machine: aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install system Qt dependencies
+        run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1 libxkbcommon-x11-0 libxcb-cursor0 xvfb xauth
+      - name: Build the architecture-specific offline archive
+        run: |
+          version=$(python -c 'from studio.releases import VERSION; print(VERSION)')
+          stem="RFE-Analytics-Studio-$version-Linux-${{ matrix.arch }}"
+          stage="$RUNNER_TEMP/package/$stem"
+          mkdir -p "$stage/packaging" "$RUNNER_TEMP/deliver"
+          git archive HEAD studio examples README.md OPERATOR.md OPERATOR.en.md ROADMAP-1000.md requirements.txt | tar -xf - -C "$stage"
+          install -m 755 packaging/install-linux.sh "$stage/packaging/"
+          cp 'packaging/Run Studio.pyw' "$stage/packaging/"
+          printf '%s\n' '${{ matrix.machine }}' > "$stage/linux-platform"
+          python -m pip download --only-binary=:all: -r requirements.txt -d "$stage/wheelhouse"
+          tar -czf "$RUNNER_TEMP/deliver/$stem.tar.gz" -C "$RUNNER_TEMP/package" "$stem"
+          echo "RFE_LINUX_ARCHIVE=$RUNNER_TEMP/deliver/$stem.tar.gz" >> "$GITHUB_ENV"
+      - name: Install the release archive and run Studio under X11
+        run: |
+          unpack="$RUNNER_TEMP/extracted installer"
+          mkdir "$unpack"
+          tar -xzf "$RFE_LINUX_ARCHIVE" -C "$unpack"
+          export XDG_DATA_HOME="$RUNNER_TEMP/fresh install/share"
+          export HOME="$RUNNER_TEMP/fresh install"
+          PIP_NO_INDEX=1 PYTHON=python "$unpack"/*/packaging/install-linux.sh
+          app=$(find "$XDG_DATA_HOME/rfe-analytics-studio" -maxdepth 1 -name 'app-*' -type d)
+          test -x "$XDG_DATA_HOME/applications/rfe-analytics-studio.desktop"
+          test -x "$HOME/Desktop/rfe-analytics-studio.desktop"
+          "$app/.venv/bin/python" "$app/Run Studio.pyw" run "$app/examples/demo-1000.json" --demo --output "$RUNNER_TEMP/runs" --format json
+          cd "$app"
+          xvfb-run -a .venv/bin/python -B -c "import runpy, sys; runpy.run_path(sys.argv[1], run_name='__main__')" \
+            "$GITHUB_WORKSPACE/packaging/smoke_installed.py" '${{ matrix.arch }}'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rfe-linux-${{ matrix.arch }}
+          path: ${{ env.RFE_LINUX_ARCHIVE }}
+          if-no-files-found: error
+
+  publish:
+    name: Publish verified release assets
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [package, linux]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(python3 -c 'from studio.releases import VERSION; print(VERSION)')
+          test "$GITHUB_REF_NAME" = "v$version"
+          prefix="RFE-Analytics-Studio-$version"
+          mkdir deliver
+          for arch in x64 arm64; do
+            cp "artifacts/rfe-windows-$arch/$prefix-Windows-$arch-Setup.exe" deliver/
+            cp "artifacts/rfe-windows-$arch/$prefix-Windows-$arch-Offline.zip" deliver/
+            cp "artifacts/rfe-linux-$arch/$prefix-Linux-$arch.tar.gz" deliver/
+          done
+          (cd deliver && sha256sum -- *.exe *.zip *.tar.gz > SHA256SUMS.txt)
+          notes=(--generate-notes)
+          if [ -f "packaging/release-$version.md" ]; then
+            notes=(--notes-file "packaging/release-$version.md")
+          fi
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "RFE Analytics Studio $version" "${notes[@]}" deliver/*

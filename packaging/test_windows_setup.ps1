@@ -1,4 +1,4 @@
-param([string]$Bundle, [string]$Setup, [string]$Location)
+param([string]$Bundle, [string]$Setup, [string]$Location, [string]$Arch)
 
 $ErrorActionPreference = 'Stop'
 $runtime = Join-Path $Bundle 'runtime\python.exe'
@@ -18,11 +18,37 @@ function Assert-NativeExit([string]$Step, [int]$Expected = 0) {
     if ($LASTEXITCODE -ne $Expected) { throw "$Step exited with $LASTEXITCODE, expected $Expected" }
 }
 
+function Invoke-Setup([string]$Target) {
+    $process = Start-Process -FilePath $Setup -ArgumentList @('/S', "/D=$Target") -Wait -PassThru -WindowStyle Hidden
+    if ($process.ExitCode -ne 0) {
+        Get-Content -LiteralPath (Join-Path $Target 'install-log.jsonl') -ErrorAction SilentlyContinue
+        throw "Setup exited with $($process.ExitCode)"
+    }
+}
+
 try {
     $portableData = Join-Path $work 'Portable данные'
     & (Join-Path $Bundle 'Start Portable.cmd') --data-dir $portableData validate $plan --demo --format json
     Assert-NativeExit 'Portable launch without Python on PATH'
     if (-not (Test-Path -LiteralPath $portableData)) { throw 'Portable data directory is missing' }
+
+    $fresh = Join-Path $work 'Чистая установка'
+    Invoke-Setup $fresh
+    $freshLauncher = Join-Path $fresh 'Start Installed.cmd'
+    & $freshLauncher run $plan --demo --output (Join-Path $work 'Test runs') --format json
+    Assert-NativeExit 'Freshly installed launcher'
+    $smokeScript = Join-Path $PSScriptRoot 'smoke_installed.py'
+    Push-Location (Join-Path $fresh "versions\$version")
+    try {
+        & .\runtime\python.exe -B -c "import runpy, sys; runpy.run_path(sys.argv[1], run_name='__main__')" $smokeScript $Arch
+        Assert-NativeExit 'Freshly installed simulator GUI'
+    } finally {
+        Pop-Location
+    }
+    $process = Start-Process -FilePath (Join-Path $fresh 'Uninstall.exe') -ArgumentList @('/S', "_?=$fresh") -Wait -PassThru -WindowStyle Hidden
+    if ($process.ExitCode -ne 0 -or (Test-Path -LiteralPath (Join-Path $fresh 'active.json'))) {
+        throw 'Fresh installation could not be uninstalled'
+    }
 
     $old = Join-Path $work 'previous bundle'
     @'
@@ -56,11 +82,7 @@ atomic_json(manifest, data)
     $receipt = Join-Path $data 'keep.txt'
     Set-Content -LiteralPath $receipt -Value 'operator data'
     $log = Join-Path $Location 'install-log.jsonl'
-    $process = Start-Process -FilePath $Setup -ArgumentList @('/S', "/D=$Location") -Wait -PassThru -WindowStyle Hidden
-    if ($process.ExitCode -ne 0) {
-        Get-Content -LiteralPath $log
-        throw "Setup exited with $($process.ExitCode)"
-    }
+    Invoke-Setup $Location
     $active = Get-Content -Raw -LiteralPath $pointer | ConvertFrom-Json
     if ($active.version -ne $version -or $active.previous -ne $previous) { throw 'Unexpected active version' }
 
@@ -73,25 +95,8 @@ atomic_json(manifest, data)
     }
 
     $start = Join-Path $Location 'Start Installed.cmd'
-    & $start run $plan --demo --output (Join-Path $work 'Test runs') --format json
-    Assert-NativeExit 'Installed simulator run'
-    $installedRuntime = Join-Path $Location "versions\$version\runtime\python.exe"
-    @'
-import sys
-from pathlib import Path
-from PySide6.QtWidgets import QApplication
-from studio.app import Studio
-from studio.projects import prepare_project
-
-app = QApplication([])
-view = Studio(demo=True, initial_scan=False, project=prepare_project(Path(sys.argv[1]), "Windows smoke"))
-view.show()
-app.processEvents()
-assert view.isVisible() and not view.windowIcon().isNull()
-view.close()
-app.processEvents()
-'@ | & $installedRuntime -B - (Join-Path $work 'Smoke project')
-    Assert-NativeExit 'Installed Qt window and icon'
+    & $start validate $plan --demo --format json
+    Assert-NativeExit 'Launch after update'
 
     $future = Join-Path $data 'studio-project.json'
     '{"version": 999}' | Set-Content -Encoding utf8 -LiteralPath $future

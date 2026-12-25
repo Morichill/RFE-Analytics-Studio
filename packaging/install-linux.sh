@@ -1,7 +1,8 @@
 #!/bin/sh
 set -eu
 
-case "$(uname -m)" in
+machine=$(uname -m)
+case "$machine" in
     x86_64|aarch64) ;;
     *) printf '%s\n' 'RFE Analytics Studio requires 64-bit x86 or ARM on Linux.' >&2; exit 2 ;;
 esac
@@ -14,6 +15,17 @@ script=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 source=$(dirname -- "$script")
 python=${PYTHON:-python3}
 "$python" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) and sys.maxsize > 2**32 else "RFE Studio requires 64-bit Python 3.12 or later")'
+set --
+if [ -f "$source/linux-platform" ]; then
+    expected=$(cat "$source/linux-platform")
+    if [ "$machine" != "$expected" ]; then
+        printf '%s\n' "This package is for $expected. Choose the installer for $machine." >&2
+        exit 2
+    fi
+    "$python" -c 'import sys; sys.exit(0 if sys.version_info[:2] == (3, 12) else "This offline package requires Python 3.12. Set PYTHON=python3.12.")'
+    test -d "$source/wheelhouse"
+    set -- --no-index --find-links "$source/wheelhouse"
+fi
 version=$(sed -n 's/^VERSION = "\([0-9][0-9.]*\)"$/\1/p' "$source/studio/releases.py")
 test -n "$version"
 root=${XDG_DATA_HOME:-"$HOME/.local/share"}
@@ -33,7 +45,7 @@ cp -R "$source/studio" "$source/examples" "$stage/"
 cp "$script/Run Studio.pyw" "$source/requirements.txt" "$source/OPERATOR.md" "$source/OPERATOR.en.md" \
     "$source/ROADMAP-1000.md" "$stage/"
 "$python" -m venv "$stage/.venv"
-"$stage/.venv/bin/python" -m pip --disable-pip-version-check install --only-binary=:all: -r "$stage/requirements.txt"
+"$stage/.venv/bin/python" -m pip --disable-pip-version-check install --only-binary=:all: "$@" -r "$stage/requirements.txt"
 mv -T -- "$stage" "$target"
 
 desktop=""
