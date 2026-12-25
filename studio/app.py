@@ -835,9 +835,6 @@ class Studio(QMainWindow):
                               ("Пробный перенос…", self.trial_migration),
                               ("Готовность к вводу…", self.commission_release)):
             release.addAction(title).triggered.connect(action)
-        help_action = release.addAction("Справка по экрану")
-        help_action.setShortcut(QKeySequence("F1"))
-        help_action.triggered.connect(self.screen_help)
         simulation = self.menuBar().addMenu("Симуляция")
         for title, action in (("Выбрать виртуальный образец…", self.choose_virtual_sample),
                               ("Внести отказ…", self.inject_fault), ("Открыть запись обмена…", self.open_replay),
@@ -896,6 +893,12 @@ class Studio(QMainWindow):
         self.error_action = menu.addAction("Детали последней ошибки…")
         self.error_action.setEnabled(self.details is not None)
         self.error_action.triggered.connect(lambda: show_error(self, self.details))
+        help_menu = self.menuBar().addMenu("Справка")
+        help_menu.addAction("Гид по программе…").triggered.connect(self.program_guide)
+        help_action = help_menu.addAction("Справка по экрану")
+        help_action.setShortcut(QKeySequence("F1"))
+        help_action.triggered.connect(self.screen_help)
+        help_menu.addAction("Начать учебный сеанс…").triggered.connect(self.tutorial)
         try:
             self.keys = keymap(json.loads(self.settings.value("keys", "{}", type=str)))
         except ValueError:
@@ -1025,6 +1028,15 @@ class Studio(QMainWindow):
             self.show_json("Журнал установки", rows)
         except (OSError, ValueError) as error:
             QMessageBox.warning(self, "Журнал установки", str(error))
+
+    def program_guide(self):
+        from .operator_help import program_guide
+        from .releases import VERSION
+
+        dialog = program_guide(ROOT, VERSION, self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.switch_page(dialog.page, focus=True)
+        dialog.deleteLater()
 
     def screen_help(self):
         from PySide6.QtWidgets import QTextBrowser

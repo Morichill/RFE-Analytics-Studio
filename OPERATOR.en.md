@@ -2,6 +2,13 @@
 
 Version 1.11.0. Each live or demo bench keeps its own connections, plans and measurements.
 
+## Getting started
+
+1. Open Workbench and select Demo mode to enable the simulator.
+2. Choose Demo experiment. Review its steps in Experiment, then start the recipe.
+3. Open Results, select the completed run and open a series. The project folder holds the data and run log.
+4. Choose Help → Start a guided session and follow First run. Press F1 for help with the current screen.
+
 ## Workbench
 
 Select the operating mode and scan for instruments. Wait for protocol verification. Use the snapshot to check readings from the detected instruments.
