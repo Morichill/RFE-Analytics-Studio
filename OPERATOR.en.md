@@ -145,6 +145,8 @@ After selecting the reference curve, choose Save template. The JSON file contain
 
 To check tolerances after each complete run, attach a template under Experiment → Analysis template and save the recipe. Studio uses the series and cycle in the template. Enable raw recording for traces. In Results → Actions → Analysis template check, open the archived report with metrics, limits and status. Run the entire recipe after an interruption to perform the check.
 
+Open Archive → Analysis template check history. Select a template by name and checksum to view the RMSE and maximum deviation trends. Out of tolerance only filters both the table and the plot. Export history to CSV saves the rows selected by those filters.
+
 ## Command line
 
 Use `validate` to check a recipe and `run` to execute it. Add `--demo` for the simulator or use `--stand` to select an instrument bench. Live operations that can change instrument state require `--allow-changes`. You can pass commands to `Start Portable.cmd`, for example `Start Portable.cmd validate examples/demo-1000.json --demo`.

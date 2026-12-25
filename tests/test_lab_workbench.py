@@ -28,6 +28,8 @@ from studio.lab_analysis import (
 from studio.lab_batch_dialog import BatchResultsDialog, BatchSelectionDialog
 from studio.lab_dialog import LabDialog
 from studio.lab_math import LabFunction
+from studio.lab_history import export_check_history
+from studio.lab_history_dialog import CheckHistoryDialog
 from studio.lab_run import ANALYSIS_CHECK_FILE, ANALYSIS_TEMPLATE_FILE
 from studio.lab_templates import BatchTemplate, save_batch_template
 from studio.localized_widgets import QFileDialog, QMessageBox
@@ -537,6 +539,64 @@ class AnalysisWorkbenchTests(unittest.TestCase):
                                                   lambda event, _: cancel.set() if event == "directory" else None)
                 self.assertEqual(state, "cancelled")
                 self.assertEqual(read_report(cancelled)["status"], "skipped")
+
+                revised = project.resources / "revised.lab-template.json"
+                save_batch_template(revised, batch, compare_to_reference(batch, 0), ComparisonLimits(2, 2))
+                state, _, revised_run = run_recipe(replace(recipe, analysis_template=str(revised)), devices, sim,
+                                                   project.archive, Event(), lambda *_: None)
+                self.assertEqual(state, "completed")
+                self.assertNotEqual(read_report(revised_run)["template_sha256"], report["template_sha256"])
+                broken = project.archive / "20261225-010000-damaged"
+                broken.mkdir()
+                (broken / "results.csv").write_bytes((reference_dir / "results.csv").read_bytes())
+                (broken / ANALYSIS_CHECK_FILE).write_text("{", encoding="utf-8")
+                histories = []
+
+                def review(dialog):
+                    try:
+                        self.assertEqual(dialog.model.rowCount(), 6)
+                        self.assertEqual(dialog.templates.count(), 3)
+                        self.assertTrue(dialog.plot.isHidden())
+                        digest = report["template_sha256"]
+                        dialog.templates.setCurrentIndex(dialog.templates.findData(digest))
+                        self.assertEqual(dialog.model.rowCount(), 4)
+                        self.assertFalse(dialog.plot.isHidden())
+                        self.assertEqual(dialog.model.rows[0].run.directory, passed_dir)
+                        self.assertEqual(dialog.model.rows[1].run.directory, failed_dir)
+                        rmse_values = dialog.rmse_curve.getOriginalDataset()[1]
+                        max_values = dialog.max_curve.getOriginalDataset()[1]
+                        self.assertAlmostEqual(rmse_values[0], 0)
+                        self.assertGreater(rmse_values[1], 0.01)
+                        self.assertGreater(max_values[1], 0.02)
+                        self.assertTrue(np.isnan(rmse_values[2:]).all())
+                        dialog.only_outside.setChecked(True)
+                        self.assertEqual(dialog.model.rowCount(), 1)
+                        self.assertEqual(dialog.model.rows[0].run.directory, failed_dir)
+                        self.assertEqual(len(dialog.rmse_curve.getOriginalDataset()[0]), 1)
+                        with self.assertRaisesRegex(ValueError, "вне исходного прогона"):
+                            export_check_history(passed_dir / "results.csv", dialog.model.rows, dialog.rows)
+                        with patch.object(QFileDialog, "getSaveFileName", return_value=(str(root / "history.csv"), "")):
+                            dialog.export()
+                    except Exception as error:
+                        histories.append(error)
+                    else:
+                        histories.append(None)
+
+                with patch.object(CheckHistoryDialog, "exec", new=review):
+                    app.results.lab_history_requested.emit()
+                    deadline = monotonic() + 15
+                    while not histories and app.busy and monotonic() < deadline:
+                        self.application.processEvents()
+                        sleep(0.01)
+                if histories and histories[0] is not None:
+                    raise histories[0]
+                self.assertEqual(histories, [None])
+                with (root / "history.csv").open(newline="", encoding="utf-8-sig") as file:
+                    [entry] = list(csv.DictReader(file, delimiter=";"))
+                stored = read_report(failed_dir)
+                self.assertEqual((entry["run"], entry["status_label"]), (failed_dir.name, "Out of tolerance"))
+                self.assertEqual(float(entry["rmse"]), stored["metrics"]["rmse"])
+                self.assertEqual(float(entry["max_abs"]), stored["metrics"]["max_abs"])
             finally:
                 app.close()
                 self.application.processEvents()

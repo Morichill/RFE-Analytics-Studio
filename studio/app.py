@@ -393,6 +393,7 @@ class Studio(QMainWindow):
                 page.lab_batch_requested.connect(self.open_lab_batch)
                 page.lab_template_requested.connect(self.open_lab_template)
                 page.lab_check_requested.connect(self.show_lab_check)
+                page.lab_history_requested.connect(self.open_lab_history)
                 page.simulation_requested.connect(self.prepare_simulation_comparison)
                 page.statistics_requested.connect(self.open_statistics)
                 page.layers_requested.connect(self.load_layers)
@@ -820,6 +821,7 @@ class Studio(QMainWindow):
         project.addAction("Локальные адаптеры…").triggered.connect(self.open_adapters)
         project.addAction("Отвязать сценарий от исходного прогона").triggered.connect(self.detach_repeat)
         archive = self.menuBar().addMenu("Архив")
+        archive.addAction("Сводка проверок по шаблонам…").triggered.connect(self.open_lab_history)
         for title, action in (("Создать резервную копию…", self.backup_archive),
                               ("Восстановить проект…", self.restore_archive),
                               ("Перенести архив…", self.relocate_recording),
@@ -2155,7 +2157,8 @@ class Studio(QMainWindow):
         self.stop.setEnabled(not enabled and self.busy in ("manual", "experiment", "snapshot",
                                                           "archive_simulation_choices", "archive_simulation_fit",
                                                           "archive_recording_parts", "archive_recording_export",
-                                                          "archive_index", "archive_layers", "archive_lab_batch", "archive_backup",
+                                                          "archive_index", "archive_layers", "archive_lab_batch", "archive_lab_history",
+                                                          "archive_backup",
                                                           "archive_backup_scheduled", "archive_restore",
                                                           "archive_restore_project", "archive_relocate"))
         self.pause_run.setEnabled(not enabled and self.busy == "experiment")
@@ -2819,15 +2822,16 @@ class Studio(QMainWindow):
         else:
             self.status.setText("Папка появится после запуска эксперимента")
 
+    def archive_runs(self, folder):
+        known = {run.directory: run for run in discover_runs(folder)} if folder else {}
+        known.update({path: run for path, run in self.external_runs.items() if path not in known})
+        return list(known.values())
+
     def refresh_archive(self, selected=None):
         if self.busy:
             return
         try:
-            folder = self.output.text().strip()
-            discovered = discover_runs(folder) if folder else []
-            known = {run.directory: run for run in discovered}
-            known.update({path: run for path, run in self.external_runs.items() if path not in known})
-            runs = list(known.values())
+            runs = self.archive_runs(self.output.text().strip())
             if selected is None and self.results.visible_run:
                 selected = self.results.visible_run.directory
             if selected is None and runs:
@@ -2999,6 +3003,25 @@ class Studio(QMainWindow):
         except (OSError, ValueError) as error:
             QMessageBox.warning(self, title, str(error))
 
+    def open_lab_history(self):
+        from .lab_history import load_check_history
+
+        if self.busy:
+            return
+        folder = self.output.text().strip()
+        external = tuple(self.external_runs.values())
+
+        def progress(index, total):
+            if index % 32 == 0 or index == total:
+                self.signals.event.emit("archive_progress", tr("Проверки по шаблонам · {0}/{1}").format(index, total))
+
+        def work():
+            runs = discover_runs(folder) if folder else []
+            known = {run.directory: run for run in (*external, *runs)}
+            return load_check_history(tuple(known.values()), lambda: pause(self.cancel), progress)
+
+        self.start_job("archive_lab_history", work, "Чтение проверок по шаблонам…")
+
     def open_lab_template(self):
         from .lab_batch_dialog import BatchSelectionDialog
         from .lab_templates import TEMPLATE_FILTER, BatchTemplate
@@ -3012,10 +3035,7 @@ class Studio(QMainWindow):
             return
         try:
             template = BatchTemplate.load(Path(target))
-            root = self.output.text().strip()
-            known = {run.directory: run for run in discover_runs(root)} if root else {}
-            known.update({path: run for path, run in self.external_runs.items() if path not in known})
-            runs = list(known.values())
+            runs = self.archive_runs(self.output.text().strip())
             if not runs:
                 raise ValueError("Для применения шаблона нужен хотя бы один архивный прогон")
             dialog = BatchSelectionDialog({}, runs, self.results.visible_run, template.series,
@@ -4152,6 +4172,14 @@ class Studio(QMainWindow):
                 self.status.setText("Пакетный анализ завершён")
                 batch, template = result
                 dialog = BatchResultsDialog(batch, self, template=template, template_folder=self.lab_template_folder())
+                dialog.exec()
+                dialog.deleteLater()
+        elif job == "archive_lab_history":
+            if not self.closed_requested:
+                from .lab_history_dialog import CheckHistoryDialog
+
+                self.status.setText("Сводка проверок готова")
+                dialog = CheckHistoryDialog(result, self)
                 dialog.exec()
                 dialog.deleteLater()
         elif job == "archive_simulation_choices":

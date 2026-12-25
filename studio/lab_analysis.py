@@ -8,7 +8,7 @@ from tempfile import NamedTemporaryFile
 import numpy as np
 
 from .analysis_tools import samples
-from .file_io import atomic_json, file_digest
+from .file_io import atomic_json, csv_text, file_digest
 from .lab_math import MAX_POINTS, LabFunction, compute, input_bindings
 from .localization import tr
 from .results import Run, Series, index_run, match_series, read_series
@@ -268,9 +268,6 @@ def export_batch(target, result, comparison=None, limits=ComparisonLimits()):
         headers += ("reference_run", "comparison_status", "comparison_error", "comparison_x_min", "comparison_x_max",
                     *(f"comparison_{name}" for name in COMPARISON_FIELDS),
                     "tolerance_rmse", "tolerance_max_abs", "tolerance_status")
-
-    def csv_text(value):
-        return "'" + value if value.lstrip().startswith(("=", "+", "-", "@")) or value.startswith(("\t", "\r", "\n")) else value
 
     rows = [headers]
     details = []
