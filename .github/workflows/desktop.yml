@@ -68,6 +68,8 @@ jobs:
         run: |
           python -m unittest discover -s tests -p test_scpi_lab.py -v
           python -m unittest discover -s tests -p test_priority_scpi.py -v
+      - name: Test read-only SCPI profile diagnostics and channel import
+        run: python -m unittest discover -s tests -p test_profile_diagnostics.py -v
       - name: Verify native ARM64 Python
         if: runner.arch == 'ARM64'
         run: python -c "import sysconfig; target = sysconfig.get_platform().lower(); print(target); assert target.endswith(('arm64', 'aarch64'))"

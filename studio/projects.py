@@ -14,7 +14,7 @@ from .stands import Role, Stand, StandStore
 
 
 SETTINGS = ("stands.json", "samples.json", "blocks.json", "devices.sqlite3", "report-templates.json",
-            "virtual-sample.json", "lab-functions.json", "series-searches.json")
+            "virtual-sample.json", "lab-functions.json", "series-searches.json", "scpi-channels.json")
 TEMPLATES = {"empty": "Пустой проект", "bench": "С текущим стендом и планами",
              "electrical": "Электрические измерения · OWON, GW Instek и Rigol"}
 FILE_ARGUMENTS = {"calibration", "dark_file", "load_file"}

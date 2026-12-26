@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "identity": "OWON,XDM1041,DEMO,1.0",
+  "channels": [
+    {
+      "number": 1,
+      "name": "Основной вход",
+      "unit": "V",
+      "description": "Пример чтения напряжения при заранее выбранном режиме VDC.",
+      "checks": [
+        {"query": "FUNC1?", "reply": "VOLT", "format": "text"},
+        {"query": "MEAS1?", "reply": "2.5e-2", "format": "number"}
+      ]
+    }
+  ]
+}

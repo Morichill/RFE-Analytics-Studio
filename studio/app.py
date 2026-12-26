@@ -878,6 +878,7 @@ class Studio(QMainWindow):
         support = self.menuBar().addMenu("Диагностика")
         for title, action in (("Собрать пакет поддержки…", self.collect_support),
                               ("События прогона…", self.open_run_events),
+                              ("Диагностика профилей SCPI…", self.open_profile_diagnostics),
                               ("Открыть длинный сценарий…", self.load_long_recipe),
                               ("Просмотреть журнал обмена…", self.show_exchange_trace),
                               ("Просмотреть проблемы…", self.show_crashes),
@@ -1695,6 +1696,26 @@ class Studio(QMainWindow):
 
         SupportDialog(self, self.state_path, lambda: environment(self.visa_backend)).exec()
 
+    def open_profile_diagnostics(self):
+        from .channel_profiles import ChannelProfiles
+        from .profile_diagnostics import live_identity
+        from .profile_diagnostics_dialog import ProfileDiagnosticsDialog
+
+        if self.busy:
+            return
+        store = ChannelProfiles(self.state_path / "scpi-channels.json")
+        try:
+            dialog = ProfileDiagnosticsDialog(store, () if self.demo else self.devices, self.simulation.profile, self)
+            accepted = dialog.exec() == QDialog.DialogCode.Accepted
+            device = dialog.live_device
+            dialog.deleteLater()
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "Диагностика профилей SCPI", tr(str(error)))
+            return
+        if accepted and device is not None:
+            self.start_job("scpi_profile_identity", lambda: (device, live_identity(self.hardware, device, self.cancel)),
+                           "Сверка идентификатора SCPI…", device.address)
+
     def open_adapters(self):
         if self.busy:
             return
@@ -2232,6 +2253,7 @@ class Studio(QMainWindow):
                                                           "archive_recording_parts", "archive_recording_export",
                                                           "archive_index", "archive_layers", "archive_lab_batch", "archive_lab_history",
                                                           "archive_lot_quality", "archive_lab_channels",
+                                                          "scpi_profile_identity",
                                                           "archive_backup",
                                                           "archive_backup_scheduled", "archive_restore",
                                                           "archive_restore_project", "archive_relocate", "journal_replay"))
@@ -4366,6 +4388,16 @@ class Studio(QMainWindow):
             self.status.setText(message)
             if result["run_status"] == "interrupted":
                 self.run_event_dialog.status.setText(message)
+        elif job == "scpi_profile_identity":
+            device, check = result
+            confirmed = check.status == "passed"
+            message = tr("Идентификатор совпал" if confirmed else "Идентификатор прибора изменился")
+            self.status.setText(message)
+            if not self.closed_requested:
+                self.show_json("Диагностика профилей SCPI",
+                               {tr("Адрес"): device.address, tr("Запрос"): check.command,
+                                tr("Ожидаемый идентификатор"): device.identity, tr("Ответ"): check.reply},
+                               notice=message)
         elif job == "project_create":
             self.status.setText(f"{tr('Проект создан')} · {result.root}")
             try:
