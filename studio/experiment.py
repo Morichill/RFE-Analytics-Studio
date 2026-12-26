@@ -589,8 +589,7 @@ def run_recipe(recipe, devices, instruments, directory, cancel, events, stand=No
         journal_events.append({
             "event": "start", "time": timestamp(), "recipe": recipe.name,
             "revision": recipe.revision,
-            "variables": {variable.name: {"type": variable.type, "value": variable.value}
-                          for variable in recipe.variables},
+            "variables": {variable.name: variable.snapshot() for variable in recipe.variables},
             "metadata": asdict(recipe.metadata),
             "sample": recipe.sample.snapshot() if recipe.sample else None,
             "stand": asdict(stand) if stand else None,

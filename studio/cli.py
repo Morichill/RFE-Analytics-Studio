@@ -1,6 +1,6 @@
 import argparse
 from contextlib import ExitStack, contextmanager
-from dataclasses import asdict, replace
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -123,7 +123,7 @@ def parse_assignments(recipe, assignments, parameter_file=None):
             raise CliError("invalid_parameter", str(error), parameter=name, source=source) from error
         origins[name] = source
     result = replace(recipe, variables=tuple(overrides.get(key, variable) for key, variable in variables.items()))
-    return result.normalized(), {key: asdict(value) for key, value in overrides.items()}, origins
+    return result.normalized(), {key: {"name": key, **value.snapshot()} for key, value in overrides.items()}, origins
 
 
 def load_stand(project, name):

@@ -22,6 +22,7 @@ class PreviewRow:
     observations: int
     sample_specific: bool
     problems: tuple[str, ...]
+    lot: str = ""
 
 
 def timing_key(recipe):
@@ -30,6 +31,9 @@ def timing_key(recipe):
         data.pop(field)
     for step in data["steps"]:
         step.pop("id", None)
+    for variable in data["variables"]:
+        variable.pop("minimum")
+        variable.pop("maximum")
     return data
 
 
@@ -96,5 +100,6 @@ def preview_series(plans, runs, devices, stand, demo, output):
         own = samples.get(plan.metadata.sample.casefold())
         observations = own or times
         rows.append(PreviewRow(position, plan.metadata.sample, repeat, median(observations) if observations else None,
-                               len(observations), bool(own), recipe_resources(plan, devices, stand, reserved=reserved)))
+                               len(observations), bool(own), recipe_resources(plan, devices, stand, reserved=reserved),
+                               plan.sample.lot.code if plan.sample and plan.sample.lot else ""))
     return tuple(rows), common

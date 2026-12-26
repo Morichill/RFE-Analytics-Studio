@@ -65,7 +65,7 @@ from .stands import Stand, StandStore
 from .synchronization import SyncSettings
 from .telemetry import DISPLAY_EVENTS, Telemetry, TelemetrySettings
 from .stand_dialog import StandDialog
-from .sample_dialog import SampleDialog
+from .sample_dialog import LotDialog, SampleDialog
 from .samples import SampleLibrary
 from .results import LAYER_POINT_BUDGET, MAX_LAYERS, ResultsPage, describe_associations, describe_run, discover_runs, index_run, match_series
 from .simulator import Simulator
@@ -841,6 +841,7 @@ class Studio(QMainWindow):
                            ("supply_transient", "Переходный процесс питания")):
             methods.addAction(title + "…").triggered.connect(lambda checked=False, method=key: self.make_method(method))
         methods.addAction("Запустить серию образцов…").triggered.connect(self.enqueue_samples)
+        methods.addAction("Карточки партий…").triggered.connect(self.edit_lots)
         methods.addAction("Результаты серий образцов…").triggered.connect(self.show_sample_groups)
         analysis = self.menuBar().addMenu("Анализ")
         analysis.addAction("Вычислительная лаборатория…").triggered.connect(self.open_lab)
@@ -1550,12 +1551,20 @@ class Studio(QMainWindow):
             missing = sorted(set(codes) - library.keys())
             if missing:
                 raise ValueError(f"В библиотеке отсутствуют образцы · {', '.join(missing)}")
+            parameters = {}
+            if base.variables:
+                dialog = VariableDialog(base.variables, self, series=True)
+                accepted = dialog.exec() == QDialog.DialogCode.Accepted
+                parameters = {variable.name: variable.value for variable in dialog.variables}
+                dialog.deleteLater()
+                if not accepted:
+                    return
             samples = [library[key] for key in codes]
-            plans = sample_series(base, samples, operator)
+            plans = sample_series(base, samples, operator, parameters=parameters)
             output = self.current_archive()
             rows, problems = preview_series(plans, self.archive_runs(str(output)), self.devices,
                                              self.active_stand, self.demo, output)
-            dialog = SeriesPreviewDialog(rows, problems, self)
+            dialog = SeriesPreviewDialog(rows, problems, self, parameters=plans[0].variables)
             accepted = dialog.exec() == QDialog.DialogCode.Accepted
             dialog.deleteLater()
             if not accepted or problems or any(row.problems for row in rows):
@@ -2262,14 +2271,27 @@ class Studio(QMainWindow):
     def select_sample(self):
         try:
             library = self.sample_library.load()
-            dialog = SampleDialog(library, self.sample, self)
+            dialog = SampleDialog(library, self.sample, self, lots=self.sample_library.load_lots())
             if dialog.exec() == QDialog.DialogCode.Accepted:
                 self.sample_library.save(dialog.samples)
                 self.sample = dialog.sample
                 self.plan_metadata = replace(self.plan_metadata, sample=self.sample.code if self.sample else "")
                 self.redraw_steps(self.table.currentRow())
-        except (ValueError, OSError) as error:
+        except (ValueError, OSError, ResourceBusy) as error:
             QMessageBox.warning(self, "Библиотека образцов", str(error))
+
+    def edit_lots(self):
+        if self.busy:
+            return
+        try:
+            dialog = LotDialog(self.sample_library.load_lots(), self)
+            accepted = dialog.exec() == QDialog.DialogCode.Accepted
+            lot, original = dialog.lot, dialog.original
+            dialog.deleteLater()
+            if accepted:
+                self.sample_library.save_lot(lot, original)
+        except (ValueError, OSError, ResourceBusy) as error:
+            QMessageBox.warning(self, "Карточки партий", str(error))
 
     def plan_options(self):
         dialog = PlanOptions(self.plan_metadata, self.cycle_table, self, sweep_plan=self.sweep_plan,

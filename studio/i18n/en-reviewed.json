@@ -915,5 +915,20 @@
   "Остановить повтор": "Stop replay",
   "Повтор журнала завершён": "Journal replay finished",
   "Журнал закончился до итога прогона": "The journal ended before the run outcome",
-  "Подписка требует --format events": "Subscription requires --format events"
+  "Подписка требует --format events": "Subscription requires --format events",
+  "Карточки партий": "Lot cards",
+  "Карточки партий…": "Lot cards…",
+  "Партия": "Lot",
+  "Новая партия": "New lot",
+  "Код партии": "Lot code",
+  "Поставщик": "Supplier",
+  "Без партии": "No lot",
+  "Сохранённая карточка партии": "Saved lot card",
+  "Параметры серии": "Series parameters",
+  "Некорректные поля карточки партии": "Invalid lot card fields",
+  "Укажите код партии в одну строку": "Enter a lot code on one line",
+  "Некорректная карточка партии образца": "Invalid sample lot card",
+  "Коды партий должны быть уникальными": "Lot codes must be unique",
+  "Карточка партии изменилась. Откройте её заново.": "The lot card changed. Reopen it to edit.",
+  "Партия с таким кодом уже существует": "A lot with this code already exists"
 }

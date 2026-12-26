@@ -45,15 +45,18 @@ from studio.lab_templates import BatchTemplate, save_batch_template
 from studio.localized_widgets import QFileDialog, QMessageBox
 from studio.localization import tr
 from studio.planning import RunMetadata
-from studio.methods import sample_series, sample_series_marker
+from studio.methods import sample_run_groups, sample_series, sample_series_marker
 from studio.projects import prepare_project
 from studio.results import Run, Series, describe_run, index_run, read_series
 from studio.simulator import Simulator
-from studio.samples import Sample
+from studio.sample_dialog import LotDialog, SampleDialog
+from studio.samples import Lot, Sample
 from studio.series_report_dialog import SeriesReportDialog
 from studio.series_preview import preview_series
 from studio.series_preview_dialog import SeriesPreviewDialog
 from studio.series_reports import read_series_report, report_search_entries, verify_series_report
+from studio.variable_dialog import VariableDialog
+from studio.variables import Variable
 
 
 class AnalysisWorkbenchTests(unittest.TestCase):
@@ -884,6 +887,110 @@ class AnalysisWorkbenchTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "изменились"):
                     repair_archive_links(foreign, "c:/old archive", preview)
                 self.assertFalse((foreign / REGISTRY).exists())
+            finally:
+                app.close()
+                self.application.processEvents()
+
+    def test_series_lot_and_bounded_parameters_survive_queue_and_archive(self):
+        with TemporaryDirectory() as work:
+            root = Path(work)
+            project = prepare_project(root / "Lab", "Lab")
+            settings = QSettings(str(root / "settings.ini"), QSettings.Format.IniFormat)
+            with patch("studio.app.QSettings", return_value=settings):
+                app = Studio(demo=True, initial_scan=False, project=project, ui_language="en")
+            simulator = app.simulation = Simulator(0)
+            devices, _ = simulator.discover([])
+            app.update_devices(devices)
+            base = Recipe("Series conditions", 1, (
+                Step("wait", "wait", {"seconds": 0}, bindings={"seconds": "settle"}),
+                Step("scope", "measure", {}),
+            ), variables=(Variable("settle", "number", 0.01, 0, 0.02),))
+            primary = Lot("LOT-01", "Incoming material", "Supplier A")
+            try:
+                # The original library has no lot catalog.
+                app.sample_library.path.write_text('{"version":1,"samples":[{"code":"A"},{"code":"B"}]}', encoding="utf-8")
+                self.assertEqual(app.sample_library.load(), (Sample("A"), Sample("B")))
+
+                def save_card(dialog):
+                    dialog.code.setText(primary.code)
+                    dialog.name.setText(primary.name)
+                    dialog.supplier.setText(primary.supplier)
+                    dialog.apply()
+                    return dialog.result()
+
+                with patch.object(LotDialog, "exec", new=save_card):
+                    app.edit_lots()
+                self.assertEqual(app.sample_library.load_lots(), (primary,))
+                with self.assertRaises(ValueError):
+                    app.sample_library.save_lot(Lot("lot-01"))
+
+                def attach_card(dialog):
+                    dialog.picker.setCurrentIndex(1)
+                    dialog.lot_picker.setCurrentIndex(1)
+                    dialog.apply()
+                    return dialog.result()
+
+                with patch.object(SampleDialog, "exec", new=attach_card):
+                    app.select_sample()
+                app.apply_recipe(base)
+
+                def configure_series(dialog):
+                    dialog.table.item(0, 2).setText("0,03")
+                    with patch.object(QMessageBox, "warning") as warn:
+                        dialog.apply()
+                        warn.assert_called_once()
+                    self.assertEqual(dialog.result(), 0)
+                    dialog.table.item(0, 2).setText("0,02")
+                    dialog.apply()
+                    return dialog.result()
+
+                def confirm_preview(dialog):
+                    self.assertTrue(dialog.enqueue.isEnabled())
+                    self.assertIn("settle = 0.02", dialog.parameters.toPlainText())
+                    self.assertEqual([dialog.table.item(row, 2).text() for row in range(2)], ["LOT-01", "—"])
+                    dialog.enqueue.click()
+                    return dialog.result()
+
+                with (patch("studio.app.QInputDialog.getMultiLineText", return_value=("A\nB", True)),
+                      patch("studio.app.QInputDialog.getText", return_value=("Operator", True)),
+                      patch.object(VariableDialog, "exec", new=configure_series),
+                      patch.object(SeriesPreviewDialog, "exec", new=confirm_preview), patch.object(app, "open_queue")):
+                    app.enqueue_samples()
+                queued = app.run_queue.jobs()
+                self.assertEqual(len(queued), 2)
+                self.assertEqual(app.recipe().variables, base.variables)
+                updated = replace(primary, supplier="Supplier B")
+                app.sample_library.save_lot(updated, primary)
+                self.assertEqual(next(sample.lot for sample in app.sample_library.load() if sample.code == "A"), updated)
+                first, stand = app.run_queue.load(queued[0])
+                second, _ = app.run_queue.load(queued[1])
+                self.assertEqual(first.variables, second.variables)
+                self.assertEqual(first.sample.lot, primary)
+                self.assertIsNone(second.sample.lot)
+                state, detail, directory = run_recipe(first, devices, simulator, project.archive / "demo",
+                                                      Event(), lambda *_: None, stand)
+                self.assertEqual(state, "completed", detail)
+                archived = Recipe.load(directory / "recipe.json")
+                self.assertEqual(archived.variables, (Variable("settle", "number", 0.02, 0, 0.02),))
+                self.assertEqual(archived.sample.lot, primary)
+                [series] = sample_run_groups((describe_run(directory),)).values()
+                [row] = series["samples"]["A"]
+                self.assertEqual(row["lot"]["supplier"], primary.supplier)
+                self.assertEqual(row["parameters"]["settle"]["maximum"], 0.02)
+                records = [json.loads(line) for line in (directory / "journal.jsonl").read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(next(row["args"]["seconds"] for row in records if row["event"] == "step"), 0.02)
+                for override in ("settle=-0.01", "settle=0.03"):
+                    response = StringIO()
+                    with redirect_stdout(response):
+                        code = cli_main(["validate", str(directory / "recipe.json"), "--demo", "--set", override])
+                    self.assertEqual((code, json.loads(response.getvalue())["code"]), (2, "invalid_parameter"))
+                params = root / "params.json"
+                params.write_text('{"settle":0}', encoding="utf-8")
+                response = StringIO()
+                with redirect_stdout(response):
+                    code = cli_main(["validate", str(directory / "recipe.json"), "--demo", "--params", str(params)])
+                self.assertEqual(code, 0)
+                self.assertEqual(json.loads(response.getvalue())["overrides"]["settle"]["value"], 0)
             finally:
                 app.close()
                 self.application.processEvents()

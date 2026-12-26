@@ -6,10 +6,10 @@ from .widgets import button
 
 
 class SeriesPreviewDialog(QDialog):
-    def __init__(self, rows, archive_problems, parent):
+    def __init__(self, rows, archive_problems, parent, *, parameters=()):
         super().__init__(parent)
         self.setWindowTitle("Предпросмотр серии образцов")
-        self.resize(960, 525)
+        self.resize(1040, 575)
         layout = QVBoxLayout(self)
         known = [row.estimate for row in rows if row.estimate is not None]
         if known:
@@ -20,18 +20,31 @@ class SeriesPreviewDialog(QDialog):
             text = QLabel(caption)
             text.setWordWrap(True)
             layout.addWidget(text)
-        headers = ("Позиция", "Образец", "Повтор", "Оценка времени", "Основание оценки", "Ресурсы")
+        if parameters:
+            layout.addWidget(QLabel(tr("Параметры серии")))
+            self.parameters = QPlainTextEdit()
+            self.parameters.setReadOnly(True)
+            self.parameters.setMaximumHeight(94)
+            lines = []
+            for variable in parameters:
+                line = f"{variable.name} = {variable.value}"
+                if variable.minimum is not None or variable.maximum is not None:
+                    line += f" · {variable.format_range(variable.minimum, variable.maximum)}"
+                lines.append(line)
+            self.parameters.setPlainText("\n".join(lines))
+            layout.addWidget(self.parameters)
+        headers = ("Позиция", "Образец", "Партия", "Повтор", "Оценка времени", "Основание оценки", "Ресурсы")
         self.table = QTableWidget(len(rows), len(headers))
         self.table.setHorizontalHeaderLabels(headers)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        for index, width in enumerate((75, 135, 85, 145, 215, 260)):
+        for index, width in enumerate((75, 135, 110, 75, 145, 180, 240)):
             self.table.setColumnWidth(index, width)
         layout.addWidget(self.table, 1)
         problems = list(archive_problems)
         for index, row in enumerate(rows):
             prefix = tr("Этот образец") if row.sample_specific else tr("Все сопоставимые прогоны")
             basis = f"{prefix} · {row.observations}" if row.observations else "—"
-            cells = (str(row.position), row.sample, str(row.repeat),
+            cells = (str(row.position), row.sample, row.lot or "—", str(row.repeat),
                      "—" if row.estimate is None else tr("{0:.1f} с").format(row.estimate),
                      basis, " · ".join(row.problems) or tr("Готово"))
             for column, value in enumerate(cells):

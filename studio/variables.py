@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import isfinite
 import re
 
@@ -15,31 +15,54 @@ class Variable:
     name: str
     type: str
     value: int | float | str
+    minimum: int | float | None = None
+    maximum: int | float | None = None
+
+    def parse(self, value):
+        try:
+            if self.type == "integer":
+                object_value = value if type(value) is int else int(str(value))
+                if abs(object_value) > 10**18:
+                    raise ValueError
+            elif self.type == "number":
+                object_value = float(str(value).replace(",", "."))
+                if not isfinite(object_value):
+                    raise ValueError
+            else:
+                if not isinstance(value, str) or len(value) > 500:
+                    raise ValueError
+                object_value = value
+        except (ValueError, OverflowError) as error:
+            raise ValueError(f"{self.name} · значение должно соответствовать типу «{TYPES[self.type]}»") from error
+        return object_value
 
     def normalized(self):
         if not valid_name(self.name):
             raise ValueError(f"{self.name} · используйте латинские буквы, цифры и подчёркивания")
         if self.type not in TYPES:
             raise ValueError(f"{self.name} · неизвестный тип переменной")
-        try:
-            if self.type == "integer":
-                if type(self.value) is not int:
-                    object_value = int(str(self.value))
-                else:
-                    object_value = self.value
-                if abs(object_value) > 10**18:
-                    raise ValueError
-            elif self.type == "number":
-                object_value = float(str(self.value).replace(",", "."))
-                if not isfinite(object_value):
-                    raise ValueError
-            else:
-                if not isinstance(self.value, str) or len(self.value) > 500:
-                    raise ValueError
-                object_value = self.value
-        except (ValueError, OverflowError) as error:
-            raise ValueError(f"{self.name} · значение должно соответствовать типу «{TYPES[self.type]}»") from error
-        return Variable(self.name, self.type, object_value)
+        if self.type == "text" and (self.minimum is not None or self.maximum is not None):
+            raise ValueError(f"{self.name} · диапазон допустим только для числового параметра")
+        value = self.parse(self.value)
+        minimum = self.parse(self.minimum) if self.minimum is not None else None
+        maximum = self.parse(self.maximum) if self.maximum is not None else None
+        if minimum is not None and maximum is not None and minimum > maximum:
+            raise ValueError(f"{self.name} · минимум превышает максимум")
+        if (minimum is not None and value < minimum) or (maximum is not None and value > maximum):
+            raise ValueError(f"{self.name} · {value} · допустимый диапазон {self.format_range(minimum, maximum)}")
+        return replace(self, value=value, minimum=minimum, maximum=maximum)
+
+    @staticmethod
+    def format_range(minimum, maximum):
+        return f"[{minimum if minimum is not None else '−∞'}, {maximum if maximum is not None else '+∞'}]"
+
+    def snapshot(self):
+        result = {"type": self.type, "value": self.value}
+        if self.minimum is not None:
+            result["minimum"] = self.minimum
+        if self.maximum is not None:
+            result["maximum"] = self.maximum
+        return result
 
 
 def normalize_variables(entries):

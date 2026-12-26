@@ -7,6 +7,8 @@ from uuid import uuid4
 from .experiment import Recipe, Step
 from .model import ACTIONS
 from .planning import Limit
+from .run_repeat import start_record
+from .variables import normalize_variables
 
 
 METHODS = {"electro_optical": 2, "light_impedance": 2, "supply_transient": 2}
@@ -161,9 +163,15 @@ def method_limit_message(method, parameter):
     return f"«{parameter}» вне допуска"
 
 
-def sample_series(recipe, samples, operator):
+def sample_series(recipe, samples, operator, *, parameters=None):
     if not samples or not operator.strip():
         raise ValueError("Укажите образцы и оператора серии")
+    parameters = {} if parameters is None else parameters
+    unknown = parameters.keys() - {variable.name for variable in recipe.variables}
+    if unknown:
+        raise ValueError(f"Неизвестный параметр серии · {', '.join(sorted(unknown))}")
+    variables = normalize_variables(tuple(replace(variable, value=parameters.get(variable.name, variable.value))
+                                          for variable in recipe.variables))
     series = uuid4().hex
     counts = {}
     plans = []
@@ -171,7 +179,7 @@ def sample_series(recipe, samples, operator):
         key = sample.code.casefold()
         counts[key] = counts.get(key, 0) + 1
         marker = f"{SERIES_PREFIX}{number} / {len(samples)} · {series} · {counts[key]}"
-        plans.append(replace(recipe, name=f"{recipe.name} · {sample.code} · {number}", sample=sample,
+        plans.append(replace(recipe, name=f"{recipe.name} · {sample.code} · {number}", sample=sample, variables=variables,
                              revision="", metadata=replace(recipe.metadata, sample=sample.code, operator=operator,
                                                            notes=f"{marker}\n{recipe.metadata.notes}"[:2000])).normalized())
     return tuple(plans)
@@ -194,8 +202,17 @@ def sample_run_groups(runs):
             order, total, series, repeat = match
             group = groups.setdefault(series, {"planned": int(total), "samples": {}})
             records = group["samples"].setdefault(run.sample, [])
-            records.append({"position": int(order), "repeat": int(repeat), "operator": run.operator,
-                            "archive": run.directory.name, "status": run.status})
+            record = {"position": order, "repeat": repeat, "operator": run.operator,
+                      "archive": run.directory.name, "status": run.status}
+            try:
+                start = start_record(run.directory)
+            except (OSError, ValueError):
+                start = {}
+            if isinstance(start.get("sample"), dict) and start["sample"].get("lot"):
+                record["lot"] = start["sample"]["lot"]
+            if start.get("variables"):
+                record["parameters"] = start["variables"]
+            records.append(record)
     for group in groups.values():
         for records in group["samples"].values():
             records.sort(key=lambda row: row["position"])
