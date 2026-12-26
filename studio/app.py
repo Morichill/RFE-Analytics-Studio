@@ -58,7 +58,8 @@ from .problem_history import ProblemHistory
 from .recording import RecordingPlan, run_recording, verify_recording
 from .revisions import RevisionLibrary, describe_changes
 from .services import ServiceMonitor, ServiceSettings
-from .run_dialogs import QueueDialog, TimelineDialog
+from .run_dialogs import QueueDialog, RunEventDialog, TimelineDialog
+from .run_events import RunEvents
 from .run_queue import RunControl, RunQueue
 from .stands import Stand, StandStore
 from .synchronization import SyncSettings
@@ -209,6 +210,8 @@ class Studio(QMainWindow):
         self.run_queue = RunQueue(self.state_path / "run-queue.sqlite3")
         self.queue_dialog = None
         self.timeline_dialog = None
+        self.run_event_dialog = None
+        self.run_events = RunEvents()
         self.queue_active = False
         self.queue_recovery = False
         self.queue_lease = None
@@ -864,6 +867,7 @@ class Studio(QMainWindow):
             simulation.addAction(title).triggered.connect(action)
         support = self.menuBar().addMenu("Диагностика")
         for title, action in (("Собрать пакет поддержки…", self.collect_support),
+                              ("События прогона…", self.open_run_events),
                               ("Открыть длинный сценарий…", self.load_long_recipe),
                               ("Просмотреть журнал обмена…", self.show_exchange_trace),
                               ("Просмотреть проблемы…", self.show_crashes),
@@ -2189,6 +2193,8 @@ class Studio(QMainWindow):
         self.pool.submit(execute)
 
     def set_enabled(self, enabled):
+        if self.run_event_dialog is not None:
+            self.run_event_dialog.set_actions(enabled and self.demo, self.busy == "journal_replay")
         for control in (self.toggle, self.scan, self.addresses, self.stand_button, self.recipe_name, self.repeats, self.load_button,
                         self.save_button, self.start_button, self.output, self.choose_output, self.plan_button,
                         self.analysis_template_button,
@@ -2208,7 +2214,7 @@ class Studio(QMainWindow):
                                                           "archive_index", "archive_layers", "archive_lab_batch", "archive_lab_history",
                                                           "archive_backup",
                                                           "archive_backup_scheduled", "archive_restore",
-                                                          "archive_restore_project", "archive_relocate"))
+                                                          "archive_restore_project", "archive_relocate", "journal_replay"))
         self.pause_run.setEnabled(not enabled and self.busy == "experiment")
         self.recording_pause.setEnabled(not enabled and self.busy == "recording")
         self.power_stop_button.setEnabled(not self.emergency_running)
@@ -3956,6 +3962,39 @@ class Studio(QMainWindow):
             self.settings.setValue("output", output)
         self.launch_recipe(recipe, Path(output), self.active_stand)
 
+    def run_event_view(self):
+        if self.run_event_dialog is None:
+            self.run_event_dialog = RunEventDialog(self)
+            self.run_event_dialog.replay_requested.connect(self.open_run_journal)
+            self.run_event_dialog.stop_requested.connect(self.stop_job)
+        self.run_event_dialog.set_actions(self.demo and not self.busy, self.busy == "journal_replay")
+        return self.run_event_dialog
+
+    def open_run_events(self):
+        dialog = self.run_event_view()
+        dialog.show()
+        dialog.raise_()
+
+    def open_run_journal(self, speed):
+        if self.busy or not self.demo:
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "Повторить журнал…", self.last_directory or self.output.text(),
+                                              "JSON Lines (*.jsonl);;Все файлы (*)")
+        if path:
+            self.play_run_journal(path, speed)
+
+    def play_run_journal(self, path, speed):
+        if self.busy or not self.demo:
+            return
+        dialog = self.run_event_view()
+        dialog.reset(tr("Повтор журнала…"))
+
+        def replay():
+            with self.run_events.subscribe(dialog.record, status_only=True):
+                return Simulator.replay_journal(path, self.cancel, self.run_events, speed)
+
+        self.start_job("journal_replay", replay, "Повтор журнала…", str(path))
+
     def launch_recipe(self, recipe, output, stand, resume=None):
         directory = output / "demo" if self.demo else output
         _, _, budget = compile_flow(recipe.flow, recipe.steps, recipe.repeats)
@@ -3982,6 +4021,8 @@ class Studio(QMainWindow):
             backend = Simulator(delay_scale=0, profile=self.simulation.profile)
         devices = self.devices.copy()
         queue_id = self.active_queue_job.id if self.active_queue_job is not None else None
+        event_view = self.run_event_view()
+        event_view.reset(tr("Ожидание прогона"))
 
         def display_event(event, data):
             if event == "directory" and queue_id is not None:
@@ -3991,11 +4032,12 @@ class Studio(QMainWindow):
             else:
                 self.signals.event.emit(event, data)
 
-        self.start_job(
-            "experiment", lambda: run_recipe(recipe, devices, backend, directory, self.cancel,
-                                             display_event, stand, self.await_operator, control, resume, services),
-            f"{recipe.name} · запуск…",
-        )
+        def run():
+            with self.run_events.subscribe(event_view.record, status_only=True):
+                return run_recipe(recipe, devices, backend, directory, self.cancel, display_event, stand,
+                                  self.await_operator, control, resume, services, run_events=self.run_events)
+
+        self.start_job("experiment", run, f"{recipe.name} · запуск…")
 
     def await_operator(self, message, cancel):
         done = Event()
@@ -4176,6 +4218,10 @@ class Studio(QMainWindow):
 
     def finished(self, job, result, error):
         self.busy = ""
+        if job in {"experiment", "journal_replay"} and self.run_event_dialog is not None:
+            self.run_event_dialog.flush()
+            if error is not None:
+                self.run_event_dialog.status.setText(str(error))
         if self.demo and self.simulation.replay:
             self.update_simulation_mode()
         if job == "experiment":
@@ -4225,6 +4271,12 @@ class Studio(QMainWindow):
                 self.apply_recipe(result)
                 self.switch_page("recipe")
                 self.status.setText(tr("Сценарий открыт · шагов: {0}").format(len(result.steps)))
+        elif job == "journal_replay":
+            message = (tr("Журнал закончился до итога прогона") if result["run_status"] == "interrupted"
+                       else tr("Повтор журнала завершён"))
+            self.status.setText(message)
+            if result["run_status"] == "interrupted":
+                self.run_event_dialog.status.setText(message)
         elif job == "project_create":
             self.status.setText(f"{tr('Проект создан')} · {result.root}")
             try:
@@ -4493,7 +4545,7 @@ class Studio(QMainWindow):
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    if argv and argv[0] in {"validate", "run", "export", "import-legacy"}:
+    if argv and argv[0] in {"validate", "run", "export", "import-legacy", "replay-journal"}:
         from .cli import main as command
         return command(argv)
     parser = argparse.ArgumentParser(description="RFE Analytics Studio")

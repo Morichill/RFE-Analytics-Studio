@@ -10,6 +10,7 @@ import sys
 from tempfile import TemporaryFile
 from threading import Event
 from time import monotonic
+from types import SimpleNamespace
 
 from pyvisa.errors import VisaIOError
 
@@ -26,6 +27,7 @@ from .legacy_import import LegacyOptions, read_legacy, save_legacy
 from .model import Cancelled, pause
 from .projects import MANIFEST, load_project, project_root_for
 from .recovery import DiskGuard
+from .run_events import RunEvents
 from .simulator import Simulator
 from .simulation_tools import Fault, VirtualSample
 from .stands import Stand, StandStore
@@ -174,6 +176,8 @@ def parser():
         sub.add_argument("--format", choices=FORMATS, default="json")
         if command == "run":
             sub.add_argument("--output", type=Path)
+            sub.add_argument("--subscribe", choices=("status", "all"),
+                             help="Добавить записи журнала в поток --format events")
             sub.add_argument("--record-exchange", type=Path, help="Сохранить последовательный обмен в новый JSON")
             sub.add_argument("--allow-changes", action="store_true",
                              help="Разрешить действия, которые могут менять состояние приборов")
@@ -190,11 +194,16 @@ def parser():
     legacy.add_argument("--encoding", choices=("auto", "utf-8", "cp1251", "utf-16"), default="auto")
     legacy.add_argument("--delimiter", choices=("auto", "comma"), default="auto")
     legacy.add_argument("--format", choices=FORMATS, default="json")
+    playback = commands.add_parser("replay-journal", help="Повторить журнал прогона на симуляторе")
+    playback.add_argument("journal", type=Path)
+    playback.add_argument("--speed", type=float, default=0, help="Скорость от 0 до 10, ноль без задержек")
+    playback.add_argument("--subscribe", choices=("status", "all"), default="all")
+    playback.add_argument("--format", choices=FORMATS, default="events")
     return root
 
 
 def requested_format(argv):
-    choice = "json"
+    choice = "events" if argv and argv[0] == "replay-journal" else "json"
     for index, argument in enumerate(argv):
         if argument == "--":
             break
@@ -469,14 +478,22 @@ class Scenario:
             self.emit.progress(event, cycle=cycle, **detail)
 
     def result(self, stack):
+        subscription = getattr(self.args, "subscribe", None)
+        if subscription and self.emit.mode != "events":
+            raise CliError("subscription_requires_events", "Подписка требует --format events")
         recipe, backend, directory, stand, summary = self.prepare(stack)
         if self.args.command == "validate":
             return "validate", "completed", summary
         self.emit.progress("preflight", status="completed", **summary)
         self.executing = True
+        run_events = RunEvents()
+        if subscription:
+            stack.enter_context(run_events.subscribe(
+                lambda record: self.emit.progress("run_event", record=record), status_only=subscription == "status"
+            ))
         state, detail, location = run_recipe(recipe, self.devices, backend, directory, self.cancel, self.progress,
                                              stand, (lambda *_: True) if self.args.demo else confirm,
-                                             invocation=self.invocation)
+                                             invocation=self.invocation, run_events=run_events if subscription else None)
         outcome = {"detail": detail, "archive": str(location), "mode": self.mode,
                    "journal": str(location / "journal.jsonl"), "invocation": str(location / "invocation.json"),
                    "signal": self.interruption}
@@ -569,11 +586,33 @@ def import_command(args, emit):
     return finish(emit, "import-legacy", status, diagnostics=diagnostics, entries=entries)
 
 
+def replay_journal_command(args, emit):
+    session = SimpleNamespace(cancel=SignalEvent(), interruption=None)
+    run_events = RunEvents()
+
+    def relay(record):
+        emit.write(emit.record("run_event", {"record": record}))
+        if emit.closed:
+            session.cancel.set()
+
+    try:
+        with cancellation_signal(session), ExitStack() as stack:
+            if emit.mode in {"events", "text"}:
+                stack.enter_context(run_events.subscribe(relay, status_only=args.subscribe == "status"))
+            summary = Simulator.replay_journal(args.journal, session.cancel, run_events, args.speed)
+    except (Cancelled, KeyboardInterrupt):
+        return finish(emit, "replay-journal", "cancelled", signal=session.interruption)
+    except (OSError, ValueError) as error:
+        return finish(emit, "replay-journal", "invalid", code="journal_invalid",
+                      diagnostics=[diagnostic("journal_invalid", str(error))])
+    return finish(emit, "replay-journal", "completed", **summary)
+
+
 def main(argv):
     try:
         args = parser().parse_args(argv)
     except CliError as error:
-        command = argv[0] if argv and argv[0] in {"validate", "run", "export", "import-legacy"} else "cli"
+        command = argv[0] if argv and argv[0] in {"validate", "run", "export", "import-legacy", "replay-journal"} else "cli"
         return finish(EventOutput(requested_format(argv)), command, "invalid", code=error.code,
                       diagnostics=[diagnostic(error.code, str(error))], error=str(error))
     emit = EventOutput(args.format)
@@ -581,4 +620,6 @@ def main(argv):
         return export_command(args, emit)
     if args.command == "import-legacy":
         return import_command(args, emit)
+    if args.command == "replay-journal":
+        return replay_journal_command(args, emit)
     return scenario_command(args, emit)

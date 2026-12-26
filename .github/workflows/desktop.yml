@@ -46,6 +46,8 @@ jobs:
         run: |
           python -m unittest discover -s tests -p test_simulation_faults.py -v
           python -m unittest discover -s tests -p test_exchange_replay.py -v
+      - name: Test run event subscriptions and journal replay
+        run: python -m unittest discover -s tests -p test_run_events.py -v
       - name: Test guided workflows and reference comparison
         run: |
           python -m unittest discover -s tests -p test_learning_routes.py -v

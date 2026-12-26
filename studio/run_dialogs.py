@@ -1,15 +1,16 @@
 from collections import deque
 import json
 from pathlib import Path
+from threading import Lock
 
 import pyqtgraph as pg
 from PySide6.QtCore import QTimer, Signal
 from PySide6.QtWidgets import (
-    QHBoxLayout, QListWidget, QVBoxLayout,
+    QHBoxLayout, QListWidget, QPlainTextEdit, QVBoxLayout,
 )
 from .localized_widgets import PlotWidget
 from .localized_widgets import (
-    QCheckBox, QDialog, QLabel,
+    QCheckBox, QDialog, QDoubleSpinBox, QLabel,
 )
 
 from .widgets import button
@@ -18,6 +19,89 @@ from .localization import tr
 
 QUEUE_STATES = {"queued": "Ожидает", "running": "Идёт", "completed": "Готово", "failed": "Ошибка",
                 "out_of_limit": "Вне допуска", "cancelled": "Отменено", "interrupted": "Прервано", "skipped": "Пропущено"}
+
+
+EVENT_LABELS = {
+    "start": "Начало прогона", "cycle": "Цикл", "step": "Шаг", "step_interval": "Итог шага",
+    "skipped": "Шаг пропущен", "pause": "Пауза", "resume": "Продолжение", "operator_wait": "Ожидание оператора",
+    "operator_decision": "Решение оператора", "simulation_issue": "Событие симуляции",
+    "failure_details": "Ошибка", "analysis_check": "Проверка по шаблону анализа", "finish": "Итог прогона",
+}
+
+
+class RunEventDialog(QDialog):
+    replay_requested = Signal(float)
+    stop_requested = Signal()
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setWindowTitle("События прогона")
+        self.resize(760, 420)
+        self.lock = Lock()
+        self.pending = deque(maxlen=500)
+        layout = QVBoxLayout(self)
+        self.status = QLabel("Ожидание прогона")
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+        self.log = QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setMaximumBlockCount(self.pending.maxlen)
+        layout.addWidget(self.log)
+        tools = QHBoxLayout()
+        speed_label = QLabel("Скорость повтора")
+        self.speed = QDoubleSpinBox()
+        self.speed.setRange(0, 10)
+        self.speed.setDecimals(1)
+        self.speed.setSingleStep(0.5)
+        self.speed.setToolTip(tr("Ноль — без задержек"))
+        speed_label.setBuddy(self.speed)
+        self.replay = button("Повторить журнал…")
+        self.replay.clicked.connect(lambda: self.replay_requested.emit(self.speed.value()))
+        self.stop = button("Остановить повтор")
+        self.stop.clicked.connect(self.stop_requested.emit)
+        for control in (speed_label, self.speed, self.replay, self.stop):
+            tools.addWidget(control)
+        tools.addStretch()
+        layout.addLayout(tools)
+        self.timer = QTimer(self, interval=100)
+        self.timer.timeout.connect(self.flush)
+        self.timer.start()
+
+    def reset(self, message):
+        with self.lock:
+            self.pending.clear()
+        self.log.clear()
+        self.status.setText(message)
+
+    def set_actions(self, can_replay, replaying):
+        self.replay.setEnabled(can_replay)
+        self.speed.setEnabled(can_replay)
+        self.stop.setEnabled(replaying)
+
+    def record(self, record):
+        with self.lock:
+            self.pending.append(record)
+
+    def flush(self):
+        with self.lock:
+            records = tuple(self.pending)
+            self.pending.clear()
+        lines = []
+        for record in records:
+            text = tr(EVENT_LABELS[record["event"]])
+            if cycle := record.get("cycle"):
+                text += f" · {tr('Цикл')} {cycle}"
+            if step := record.get("step"):
+                text += f" · {tr('Шаг')} {step}"
+            if status := record.get("status", record.get("decision")):
+                text += f" · {tr(QUEUE_STATES.get(status, status))}"
+            if detail := record.get("detail", record.get("action")):
+                text += f" · {' '.join(str(detail).splitlines())}"
+            stamp = record.get("time", record.get("finish", ""))
+            lines.append(f"#{record['seq']} · {stamp} · {text}")
+        if lines:
+            self.log.appendPlainText("\n".join(lines))
+            self.status.setText(f"{records[-1]['run_id']} · {text}")
 
 
 class QueueDialog(QDialog):

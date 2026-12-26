@@ -22,6 +22,7 @@ from .power import POWER_CHANGES, channel_rule, channel_timer, check_setpoint, c
 from .performance import Timings
 from .quantities import Quantity, has_unit
 from .reading_sources import ReadingSource
+from .run_events import RunJournal
 from .recovery import Checkpoint, DiskGuard, device_snapshot, resume_position, verify_checkpoint
 from .samples import Sample
 from .services import ServiceMonitor, ServiceSettings
@@ -524,7 +525,7 @@ def cycle_args(recipe, step, cycle, index=1, overrides=None):
 
 
 def run_recipe(recipe, devices, instruments, directory, cancel, events, stand=None, ask_operator=None, control=None,
-               resume=None, service_monitor=None, *, invocation=None):
+               resume=None, service_monitor=None, *, invocation=None, run_events=None):
     from .methods import MethodPoint, method_limit_message
 
     recipe = recipe.normalized()
@@ -584,7 +585,8 @@ def run_recipe(recipe, devices, instruments, directory, cancel, events, stand=No
         writer.writerow(CSV_HEADER)
         used_devices = tuple(dict.fromkeys(device for device in bound if device is not None))
         device_indices = {device: index for index, device in enumerate(used_devices)}
-        json_line(journal, {
+        journal_events = RunJournal(journal, directory.name, run_events)
+        journal_events.append({
             "event": "start", "time": timestamp(), "recipe": recipe.name,
             "revision": recipe.revision,
             "variables": {variable.name: {"type": variable.type, "value": variable.value}
@@ -625,10 +627,10 @@ def run_recipe(recipe, devices, instruments, directory, cancel, events, stand=No
 
         def service_diagnostics():
             for entry in service_monitor.drain():
-                json_line(journal, {"event": "service", "time": timestamp(), "cycle": cycle, "step": index, **entry})
+                journal_events.append({"event": "service", "time": timestamp(), "cycle": cycle, "step": index, **entry})
                 events("service", entry)
             for entry in clock.drain():
-                json_line(journal, {"event": "clock_jump", "time": timestamp(), "cycle": cycle, "step": index, **entry})
+                journal_events.append({"event": "clock_jump", "time": timestamp(), "cycle": cycle, "step": index, **entry})
                 events("clock_jump", entry)
 
         def save_checkpoint(arguments, path):
@@ -647,7 +649,7 @@ def run_recipe(recipe, devices, instruments, directory, cancel, events, stand=No
             if interval is not None:
                 data = {"event": "step_interval", **interval, "finish": interval.get("actual_finish", timestamp()),
                         "end_s": interval.get("actual_end_s", round(monotonic() - started, 6)), "status": outcome}
-                json_line(journal, data)
+                journal_events.append(data)
                 events("step_interval", data)
                 interval = None
 
@@ -662,10 +664,10 @@ def run_recipe(recipe, devices, instruments, directory, cancel, events, stand=No
                     if len(states) != 3 or any(type(value) is not bool for value in states):
                         raise ValueError("ожидались три состояния каналов")
                 except Exception as error:
-                    json_line(journal, {"event": "power_start_error", "time": timestamp(), "address": device.address,
+                    journal_events.append({"event": "power_start_error", "time": timestamp(), "address": device.address,
                                         "error": str(error)})
                     raise ValueError(f"{device.address} · исходное питание не подтверждено · {error}") from error
-                json_line(journal, {"event": "power_start", "time": timestamp(), "address": device.address,
+                journal_events.append({"event": "power_start", "time": timestamp(), "address": device.address,
                                     "identity": device.identity, "channels": states,
                                     "expected": stand.power_start if stand else "any"})
                 if stand and stand.power_start == "off" and any(states):
@@ -689,13 +691,13 @@ def run_recipe(recipe, devices, instruments, directory, cancel, events, stand=No
                 event_ids = {}
                 index = 0
                 overrides = {}
+                journal_events.append({"event": "cycle", "time": timestamp(), "cycle": cycle, **(point or {})})
                 if point is not None:
-                    json_line(journal, {"event": "cycle", "time": timestamp(), "cycle": cycle, **point})
                     for column, value in point["values"].items():
                         row, key = parse_column(column)
                         overrides.setdefault(row, {})[key] = value
                 def flow_event(event, context):
-                    json_line(journal, {"event": event, "time": timestamp(), "cycle": cycle, **context})
+                    journal_events.append({"event": event, "time": timestamp(), "cycle": cycle, **context})
                     events(event, (cycle, context))
 
                 def read_member(row, arguments):
@@ -737,7 +739,7 @@ def run_recipe(recipe, devices, instruments, directory, cancel, events, stand=No
                     else:
                         pause(cancel)
                     if not step.enabled:
-                        json_line(journal, {"event": "skipped", "time": timestamp(), "cycle": cycle, "step": index})
+                        journal_events.append({"event": "skipped", "time": timestamp(), "cycle": cycle, "step": index})
                         events("step_skipped", (cycle, index))
                         continue
                     disk.check(directory, 4096)
@@ -846,7 +848,7 @@ def run_recipe(recipe, devices, instruments, directory, cancel, events, stand=No
                         interval.update(start_s=round(parallel_read[3] - started, 6), start=parallel_read[5],
                                         actual_end_s=round(parallel_read[4] - started, 6), actual_finish=parallel_read[6])
                     events("step", (cycle, index, step.label))
-                    json_line(journal, {"event": "step", "time": timestamp(), "cycle": cycle,
+                    journal_events.append({"event": "step", "time": timestamp(), "cycle": cycle,
                                         "step": index, "step_id": step.id, "action": step.action, "path": path,
                                         "group_event": event_ids.get(index),
                                         "args": args, "origin": step.origin, "bindings": step.bindings,
@@ -950,7 +952,7 @@ def run_recipe(recipe, devices, instruments, directory, cancel, events, stand=No
                         stored = dataset.stored_result(cycle, index, measurement, result, calculated)
                         csv_result(writer, (now, *context, measurement), stored, calculated)
                         stream.flush()
-                        json_line(journal, {
+                        journal_events.append({
                             "event": "result", "time": now, "cycle": cycle, "step": index,
                             "measurement": measurement, "values": stored.values, "units": stored.units,
                             "samples": len(stored.x), "calculated": calculated if recipe.storage_mode != "raw" else {},
@@ -967,7 +969,7 @@ def run_recipe(recipe, devices, instruments, directory, cancel, events, stand=No
                             raise ValueError("GW Instek отклонил компенсацию · проверьте эталон и контакт")
                         if step.limit:
                             value, passed = step.limit.evaluate(result.values)
-                            json_line(journal, {
+                            journal_events.append({
                                 "event": "limit", "time": now, "cycle": cycle, "step": index,
                                 "measurement": measurement, "parameter": step.limit.parameter, "value": value,
                                 "min": step.limit.minimum, "max": step.limit.maximum, "pass": passed,
@@ -1004,7 +1006,7 @@ def run_recipe(recipe, devices, instruments, directory, cancel, events, stand=No
             operation = recipe.steps[failure_index - 1].label if failure_index else "Эксперимент"
             events("problem", (error, "experiment", failure_index or None))
             failure = describe_error(error, operation, target.address if target else "", detail)
-            json_line(journal, {"event": "failure_details", "time": timestamp(), **asdict(failure)})
+            journal_events.append({"event": "failure_details", "time": timestamp(), **asdict(failure)})
         finally:
             finish_interval(state)
             for timer in timers.values():
@@ -1016,7 +1018,7 @@ def run_recipe(recipe, devices, instruments, directory, cancel, events, stand=No
                     instruments.disable_output(device, channel)
                     if control:
                         control.release_output((device, channel))
-                    json_line(journal, {"event": "output_off", "time": timestamp(),
+                    journal_events.append({"event": "output_off", "time": timestamp(),
                                         "address": device.address, "channel": channel})
                 except Exception as error:
                     cleanup = f"{device.address} · не подтверждено выключение CH{channel} · {error}"
@@ -1024,7 +1026,7 @@ def run_recipe(recipe, devices, instruments, directory, cancel, events, stand=No
                     detail = "\n".join(filter(None, (detail, cleanup)))
                     events("problem", (error, "output_cleanup", None))
                     cleanup_failure = describe_error(error, "Остановить управляемые выходы", device.address, cleanup)
-                    json_line(journal, {"event": "failure_details", "time": timestamp(), **asdict(cleanup_failure)})
+                    journal_events.append({"event": "failure_details", "time": timestamp(), **asdict(cleanup_failure)})
                     if failure is None:
                         failure = cleanup_failure
             service_diagnostics()
@@ -1032,7 +1034,7 @@ def run_recipe(recipe, devices, instruments, directory, cancel, events, stand=No
                 difference = endpoints[-1]["value"] - endpoints[0]["value"] if len(endpoints) == 2 else None
                 status = ("incomplete" if difference is None or state in ("cancelled", "failed") else
                           "out_of_limit" if abs(difference) > item.drift_limit else "accepted")
-                json_line(journal, {"event": "calibration_drift", "time": timestamp(), "reference": item.reference,
+                journal_events.append({"event": "calibration_drift", "time": timestamp(), "reference": item.reference,
                                     "parameter": item.parameter, "unit": item.unit, "limit": item.drift_limit,
                                     "endpoints": endpoints, "difference": difference, "status": status})
                 if state == "completed" and status in ("out_of_limit", "incomplete"):
@@ -1060,10 +1062,10 @@ def run_recipe(recipe, devices, instruments, directory, cancel, events, stand=No
                     detail = "\n".join(filter(None, (detail, analysis_status)))
                     if state == "completed":
                         state = "out_of_limit" if report["status"] == "out_of_tolerance" else "failed"
-                json_line(journal, {"event": "analysis_check", "time": timestamp(), **report})
+                journal_events.append({"event": "analysis_check", "time": timestamp(), **report})
                 events("analysis_check", report)
             replay = getattr(instruments, "replay", None)
-            json_line(journal, {"event": "finish", "time": timestamp(), "status": state,
+            journal_events.append({"event": "finish", "time": timestamp(), "status": state,
                                 "detail": detail, "limit_failures": tolerance_failures,
                                 **({"replay": replay.context()} if replay is not None else {}),
                                 "elapsed_s": round(monotonic() - started, 3)})

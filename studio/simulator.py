@@ -11,12 +11,15 @@ from .scpi_profiles import DEMO_IDENTITIES, DMM_MODES, WAVEFORMS, measurements a
 from .services import record_exchange
 from .model import Device, NAMES, Result, pause
 from .power import active_limits, check_setpoint
+from .run_events import replay_journal
 from .spectrum import apply_background, apply_dark_file, spectrum_result, wavelengths
 from .spectrum_processing import pick_exposure, spectrum_roi, wavelength_profile
 from .simulation_tools import MODEL_ID, PROFILES
 
 
 class Simulator:
+    replay_journal = staticmethod(replay_journal)
+
     def __init__(self, delay_scale=1.0, profile=None, fault=None, replay=None):
         self.delay_scale = delay_scale
         self.profile = profile or next(iter(PROFILES.values()))

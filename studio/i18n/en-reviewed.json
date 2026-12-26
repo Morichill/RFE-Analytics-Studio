@@ -898,5 +898,22 @@
   "Восстановлены состояния заданий": "Recovered job states",
   "Очередь уже выполняется в другом окне": "The queue is running in another window",
   "Задание не запустилось": "The job did not start",
-  "Studio завершилась до записи результата задания": "Studio closed before the job result was saved"
+  "Studio завершилась до записи результата задания": "Studio closed before the job result was saved",
+  "События прогона": "Run events",
+  "События прогона…": "Run events…",
+  "Ожидание прогона": "Waiting for a run",
+  "Итог шага": "Step outcome",
+  "Шаг пропущен": "Step skipped",
+  "Продолжение": "Resumed",
+  "Ожидание оператора": "Waiting for operator",
+  "Решение оператора": "Operator decision",
+  "Итог прогона": "Run outcome",
+  "Скорость повтора": "Playback speed",
+  "Ноль — без задержек": "Zero plays without delays",
+  "Повторить журнал…": "Replay journal…",
+  "Повтор журнала…": "Replaying journal…",
+  "Остановить повтор": "Stop replay",
+  "Повтор журнала завершён": "Journal replay finished",
+  "Журнал закончился до итога прогона": "The journal ended before the run outcome",
+  "Подписка требует --format events": "Subscription requires --format events"
 }
