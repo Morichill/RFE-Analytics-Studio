@@ -884,5 +884,19 @@
   "Запретить удаление и перенос": "Prevent deletion and relocation",
   "Удержание данных снято": "Data retention restriction lifted",
   "Для копирования недостаточно свободного места": "Not enough disk space for the copy",
-  "Хранилище длительной записи недоступно": "Long recording storage is unavailable"
+  "Хранилище длительной записи недоступно": "Long recording storage is unavailable",
+  "Прервано": "Interrupted",
+  "Пропущено": "Skipped",
+  "Только прерванные и пропущенные": "Interrupted and skipped only",
+  "Запустить независимые задания": "Run independent jobs",
+  "Вернуть пропущенное в очередь": "Requeue skipped job",
+  "Открыть архив задания": "Open job archive",
+  "Требуются другой стенд или режим": "A different bench or mode is required",
+  "Настройки сохранённого стенда изменились": "The saved bench settings changed",
+  "Прогон связан с исходным архивом": "The run depends on a source archive",
+  "Требуется обычный запуск: сценарий изменяет состояние прибора": "Normal launch required: the recipe changes instrument state",
+  "Восстановлены состояния заданий": "Recovered job states",
+  "Очередь уже выполняется в другом окне": "The queue is running in another window",
+  "Задание не запустилось": "The job did not start",
+  "Studio завершилась до записи результата задания": "Studio closed before the job result was saved"
 }

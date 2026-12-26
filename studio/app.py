@@ -210,6 +210,8 @@ class Studio(QMainWindow):
         self.queue_dialog = None
         self.timeline_dialog = None
         self.queue_active = False
+        self.queue_recovery = False
+        self.queue_lease = None
         self.active_queue_job = None
         self.run_control = None
         self.manual_power = RunControl()
@@ -3698,6 +3700,8 @@ class Studio(QMainWindow):
         self.refresh_queue()
 
     def open_queue(self):
+        if not self.busy:
+            self.recover_queue()
         self.finish_series_reports()
         if self.queue_dialog is None:
             dialog = self.queue_dialog = QueueDialog(self)
@@ -3707,6 +3711,9 @@ class Studio(QMainWindow):
             dialog.stop_requested.connect(self.choose_queue_stop)
             dialog.move_requested.connect(self.move_job)
             dialog.cancel_requested.connect(self.cancel_queue_job)
+            dialog.independent_requested.connect(self.start_independent_queue)
+            dialog.requeue_requested.connect(self.requeue_job)
+            dialog.archive_requested.connect(lambda directory: self.open_archive_folder(directory, show_results=True))
         self.refresh_queue()
         self.queue_dialog.show()
         self.queue_dialog.raise_()
@@ -3733,38 +3740,99 @@ class Studio(QMainWindow):
         self.refresh_queue()
         self.finish_series_reports()
 
-    def start_queue(self):
+    def recover_queue(self):
+        try:
+            recovered = self.run_queue.recover()
+        except ResourceBusy:
+            self.status.setText("Очередь уже выполняется в другом окне")
+            return False
+        except (OSError, sqlite3.Error) as error:
+            self.status.setText(str(error))
+            return False
+        if recovered:
+            self.log.appendPlainText(f"{tr('Восстановлены состояния заданий')} · {len(recovered)}")
+            self.refresh_queue()
+        return True
+
+    def requeue_job(self, identity):
+        try:
+            self.run_queue.requeue_skipped(identity)
+        except (OSError, sqlite3.Error) as error:
+            QMessageBox.warning(self, "Очередь прогонов", str(error))
+        self.refresh_queue()
+
+    def start_independent_queue(self):
+        self.start_queue(recovery=True)
+
+    def start_queue(self, *, recovery=False):
+        if self.busy or not self.recover_queue():
+            return
+        self.queue_recovery = recovery
         self.queue_active = True
         self.dispatch_queue()
+
+    def queue_configuration(self, job):
+        if job.stand_id != self.active_stand.id or bool(job.demo) != self.demo:
+            raise ValueError(f"{tr('Требуются другой стенд или режим')} · {job.stand_name}")
+        recipe, stand = self.run_queue.load(job)
+        if replace(stand, name=self.active_stand.name) != self.active_stand:
+            raise ValueError(tr("Настройки сохранённого стенда изменились"))
+        from .methods import SERIES_PREFIX
+
+        sample_job = recipe.metadata.notes.startswith(SERIES_PREFIX)
+        if self.queue_recovery:
+            from .cli import changing_steps
+
+            if recipe.repeat_of:
+                raise ValueError(tr("Прогон связан с исходным архивом"))
+            changes = changing_steps(recipe)
+            if changes:
+                raise ValueError(tr("Требуется обычный запуск: сценарий изменяет состояние прибора") +
+                                 f" · {', '.join(str(item['step']) for item in changes)}")
+        if self.queue_recovery or sample_job:
+            from .series_preview import archive_resources, recipe_resources
+
+            problems = archive_resources(job.output, recipe.disk_reserve_mib) + recipe_resources(recipe, self.devices, stand)
+            if problems:
+                raise ValueError(" · ".join(problems))
+        else:
+            bind_recipe(recipe, self.devices, stand)
+        return recipe, stand, sample_job
+
+    def release_queue_lease(self):
+        if self.queue_lease is not None:
+            lease, self.queue_lease = self.queue_lease, None
+            lease.__exit__(None, None, None)
 
     def dispatch_queue(self):
         if not self.queue_active or self.busy or self.emergency_running or self.closed_requested:
             return
         try:
+            lease = self.run_queue.execution_lease()
+            lease.__enter__()
+            self.queue_lease = lease
             jobs = self.run_queue.jobs()
             if any(job.state == "running" for job in jobs):
                 raise ValueError("В очереди уже есть активный прогон")
-            job = next((entry for entry in jobs if entry.state == "queued"), None)
+            job = None
+            for entry in jobs:
+                if entry.state != "queued":
+                    continue
+                try:
+                    recipe, stand, sample_job = self.queue_configuration(entry)
+                except (ValueError, OSError) as error:
+                    if not self.queue_recovery:
+                        raise
+                    self.run_queue.skip(entry.id, str(error))
+                    continue
+                job = entry
+                break
             if job is None:
                 self.queue_active = False
                 self.status.setText("Очередь завершена")
+                self.refresh_queue()
+                self.finish_series_reports()
                 return
-            if job.stand_id != self.active_stand.id or bool(job.demo) != self.demo:
-                raise ValueError(f"Задание #{job.id} ждёт стенд «{job.stand_name}» и подходящий режим")
-            recipe, stand = self.run_queue.load(job)
-            if replace(stand, name=self.active_stand.name) != self.active_stand:
-                raise ValueError(f"Настройки стенда для задания #{job.id} изменились. Добавьте задание с текущей конфигурацией")
-            from .methods import SERIES_PREFIX
-            sample_job = recipe.metadata.notes.startswith(SERIES_PREFIX)
-            if sample_job:
-                from .series_preview import archive_resources, recipe_resources
-
-                problems = (archive_resources(job.output, recipe.disk_reserve_mib)
-                            + recipe_resources(recipe, self.devices, stand))
-                if problems:
-                    raise ValueError(f"{job.title} · {' · '.join(problems)}")
-            else:
-                bind_recipe(recipe, self.devices, stand)
             if sample_job and QMessageBox.question(
                     self, "Смена образца", f"Установите образец «{recipe.metadata.sample}» и подтвердите подключение.",
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No
@@ -3777,11 +3845,20 @@ class Studio(QMainWindow):
             self.active_queue_job = job
             self.launch_recipe(recipe, Path(job.output), stand)
             self.refresh_queue()
-        except (ValueError, OSError, sqlite3.Error) as error:
+        except (ValueError, OSError, sqlite3.Error, ResourceBusy) as error:
             self.queue_active = False
             self.status.setText(str(error))
             if self.queue_dialog is not None:
                 self.queue_dialog.status.setText(str(error))
+        finally:
+            if not self.busy:
+                if self.active_queue_job is not None and self.queue_lease is not None:
+                    launch_job, self.active_queue_job = self.active_queue_job, None
+                    try:
+                        self.run_queue.finish(launch_job.id, "failed", tr("Задание не запустилось"))
+                    except (OSError, sqlite3.Error) as error:
+                        self.log.appendPlainText(str(error))
+                self.release_queue_lease()
 
     def choose_queue_stop(self):
         options = ("Остановить текущий, оставить ожидающие", "Дождаться текущего, отменить ожидающие",
@@ -3904,8 +3981,11 @@ class Studio(QMainWindow):
         if self.demo and len(recipe.steps) == 1000 and not (self.simulation.fault or self.simulation.replay):
             backend = Simulator(delay_scale=0, profile=self.simulation.profile)
         devices = self.devices.copy()
+        queue_id = self.active_queue_job.id if self.active_queue_job is not None else None
 
         def display_event(event, data):
+            if event == "directory" and queue_id is not None:
+                self.run_queue.attach_archive(queue_id, data)
             if event in DISPLAY_EVENTS:
                 telemetry.put(event, data)
             else:
@@ -4119,6 +4199,8 @@ class Studio(QMainWindow):
                 except (OSError, ValueError, sqlite3.Error) as update_error:
                     self.log.appendPlainText(f"Ошибка записи очереди · {update_error}")
                     self.queue_active = False
+                finally:
+                    self.release_queue_lease()
                 if state != "completed" and not continue_series:
                     self.queue_active = False
         if error:
@@ -4398,6 +4480,7 @@ class Studio(QMainWindow):
                 self.stop_job(reason="Приложение закрывается")
             return
         self.scan_timer.stop()
+        self.release_queue_lease()
         self.cancel_plot()
         self.results.zoom_timer.stop()
         self.plot_pool.shutdown(wait=True, cancel_futures=True)

@@ -7,6 +7,8 @@ import json
 import os
 import re
 import shutil
+import subprocess
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -24,6 +26,8 @@ from studio.app import Studio
 from studio.archive_link_dialog import ArchiveLinkDialog
 from studio.archive_links import REGISTRY, preview_archive_links, repair_archive_links
 from studio.run_repeat import linked_run
+from studio.run_dialogs import QueueDialog
+from studio.resource_lock import ResourceBusy
 from studio.cli import main as cli_main
 from studio.experiment import Recipe, Step, run_recipe
 from studio.file_io import file_digest
@@ -880,6 +884,75 @@ class AnalysisWorkbenchTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "изменились"):
                     repair_archive_links(foreign, "c:/old archive", preview)
                 self.assertFalse((foreign / REGISTRY).exists())
+            finally:
+                app.close()
+                self.application.processEvents()
+
+    def test_queue_recovers_after_process_exit_and_runs_only_independent_jobs(self):
+        with TemporaryDirectory() as work:
+            root = Path(work)
+            project = prepare_project(root / "Lab", "Lab")
+            settings = QSettings(str(root / "settings.ini"), QSettings.Format.IniFormat)
+            with patch("studio.app.QSettings", return_value=settings):
+                app = Studio(demo=True, initial_scan=False, project=project, ui_language="en")
+            sim = app.simulation = Simulator(0)
+            devices, _ = sim.discover([])
+            app.update_devices(devices)
+            read = Recipe("Read", 1, (Step("scope", "measure", {}),))
+            capture = Recipe("Capture", 1, (Step("scope", "capture", {}),))
+            stand = app.active_stand
+            queue = app.run_queue
+            try:
+                running = queue.add(read, stand, True, project.archive)
+                changing = queue.add(capture, stand, True, project.archive)
+                other_mode = queue.add(read, stand, False, project.archive)
+                dependent = queue.add(replace(read, repeat_of=str(root / "previous")), stand, True, project.archive)
+                remaining = queue.add(read, stand, True, project.archive)
+                partial = project.archive / "demo" / "partial"
+                partial.mkdir(parents=True)
+                # The child leaves its queue row and OS lease in the state of a hard crash.
+                body = """
+import os
+import sys
+from studio.run_queue import RunQueue
+
+queue = RunQueue(sys.argv[1])
+with queue.execution_lease():
+    assert queue.claim(int(sys.argv[2]))
+    queue.attach_archive(int(sys.argv[2]), sys.argv[3])
+    os._exit(0)
+"""
+                subprocess.run([sys.executable, "-c", body, str(queue.path), str(running), str(partial)],
+                               cwd=Path(__file__).resolve().parents[1], check=True, timeout=30)
+                self.assertEqual(queue.jobs()[0].state, "running")
+                with queue.execution_lease(), self.assertRaises(ResourceBusy):
+                    queue.recover()
+                app.open_queue()
+                self.assertIsInstance(app.queue_dialog, QueueDialog)
+                app.queue_dialog.only_recovery.setChecked(True)
+                self.assertEqual([(job.id, job.state) for job in app.queue_dialog.visible], [(running, "interrupted")])
+                self.assertEqual(app.queue_dialog.visible[0].result, str(partial))
+                app.queue_dialog.independent_requested.emit()
+                deadline = monotonic() + 15
+                while (app.busy or app.queue_active) and monotonic() < deadline:
+                    self.application.processEvents()
+                    sleep(0.01)
+                self.assertFalse(app.busy or app.queue_active)
+                jobs = {job.id: job for job in queue.jobs()}
+                self.assertEqual(jobs[running].state, "interrupted")
+                self.assertEqual(jobs[remaining].state, "completed")
+                self.assertTrue((Path(jobs[remaining].result) / "manifest.json").is_file())
+                for identity, expected in ((changing, "state"), (other_mode, "mode"), (dependent, "archive")):
+                    self.assertEqual(jobs[identity].state, "skipped")
+                    self.assertIn(expected, jobs[identity].reason)
+                self.assertEqual({job.id for job in app.queue_dialog.visible}, {running, changing, other_mode, dependent})
+                recorded = queue.add(read, stand, True, project.archive)
+                with queue.execution_lease():
+                    self.assertTrue(queue.claim(recorded))
+                    queue.attach_archive(recorded, jobs[remaining].result)
+                self.assertEqual(queue.recover(), ((recorded, "completed"),))
+                queue.requeue_skipped(changing)
+                self.assertEqual(next(row.state for row in queue.jobs() if row.id == changing), "queued")
             finally:
                 app.close()
                 self.application.processEvents()

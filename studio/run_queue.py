@@ -7,6 +7,7 @@ from threading import Event, Lock
 
 from .experiment import Recipe, timestamp
 from .model import pause
+from .resource_lock import resource_lease
 from .stands import Stand
 
 
@@ -36,6 +37,43 @@ class SeriesJob:
 class RunQueue:
     def __init__(self, path):
         self.path = Path(path)
+
+    def execution_lease(self):
+        return resource_lease(str(self.path.resolve()), "Выполнение очереди", self.path.parent / ".queue-locks")
+
+    def recover(self):
+        with self.execution_lease(), closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            rows = db.execute("SELECT id, result FROM jobs WHERE state='running'").fetchall()
+            outcomes = []
+            for identity, path in rows:
+                state, reason = "interrupted", "Studio завершилась до записи результата задания"
+                if path:
+                    try:
+                        manifest = json.loads((Path(path) / "manifest.json").read_text(encoding="utf-8-sig"))
+                        archived = manifest.get("status")
+                        if manifest.get("schema_version") == 1 and archived in {"completed", "failed", "cancelled", "out_of_limit"}:
+                            state, reason = archived, str(manifest.get("detail") or "")
+                    except (OSError, ValueError, TypeError, AttributeError):
+                        pass
+                db.execute("UPDATE jobs SET state=?, reason=? WHERE id=?", (state, reason, identity))
+                outcomes.append((identity, state))
+            return tuple(outcomes)
+
+    def attach_archive(self, identity, directory):
+        with closing(self.connect()) as db, db:
+            db.execute("UPDATE jobs SET result=? WHERE id=? AND state='running'", (str(directory), identity))
+
+    def skip(self, identity, reason):
+        with closing(self.connect()) as db, db:
+            db.execute("UPDATE jobs SET state='skipped', reason=? WHERE id=? AND state='queued'", (reason, identity))
+
+    def requeue_skipped(self, identity):
+        with closing(self.connect()) as db, db:
+            db.execute("""
+                UPDATE jobs SET state='queued', reason='', position=(SELECT COALESCE(MAX(position), 0) + 1 FROM jobs)
+                WHERE id=? AND state='skipped'
+            """, (identity,))
 
     def connect(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)

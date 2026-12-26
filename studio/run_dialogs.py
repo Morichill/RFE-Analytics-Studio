@@ -9,14 +9,15 @@ from PySide6.QtWidgets import (
 )
 from .localized_widgets import PlotWidget
 from .localized_widgets import (
-    QDialog, QLabel,
+    QCheckBox, QDialog, QLabel,
 )
 
 from .widgets import button
+from .localization import tr
 
 
 QUEUE_STATES = {"queued": "Ожидает", "running": "Идёт", "completed": "Готово", "failed": "Ошибка",
-                "out_of_limit": "Вне допуска", "cancelled": "Отменено"}
+                "out_of_limit": "Вне допуска", "cancelled": "Отменено", "interrupted": "Прервано", "skipped": "Пропущено"}
 
 
 class QueueDialog(QDialog):
@@ -24,6 +25,9 @@ class QueueDialog(QDialog):
     stop_requested = Signal()
     move_requested = Signal(int, int)
     cancel_requested = Signal(int)
+    independent_requested = Signal()
+    requeue_requested = Signal(int)
+    archive_requested = Signal(str)
 
     def __init__(self, parent):
         super().__init__(parent)
@@ -34,6 +38,9 @@ class QueueDialog(QDialog):
         self.status = QLabel()
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
+        self.only_recovery = QCheckBox("Только прерванные и пропущенные")
+        self.only_recovery.toggled.connect(self.populate)
+        layout.addWidget(self.only_recovery)
         self.list = QListWidget()
         layout.addWidget(self.list)
         actions = QHBoxLayout()
@@ -44,27 +51,51 @@ class QueueDialog(QDialog):
             control.clicked.connect(callback)
             actions.addWidget(control)
         layout.addLayout(actions)
+        recovery = QHBoxLayout()
+        for caption, handler in (("Запустить независимые задания", self.independent_requested.emit),
+                                 ("Вернуть пропущенное в очередь", self.requeue),
+                                 ("Открыть архив задания", self.open_archive)):
+            control = button(caption)
+            control.clicked.connect(handler)
+            recovery.addWidget(control)
+        layout.addLayout(recovery)
 
     def set_jobs(self, jobs, stand, demo):
-        current = self.selected()
         self.jobs = jobs
-        self.list.clear()
         queue = [job for job in jobs if job.state == "queued"]
         details = f"Стенд «{stand.name}» · ожидает заданий: {len(queue)}"
         if queue and (queue[0].stand_id != stand.id or bool(queue[0].demo) != demo):
             details += f" · первое задание ждёт стенд «{queue[0].stand_name}» и подходящий режим"
         self.status.setText(details)
-        for row, job in enumerate(jobs):
+        self.populate()
+
+    def populate(self):
+        current = self.selected()
+        self.list.clear()
+        self.visible = tuple(job for job in self.jobs
+                             if not self.only_recovery.isChecked() or job.state in {"interrupted", "skipped"})
+        for row, job in enumerate(self.visible):
             mode = " · демо" if job.demo else ""
-            detail = f" · {job.reason}" if job.reason else ""
-            self.list.addItem(f"#{job.id} · {QUEUE_STATES[job.state]} · {job.title} · {job.stand_name}{mode}{detail}")
+            detail = f" · {tr(job.reason)}" if job.reason else ""
+            self.list.addItem(f"#{job.id} · {tr(QUEUE_STATES[job.state])} · {job.title} · {job.stand_name}{mode}{detail}")
             self.list.item(row).setToolTip(job.result or job.output)
             if current and current.id == job.id:
                 self.list.setCurrentRow(row)
 
     def selected(self):
         row = self.list.currentRow()
-        return self.jobs[row] if 0 <= row < len(self.jobs) else None
+        visible = getattr(self, "visible", ())
+        return visible[row] if 0 <= row < len(visible) else None
+
+    def requeue(self):
+        job = self.selected()
+        if job and job.state == "skipped":
+            self.requeue_requested.emit(job.id)
+
+    def open_archive(self):
+        job = self.selected()
+        if job and job.result:
+            self.archive_requested.emit(job.result)
 
     def move(self, delta):
         job = self.selected()

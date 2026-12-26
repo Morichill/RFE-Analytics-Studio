@@ -35,6 +35,8 @@ class SeriesReport:
 
 def report_status(jobs):
     states = {job.state for job in jobs}
+    if states & {"interrupted", "skipped"}:
+        states.add("cancelled")
     return next((state for state in ("failed", "out_of_limit", "cancelled") if state in states), "completed")
 
 
@@ -44,7 +46,8 @@ def read_series_report(folder, series, revision=""):
     if data["schema"] not in (1, 2) or data["series"] != series or tuple(data["reports"]) != FILES:
         raise ValueError("Неизвестный формат отчёта серии")
     jobs = tuple(SeriesJob(**job) for job in data["jobs"])
-    if not jobs or any(job.state not in {"completed", "failed", "out_of_limit", "cancelled"} for job in jobs):
+    if not jobs or any(job.state not in {"completed", "failed", "out_of_limit", "cancelled", "interrupted", "skipped"}
+                       for job in jobs):
         raise ValueError("Неизвестный статус задания серии")
     generated = (datetime.fromisoformat(data["generated"]).astimezone() if data.get("generated")
                  else datetime.fromtimestamp(manifest.stat().st_mtime).astimezone())
