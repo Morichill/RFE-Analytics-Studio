@@ -6,7 +6,7 @@ from pathlib import Path
 from .analysis_tools import samples
 from .file_io import atomic_json
 from .lab_analysis import Analysis, BatchRow, ComparisonLimits, SavedFunction
-from .lab_math import MAX_POINTS, LabFunction
+from .lab_math import MAX_POINTS, FunctionSnapshot, LabFunction
 from .results import Run, Series
 
 
@@ -40,13 +40,18 @@ class BatchTemplate:
             raise ValueError("Файл шаблона пакетного анализа слишком велик")
         data = json.loads(raw.decode("utf-8-sig"))
         try:
-            if type(data["schema"]) is not int or data["schema"] != 1 or data["kind"] != TEMPLATE_KIND:
+            if type(data["schema"]) is not int or data["schema"] not in (1, 2) or data["kind"] != TEMPLATE_KIND:
                 raise ValueError
             preset = SavedFunction.from_record(**data["preset"])
-            functions = tuple(LabFunction(**record).normalized() for record in data["functions"])
-            if (len(functions) > 64 or len({fn.name for fn in functions}) != len(functions)
-                    or any(fn.name == preset.function.name for fn in functions)):
-                raise ValueError
+            if data["schema"] == 2:
+                preset = replace(preset, snapshot=FunctionSnapshot.from_record(data["function_graph"], preset.function))
+                analysis = Analysis.prepare(preset, ())
+            else:
+                functions = tuple(LabFunction(**record).normalized() for record in data["functions"])
+                if (len(functions) > 64 or len({fn.name for fn in functions}) != len(functions)
+                        or any(fn.name == preset.function.name for fn in functions)):
+                    raise ValueError
+                analysis = replace(Analysis.prepare(preset, ()), functions=functions)
             defaults = tuple(data["default_labels"])
             reference = data["reference"]
             run = reference["run"]
@@ -75,7 +80,7 @@ class BatchTemplate:
             if base.metrics is not None and (not isinstance(base.metrics, dict)
                                              or not all(map(isfinite, base.metrics.values()))):
                 raise ValueError
-            analysis = replace(Analysis.prepare(preset, ()), functions=functions, default_labels=defaults)
+            analysis = replace(analysis, default_labels=defaults)
             template = cls(path.stem.removesuffix(".lab-template"), analysis, series, cycle,
                            tuple(region) if region is not None else None, restore_order, base,
                            ComparisonLimits(**data["limits"]))
@@ -91,9 +96,12 @@ def save_batch_template(path, result, comparison, limits):
         raise ValueError("Выберите папку вне исходного прогона")
     reference = result.rows[comparison.reference_index]
     x, y, xlabel, ylabel = reference.curve
+    snapshot = result.analysis.preset.snapshot
     atomic_json(path, {
-        "schema": 1, "kind": TEMPLATE_KIND, "preset": result.analysis.preset.record(),
-        "functions": [asdict(fn) for fn in result.analysis.functions], "default_labels": result.analysis.default_labels,
+        "schema": 2 if snapshot is not None else 1, "kind": TEMPLATE_KIND, "preset": result.analysis.preset.record(),
+        **({"function_graph": snapshot.record()} if snapshot is not None else
+           {"functions": [asdict(fn) for fn in result.analysis.functions]}),
+        "default_labels": result.analysis.default_labels,
         "series": asdict(result.series), "cycle": result.cycle, "region": result.region,
         "restore_order": result.restore_order, "limits": asdict(limits),
         "reference": {"run": {"name": reference.run.directory.name, "title": reference.run.title,

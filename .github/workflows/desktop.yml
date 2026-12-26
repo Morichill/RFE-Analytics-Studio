@@ -77,6 +77,8 @@ jobs:
         run: python -m unittest discover -s tests -p test_lot_quality.py -v
       - name: Test synchronized multi-channel analysis on simulator
         run: python -m unittest discover -s tests -p test_lab_channels.py -v
+      - name: Test versioned lab functions and pinned dependencies on simulator
+        run: python -m unittest discover -s tests -p test_lab_versions.py -v
       - name: Test desktop navigation, autorange and waiting modes on simulator
         run: |
           python -m unittest discover -s tests -p test_accessibility.py -v

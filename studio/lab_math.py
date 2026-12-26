@@ -1,5 +1,5 @@
 import ast
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from functools import lru_cache
 from math import isfinite
 import operator
@@ -151,6 +151,52 @@ class LabFunction:
         return LabFunction(self.name, arguments, self.source.strip())
 
 
+def called_functions(function):
+    return tuple(sorted({node.func.id for line in compile_source(function.source) for node in ast.walk(line)
+                         if isinstance(node, ast.Call) and node.func.id not in BUILTINS}))
+
+
+@dataclass(frozen=True)
+class VersionedFunction:
+    id: str
+    function: LabFunction
+    pins: dict[str, str]
+
+
+@dataclass(frozen=True)
+class FunctionSnapshot:
+    entry: str
+    pins: dict[str, str]
+    versions: tuple[VersionedFunction, ...]
+
+    def record(self):
+        return asdict(self)
+
+    @classmethod
+    def from_record(cls, record, root):
+        versions = tuple(VersionedFunction(row["id"], LabFunction(**row["function"]).normalized(), row["pins"])
+                         for row in record["versions"])
+        entry = record["entry"]
+        pins = record["pins"]
+        if not isinstance(entry, str) or (entry and not revision_id(entry)):
+            raise ValueError("Некорректный идентификатор редакции функции")
+        known = {version.id: version.function.name for version in versions}
+        if len(known) != len(versions) or any(not revision_id(key) for key in known):
+            raise ValueError("Дублируются или повреждены редакции функций")
+        for version in versions:
+            if version.id == entry and (version.function != root or version.pins != pins):
+                raise ValueError("Снимок исходной редакции функции не совпадает с её определением")
+        for function, bindings in ((root, pins), *((version.function, version.pins) for version in versions)):
+            if (not isinstance(bindings, dict) or bindings.keys() - set(called_functions(function))
+                    or any(not isinstance(key, str) or known.get(key) != name for name, key in bindings.items())):
+                raise ValueError("Некорректные привязки редакций зависимостей")
+        return cls(entry, pins, versions)
+
+
+def revision_id(value):
+    return isinstance(value, str) and re.fullmatch(r"[a-f0-9]{32}", value) is not None
+
+
 def input_bindings(text, count, channels=()):
     """Resolve the editor's positional argument sources."""
     if not text.strip():
@@ -188,15 +234,17 @@ def numeric(value):
     return array
 
 
-def compute(function, inputs, library=()):
+def compute(function, inputs, library=(), *, snapshot=None):
     function = function.normalized()
-    functions = {item.name: item.normalized() for item in library}
-    functions[function.name] = function
+    functions = {item.name: item.normalized() for item in library} if snapshot is None else {}
+    if snapshot is None:
+        functions[function.name] = function
+    versions = {item.id: item for item in snapshot.versions} if snapshot is not None else {}
     budget = 64
 
-    def run(spec, provided, stack):
+    def run(spec, provided, stack, pins, identity):
         nonlocal budget
-        if spec.name in stack or len(stack) >= 8:
+        if identity in stack or len(stack) >= 8:
             raise ValueError("Обнаружена рекурсия или слишком глубокий вызов функции")
         if len(provided) != len(spec.arguments):
             raise ValueError(f"{spec.name} · ожидается аргументов: {len(spec.arguments)}")
@@ -225,9 +273,13 @@ def compute(function, inputs, library=()):
                 if len(values) != ARG_COUNTS.get(name, 1):
                     raise ValueError(f"{name} · неверное число аргументов")
                 return numeric(BUILTINS[name](*values))
-            if name not in functions:
-                raise ValueError(f"Неизвестная функция {name}")
-            return run(functions[name], values, (*stack, spec.name))["out"]
+            if pins is not None:
+                version = versions.get(pins.get(name))
+                if version is not None:
+                    return run(version.function, values, (*stack, identity), version.pins, version.id)["out"]
+            elif name in functions:
+                return run(functions[name], values, (*stack, identity), None, name)["out"]
+            raise ValueError(f"Неизвестная функция {name}")
 
         for line in compile_source(spec.source):
             target = line.targets[0].id
@@ -240,7 +292,8 @@ def compute(function, inputs, library=()):
         return context
 
     with np.errstate(divide="raise", invalid="raise", over="raise", under="ignore"):
-        result = run(function, [numeric(value) for value in inputs], ())
+        result = run(function, [numeric(value) for value in inputs], (), snapshot.pins if snapshot is not None else None,
+                     (snapshot.entry or function.name) if snapshot is not None else function.name)
     return (result["out"], result.get("axis"),
             {name.removeprefix("metric_"): float(value) for name, value in result.items()
              if name.startswith("metric_") and value.ndim == 0})

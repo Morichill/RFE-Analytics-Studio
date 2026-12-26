@@ -1,13 +1,13 @@
-import ast
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from PySide6.QtGui import QFontDatabase, QKeySequence, QShortcut
 from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout
 
-from .file_io import atomic_json
-from .lab_analysis import Analysis, SavedFunction, read_library, write_analysis_csv
-from .lab_math import BUILTINS, CHANNEL_INPUTS, LabFunction, TEMPLATES, compile_source, input_bindings
+from .lab_analysis import Analysis, write_analysis_csv
+from .lab_functions import FunctionLibrary, SavedFunction
+from .lab_math import BUILTINS, CHANNEL_INPUTS, LabFunction, TEMPLATES, called_functions, input_bindings
+from .lab_version_dialog import DependencyPinsDialog, FunctionHistoryDialog
 from .localized_widgets import QComboBox, QDialog, QFileDialog, QFormLayout, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, PlotWidget
 from .localization import tr
 from .resource_lock import ResourceBusy, resource_lease
@@ -26,7 +26,9 @@ class LabDialog(QDialog):
         self.channels = channels or {}
         self.channel_names = ", ".join(self.channels)
         self.result = None
-        self.library = self.read_library()
+        self.library = FunctionLibrary.read(self.path).active()
+        self.loaded_revision = ""
+        self.dependency_pins = {}
         layout = QVBoxLayout(self)
         description = QLabel(self.provenance["title"])
         description.setWordWrap(True)
@@ -48,6 +50,12 @@ class LabDialog(QDialog):
         self.delete_button = button("Удалить функцию")
         self.delete_button.clicked.connect(self.delete_function)
         chooser.addWidget(self.delete_button)
+        history = button("История функций…")
+        history.clicked.connect(self.show_history)
+        chooser.addWidget(history)
+        pins = button("Версии зависимостей…")
+        pins.clicked.connect(self.select_dependencies)
+        chooser.addWidget(pins)
         self.templates = QComboBox()
         self.templates.addItem("Примеры вычислений", None)
         for caption in TEMPLATES:
@@ -77,6 +85,8 @@ class LabDialog(QDialog):
         layout.addWidget(self.code, 2)
         self.position = QLabel()
         layout.addWidget(self.position)
+        self.version_label = QLabel()
+        layout.addWidget(self.version_label)
         self.code.cursorPositionChanged.connect(self.update_position)
         self.update_position()
         hint = QLabel("Запишите итог в out, новую ось в axis, скалярные метрики в metric_*." if self.channels else
@@ -109,9 +119,6 @@ class LabDialog(QDialog):
         for field in (self.name, self.arguments, self.inputs, self.axis_label, self.result_label, self.code):
             field.textChanged.connect(self.invalidate)
 
-    def read_library(self):
-        return read_library(self.path)
-
     def invalidate(self):
         if self.result is not None:
             self.result = None
@@ -137,17 +144,66 @@ class LabDialog(QDialog):
         item = self.library.get(self.saved.currentData())
         self.delete_button.setEnabled(item is not None)
         if item:
-            self.name.setText(item.function.name)
-            self.arguments.setText(", ".join(item.function.arguments))
-            self.inputs.setText(item.inputs)
-            self.axis_label.setText(item.axis_label)
-            self.result_label.setText(item.result_label)
-            self.code.setPlainText(item.function.source)
-            self.note.setText("")
+            self.load_revision(item)
+
+    def load_revision(self, item):
+        self.invalidate()
+        self.mark_revision(item)
+        self.name.setText(item.function.name)
+        self.arguments.setText(", ".join(item.function.arguments))
+        self.inputs.setText(item.inputs)
+        self.axis_label.setText(item.axis_label)
+        self.result_label.setText(item.result_label)
+        self.code.setPlainText(item.function.source)
+        self.note.setText("")
+
+    def mark_revision(self, item):
+        self.loaded_revision = item.snapshot.entry
+        self.dependency_pins = dict(item.snapshot.pins)
+        self.version_label.setText(f"{tr('Исходная редакция')} · {self.loaded_revision[:8]}")
+
+    def show_history(self):
+        try:
+            library = FunctionLibrary.read(self.path)
+            dialog = FunctionHistoryDialog(library, self.name.text().strip(), self.loaded_revision, self)
+            accepted = dialog.exec() == QDialog.DialogCode.Accepted
+            revision = dialog.revision
+            dialog.deleteLater()
+            if accepted:
+                item = library.activate(revision)
+                self.library = library.active()
+                self.refresh_saved(item.function.name)
+                self.load_revision(item)
+        except (OSError, ValueError, TypeError) as error:
+            QMessageBox.warning(self, self.windowTitle(), str(error))
+
+    def select_dependencies(self):
+        try:
+            function = self.definition()
+            names = called_functions(function)
+            if not names:
+                self.note.setText("У функции нет пользовательских зависимостей")
+                return
+            if function.name in names:
+                raise ValueError(tr("Функция {0} вызывает саму себя").format(function.name))
+            library = FunctionLibrary.read(self.path)
+            dialog = DependencyPinsDialog(library, names, self.dependency_pins, self)
+            accepted = dialog.exec() == QDialog.DialogCode.Accepted
+            pins = dialog.pins
+            dialog.deleteLater()
+            if accepted:
+                self.dependency_pins = pins
+                self.invalidate()
+                self.note.setText(tr("Выбраны редакции зависимостей. Сохраните функцию, чтобы закрепить их."))
+        except (OSError, ValueError, TypeError) as error:
+            QMessageBox.warning(self, self.windowTitle(), str(error))
 
     def new_function(self):
         self.saved.setCurrentIndex(0)
         self.templates.setCurrentIndex(0)
+        self.loaded_revision = ""
+        self.dependency_pins = {}
+        self.version_label.clear()
         self.name.clear()
         self.arguments.setText(self.channel_names or "x, y")
         self.inputs.setText(self.channel_names)
@@ -159,6 +215,9 @@ class LabDialog(QDialog):
     def load_example(self):
         caption = self.templates.currentData()
         if caption:
+            self.loaded_revision = ""
+            self.dependency_pins = {}
+            self.version_label.clear()
             self.arguments.setText("x, y")
             self.inputs.clear()
             self.code.setPlainText(TEMPLATES[caption])
@@ -178,10 +237,6 @@ class LabDialog(QDialog):
         except (ValueError, TypeError) as error:
             self.note.setText(tr(str(error)))
 
-    def update_library(self, library):
-        atomic_json(self.path, {"schema": 1, "functions": [fn.record() for fn in library.values()]})
-        self.library = library
-
     def library_lease(self):
         return resource_lease(str(self.path.resolve()), "Библиотека функций", self.path.parent / "locks")
 
@@ -190,23 +245,38 @@ class LabDialog(QDialog):
             function = self.definition()
             item = SavedFunction.from_record(**asdict(function), inputs=self.inputs.text().strip(),
                                              axis_label=self.axis_label.text(), result_label=self.result_label.text())
-            library = self.read_library()
-            previous = library.get(function.name)
-            if previous is not None and previous != item and QMessageBox.question(
-                    self, "Сохранить функцию", "Заменить сохранённую редакцию функции?",
+            library = FunctionLibrary.read(self.path)
+            previous = library.heads.get(function.name)
+            pins = library.plan(function, self.dependency_pins)
+            active = library.revisions.get(previous)
+            changed = active is None or (active.preset.record(), active.pins) != (item.record(), pins)
+            if previous is not None and changed and QMessageBox.question(
+                    self, "Сохранить функцию", "Сделать новую редакцию активной?",
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No
             ) != QMessageBox.StandardButton.Yes:
                 return
             with self.library_lease():
-                library = self.read_library()
-                if library.get(function.name) != previous:
+                library = FunctionLibrary.read(self.path)
+                if library.heads.get(function.name) != previous:
                     raise ValueError("Функция изменилась в другом окне. Откройте редактор снова.")
-                library[function.name] = item
-                if len(library) > 64:
-                    raise ValueError("В проекте допустимо до 64 пользовательских функций")
-                self.update_library(library)
+                parent = library.revisions.get(self.loaded_revision)
+                history = library.history(function.name)
+                identity = previous
+                if changed:
+                    base = parent.id if parent and parent.name == function.name else (history[0].id if history else "")
+                    identity = library.add(item, library.plan(function, pins), base).id
+                    library.write()
+                self.library = library.active()
             self.refresh_saved(function.name)
-            self.note.setText(f"{tr('Функция сохранена')} · {function.name}")
+            saved = library.activate(identity)
+            self.mark_revision(saved)
+            if self.result is not None:
+                metadata = self.result[-1]
+                if metadata["function_graph"]["pins"] == saved.snapshot.pins:
+                    metadata["function_graph"] = saved.snapshot.record()
+                else:
+                    self.invalidate()
+            self.note.setText(f"{tr('Функция сохранена')} · {function.name} · {identity[:8]}")
         except (OSError, ValueError, TypeError, ResourceBusy) as error:
             QMessageBox.warning(self, self.windowTitle(), str(error))
 
@@ -219,17 +289,16 @@ class LabDialog(QDialog):
             return
         try:
             with self.library_lease():
-                library = self.read_library()
-                if library.get(name) != self.library[name]:
+                library = FunctionLibrary.read(self.path)
+                if library.heads.get(name) != self.library[name].snapshot.entry:
                     raise ValueError("Функция изменилась в другом окне. Откройте редактор снова.")
-                dependents = [key for key, preset in library.items() if key != name and any(
-                    isinstance(node, ast.Call) and node.func.id == name
-                    for line in compile_source(preset.function.source) for node in ast.walk(line)
-                )]
+                dependents = [key for key, identity in library.heads.items() if key != name
+                              and name in called_functions(library.revisions[identity].preset.function)]
                 if dependents:
                     raise ValueError(tr("Функцию используют: {0}").format(", ".join(sorted(dependents))))
-                del library[name]
-                self.update_library(library)
+                del library.heads[name]
+                library.write()
+                self.library = library.active()
             self.refresh_saved()
             self.new_function()
         except (OSError, ValueError, TypeError, ResourceBusy) as error:
@@ -247,11 +316,18 @@ class LabDialog(QDialog):
         self.curve.clear()
         try:
             preset = SavedFunction(self.definition(), self.inputs.text(), self.axis_label.text(), self.result_label.text())
-            analysis = Analysis.prepare(preset, self.library.values(), channels=self.channels)
+            library = FunctionLibrary.read(self.path)
+            loaded = library.revisions.get(self.loaded_revision)
+            if loaded and (preset.record(), self.dependency_pins) == (loaded.preset.record(), loaded.pins):
+                preset = library.activate(loaded.id)
+            else:
+                pins = library.plan(preset.function, self.dependency_pins)
+                preset = replace(preset, snapshot=library.snapshot(pins))
+            analysis = Analysis.prepare(preset, (), channels=self.channels)
             axis, values, axis_caption, result_caption, metrics = analysis.evaluate(
                 (self.x, self.y, self.provenance), channels=self.channels
             )
-            metadata = {"schema": 1, **analysis.record(), "input": self.provenance, "metrics": metrics}
+            metadata = {"schema": 2, **analysis.record(), "input": self.provenance, "metrics": metrics}
             self.result = axis, values, axis_caption, result_caption, metadata
             if axis is not None:
                 self.plot.setLabel("bottom", axis_caption)
@@ -260,7 +336,7 @@ class LabDialog(QDialog):
                 self.plot.enableAutoRange()
             summary = [f"{result_caption} · {float(values):.8g}"] if not values.ndim else [f"{tr('Точек')} · {len(values)}"]
             self.note.setText(" · ".join([*summary, *(f"{name} = {value:.8g}" for name, value in metrics.items())]))
-        except (ValueError, TypeError) as error:
+        except (OSError, ValueError, TypeError) as error:
             QMessageBox.warning(self, self.windowTitle(), str(error))
 
     def export(self):

@@ -9,50 +9,13 @@ import numpy as np
 
 from .analysis_tools import samples
 from .file_io import atomic_json, csv_text, file_digest
-from .lab_math import CHANNEL_INPUTS, MAX_POINTS, LabFunction, compute, input_bindings
+from .lab_functions import SavedFunction, read_library
+from .lab_math import MAX_POINTS, LabFunction, compute, input_bindings
 from .localization import tr
 from .results import Run, Series, index_run, match_series, read_series
 
 
 MAX_BATCH_RUNS = 16
-
-
-@dataclass(frozen=True)
-class SavedFunction:
-    function: LabFunction
-    inputs: str = ""
-    axis_label: str = ""
-    result_label: str = ""
-
-    @classmethod
-    def from_record(cls, name, arguments, source, inputs="", axis_label="", result_label=""):
-        function = LabFunction(name, arguments, source).normalized()
-        if not all(isinstance(value, str) for value in (inputs, axis_label, result_label)):
-            raise ValueError("Неверные настройки сохранённой функции")
-        if inputs:
-            input_bindings(inputs, len(function.arguments), CHANNEL_INPUTS)
-        return cls(function, inputs, axis_label, result_label)
-
-    def record(self):
-        return {**asdict(self.function), "inputs": self.inputs,
-                "axis_label": self.axis_label, "result_label": self.result_label}
-
-
-def read_library(path):
-    if not path.is_file():
-        return {}
-    data = json.loads(path.read_text(encoding="utf-8-sig"))
-    if (not isinstance(data, dict) or data.get("schema") != 1
-            or not isinstance(data.get("functions"), list) or len(data["functions"]) > 64):
-        raise ValueError("Неизвестный формат библиотеки функций")
-    library = {}
-    for row in data["functions"]:
-        item = SavedFunction.from_record(**row)
-        name = item.function.name
-        if name in library:
-            raise ValueError(f"Дублируется функция {name}")
-        library[name] = item
-    return library
 
 
 @dataclass(frozen=True)
@@ -65,18 +28,24 @@ class Analysis:
     @classmethod
     def prepare(cls, preset, library, *, channels=()):
         sources = input_bindings(preset.inputs, len(preset.function.arguments), channels)
-        functions = tuple(item.function for item in library if item.function.name != preset.function.name)
+        if preset.snapshot is None:
+            functions = tuple(item.function for item in library if item.function.name != preset.function.name)
+        else:
+            functions = tuple(item.function for item in preset.snapshot.versions if item.id != preset.snapshot.entry)
         return cls(preset, sources, functions)
 
     def record(self):
-        return {"function": asdict(self.preset.function), "functions": [asdict(fn) for fn in self.functions],
+        data = {"function": asdict(self.preset.function), "functions": [asdict(fn) for fn in self.functions],
                 "bindings": dict(zip(self.preset.function.arguments, self.sources, strict=True))}
+        if self.preset.snapshot is not None:
+            data["function_graph"] = self.preset.snapshot.record()
+        return data
 
     def evaluate(self, source, *, channels=None):
         x, y, provenance = source
         series = {**(channels or {}), "x": x, "y": y}
         values, axis, metrics = compute(self.preset.function, [series.get(key, key) for key in self.sources],
-                                        self.functions)
+                                        self.functions, snapshot=self.preset.snapshot)
         if axis is None and values.ndim == 1:
             axis = np.asarray(x) if len(values) == len(x) else np.arange(len(values))
         if axis is not None and (axis.ndim != 1 or values.shape != axis.shape):
@@ -301,7 +270,8 @@ def export_batch(target, result, comparison=None, limits=ComparisonLimits()):
                                     "metrics": point_metrics, "tolerance_status": verdict}
         rows.append(cells)
         details.append(detail)
-    metadata = {"schema": 1, "kind": "lab_batch", **result.analysis.record(), "series": asdict(result.series),
+    metadata = {"schema": 2 if result.analysis.preset.snapshot is not None else 1,
+                "kind": "lab_batch", **result.analysis.record(), "series": asdict(result.series),
                 "cycle": result.cycle, "region": result.region, "restore_order": result.restore_order, "runs": details}
     if result.template_name:
         metadata["template"] = result.template_name
