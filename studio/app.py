@@ -251,6 +251,8 @@ class Studio(QMainWindow):
         self.active_stand = next(stand for stand in self.stands if stand.id == self.stand_id)
         self.manual, self.visa_backend = list(self.active_stand.addresses), self.active_stand.visa_backend
         self.last_directory = ""
+        self.lot_drift_alert = ""
+        self.drift_archive = None
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="RFE")
         self.plot_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="RFE-plot")
         self.plot_reader = PlotReader()
@@ -489,6 +491,10 @@ class Studio(QMainWindow):
         self.power_stop_button.clicked.connect(self.stop_power_outputs)
         controls_row.addWidget(self.power_stop_button)
         controls_row.addWidget(self.stop)
+        self.drift_notice = button("Дрейф партии…")
+        self.drift_notice.clicked.connect(lambda: self.open_lab_history(quality=True, folder=self.drift_archive))
+        self.drift_notice.hide()
+        controls_row.addWidget(self.drift_notice)
         self.footer_scroll = scroll(controls)
         self.footer_scroll.setObjectName("footerScroll")
         self.footer_scroll.setAccessibleName(tr(FOCUS_GROUPS[2]))
@@ -829,6 +835,7 @@ class Studio(QMainWindow):
         archive.addAction("Ссылки при переносе архива…").triggered.connect(self.open_archive_links)
         archive.addAction("История отчётов серий…").triggered.connect(self.open_series_report_history)
         archive.addAction("Сводка проверок по шаблонам…").triggered.connect(self.open_lab_history)
+        archive.addAction("Качество по партиям…").triggered.connect(lambda: self.open_lab_history(quality=True))
         for title, action in (("Создать резервную копию…", self.backup_archive),
                               ("Восстановить проект…", self.restore_archive),
                               ("Перенести архив…", self.relocate_recording),
@@ -2202,6 +2209,7 @@ class Studio(QMainWindow):
         self.pool.submit(execute)
 
     def set_enabled(self, enabled):
+        self.drift_notice.setEnabled(enabled)
         if self.run_event_dialog is not None:
             self.run_event_dialog.set_actions(enabled and self.demo, self.busy == "journal_replay")
         for control in (self.toggle, self.scan, self.addresses, self.stand_button, self.recipe_name, self.repeats, self.load_button,
@@ -2221,6 +2229,7 @@ class Studio(QMainWindow):
                                                           "archive_simulation_choices", "archive_simulation_fit",
                                                           "archive_recording_parts", "archive_recording_export",
                                                           "archive_index", "archive_layers", "archive_lab_batch", "archive_lab_history",
+                                                          "archive_lot_quality",
                                                           "archive_backup",
                                                           "archive_backup_scheduled", "archive_restore",
                                                           "archive_restore_project", "archive_relocate", "journal_replay"))
@@ -3081,12 +3090,13 @@ class Studio(QMainWindow):
         except (OSError, ValueError) as error:
             QMessageBox.warning(self, title, str(error))
 
-    def open_lab_history(self):
+    def open_lab_history(self, *, quality=False, folder=None):
         from .lab_history import load_check_history
+        from .lot_quality import lot_quality
 
         if self.busy:
             return
-        folder = self.output.text().strip()
+        folder = self.output.text().strip() if folder is None else folder
         external = tuple(self.external_runs.values())
 
         def progress(index, total):
@@ -3096,9 +3106,11 @@ class Studio(QMainWindow):
         def work():
             runs = discover_runs(folder) if folder else []
             known = {run.directory: run for run in (*external, *runs)}
-            return load_check_history(tuple(known.values()), lambda: pause(self.cancel), progress)
+            rows = load_check_history(tuple(known.values()), lambda: pause(self.cancel), progress)
+            return lot_quality(rows) if quality else rows
 
-        self.start_job("archive_lab_history", work, "Чтение проверок по шаблонам…")
+        self.start_job("archive_lot_quality" if quality else "archive_lab_history",
+                       work, "Чтение проверок по шаблонам…")
 
     def open_lab_template(self):
         from .lab_batch_dialog import BatchSelectionDialog
@@ -4025,6 +4037,7 @@ class Studio(QMainWindow):
         self.progress.setValue(0)
         self.log.clear()
         self.last_directory = ""
+        self.lot_drift_alert = ""
         self.run_foreign = self.active_queue_job is not None or resume is not None
         self.telemetry = telemetry = Telemetry(recipe.telemetry)
         self.service_monitor = services = ServiceMonitor(recipe.services)
@@ -4056,8 +4069,21 @@ class Studio(QMainWindow):
 
         def run():
             with self.run_events.subscribe(event_view.record, status_only=True):
-                return run_recipe(recipe, devices, backend, directory, self.cancel, display_event, stand,
-                                  self.await_operator, control, resume, services, run_events=self.run_events)
+                result = run_recipe(recipe, devices, backend, directory, self.cancel, display_event, stand,
+                                    self.await_operator, control, resume, services, run_events=self.run_events)
+            if recipe.sample and recipe.sample.lot and recipe.analysis_template and result[0] in {"completed", "out_of_limit"}:
+                from .lot_quality import alerts_for_run
+
+                try:
+                    alerts = alerts_for_run(result[2], lambda: pause(self.cancel))
+                except Cancelled:
+                    pass
+                except (OSError, ValueError, TypeError) as error:
+                    self.signals.event.emit("lot_quality_warning", str(error))
+                else:
+                    if alerts:
+                        self.signals.event.emit("lot_quality_alert", (recipe.sample.lot.code, alerts, output))
+            return result
 
         self.start_job("experiment", run, f"{recipe.name} · запуск…")
 
@@ -4091,6 +4117,20 @@ class Studio(QMainWindow):
         dialog.open()
 
     def on_event(self, event, data):
+        if event == "lot_quality_alert":
+            from .lot_quality import METRICS, SIGNALS
+
+            lot, alerts, self.drift_archive = data
+            self.lot_drift_alert = tr("Оповещение о дрейфе") + f" · {lot}"
+            self.drift_notice.setToolTip(self.lot_drift_alert)
+            self.drift_notice.show()
+            for metric, reasons in alerts:
+                details = " · ".join(tr(SIGNALS[reason]) for reason in reasons)
+                self.log.appendPlainText(f"{self.lot_drift_alert} · {tr(METRICS[metric])} · {details}")
+            return
+        if event == "lot_quality_warning":
+            self.log.appendPlainText(f"{tr('Не удалось проверить дрейф партии')} · {data}")
+            return
         if event == "analysis_check":
             labels = {"within_tolerance": "В допуске", "out_of_tolerance": "Вне допуска",
                       "unavailable": "Проверка недоступна", "skipped": "Проверка пропущена"}
@@ -4323,7 +4363,7 @@ class Studio(QMainWindow):
                         "out_of_limit": "Результат вне допуска",
                         "failed": "Эксперимент завершился с ошибкой"}
             self.log.appendPlainText(messages[state] + (f"\n{detail}" if detail else ""))
-            self.status.setText(messages[state])
+            self.status.setText(" · ".join(filter(None, (tr(messages[state]), self.lot_drift_alert))))
             if self.active_step is not None:
                 self.set_step_status(self.active_step, "Ошибка" if state == "failed" else "Остановлен")
             if state == "completed":
@@ -4397,12 +4437,16 @@ class Studio(QMainWindow):
                 dialog = BatchResultsDialog(batch, self, template=template, template_folder=self.lab_template_folder())
                 dialog.exec()
                 dialog.deleteLater()
-        elif job == "archive_lab_history":
+        elif job in {"archive_lab_history", "archive_lot_quality"}:
             if not self.closed_requested:
                 from .lab_history_dialog import CheckHistoryDialog
+                from .lot_quality_dialog import LotQualityDialog
 
+                dialog_type = LotQualityDialog if job == "archive_lot_quality" else CheckHistoryDialog
+                if job == "archive_lot_quality":
+                    self.drift_notice.hide()
                 self.status.setText("Сводка проверок готова")
-                dialog = CheckHistoryDialog(result, self)
+                dialog = dialog_type(result, self)
                 dialog.exec()
                 target = dialog.target_run
                 dialog.deleteLater()

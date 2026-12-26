@@ -28,6 +28,9 @@ class CheckHistoryRow:
     rmse_limit: float | None = None
     max_abs_limit: float | None = None
     detail: str = ""
+    lot: str = ""
+    stand_id: str = ""
+    stand_name: str = ""
 
     @property
     def template_caption(self):
@@ -58,12 +61,34 @@ def sample_pass_counts(rows):
     return tuple(counts)
 
 
-def run_start(run, report_path):
+def journal_header(directory):
     try:
-        with (run.directory / "journal.jsonl").open(encoding="utf-8-sig") as file:
-            started = json.loads(file.readline(MAX_REPORT_BYTES))["time"]
-        return datetime.fromisoformat(started).astimezone()
-    except (OSError, ValueError, KeyError, TypeError):
+        with (directory / "journal.jsonl").open(encoding="utf-8-sig") as file:
+            data = json.loads(file.readline(MAX_REPORT_BYTES))
+        if isinstance(data, dict) and data.get("event") == "start":
+            return data
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def quality_context(header):
+    sample = header.get("sample")
+    lot = sample.get("lot") if isinstance(sample, dict) else None
+    stand = header.get("stand")
+
+    def text(record, field):
+        value = record.get(field) if isinstance(record, dict) else None
+        return value.strip() if isinstance(value, str) else ""
+
+    return {"lot": text(lot, "code"), "stand_id": text(stand, "id"), "stand_name": text(stand, "name")}
+
+
+def run_start(run, report_path, header=None):
+    header = journal_header(run.directory) if header is None else header
+    try:
+        return datetime.fromisoformat(header["time"]).astimezone()
+    except (ValueError, KeyError, TypeError):
         try:
             return datetime.strptime(run.directory.name[:15], "%Y%m%d-%H%M%S").astimezone()
         except ValueError:
@@ -82,8 +107,10 @@ def load_check_history(runs, check_cancel=lambda: None, progress=lambda *_: None
         path = run.directory / ANALYSIS_CHECK_FILE
         if not path.is_file():
             continue
+        header = journal_header(run.directory)
+        context = quality_context(header)
         try:
-            started = run_start(run, path)
+            started = run_start(run, path, header)
         except (OSError, OverflowError):
             # The report may have been moved or removed during discovery.
             continue
@@ -106,9 +133,10 @@ def load_check_history(runs, check_cancel=lambda: None, progress=lambda *_: None
             if (any(value is not None and not valid_number(value) for value in (rmse_limit, max_abs_limit, rmse, max_abs))
                     or status in TOLERANCE_LABELS and (rmse is None or max_abs is None)):
                 raise ValueError("Некорректные метрики или допуски в отчёте проверки")
-            rows.append(CheckHistoryRow(run, started, status, name, digest, rmse, max_abs, rmse_limit, max_abs_limit, detail))
+            rows.append(CheckHistoryRow(run, started, status, name, digest, rmse, max_abs, rmse_limit, max_abs_limit,
+                                        detail, **context))
         except (OSError, ValueError, KeyError, TypeError, OverflowError) as error:
-            rows.append(CheckHistoryRow(run, started, "invalid_report", detail=tr(str(error))))
+            rows.append(CheckHistoryRow(run, started, "invalid_report", detail=tr(str(error)), **context))
     return tuple(sorted(rows, key=lambda row: (row.started, str(row.run.directory))))
 
 

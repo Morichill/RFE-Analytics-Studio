@@ -930,5 +930,22 @@
   "Некорректная карточка партии образца": "Invalid sample lot card",
   "Коды партий должны быть уникальными": "Lot codes must be unique",
   "Карточка партии изменилась. Откройте её заново.": "The lot card changed. Reopen it to edit.",
-  "Партия с таким кодом уже существует": "A lot with this code already exists"
+  "Партия с таким кодом уже существует": "A lot with this code already exists",
+  "Качество по партиям": "Quality by lot",
+  "Качество по партиям…": "Quality by lot…",
+  "Дрейф партии…": "Lot drift…",
+  "Оповещения": "Alerts",
+  "Метрика контрольной карты": "Control chart metric",
+  "Оповещение о дрейфе": "Drift alert",
+  "За контрольной границей": "Beyond a control limit",
+  "8 точек по одну сторону среднего": "8 points on the same side of the mean",
+  "Реальный": "Live",
+  "Карта доступна для указанной партии и версии шаблона": "A chart requires a lot and a template revision",
+  "В архиве нет проверок": "No checks in the archive",
+  "Контрольные границы: {0:.6g} и {2:.6g} · среднее: {1:.6g}": "Control limits: {0:.6g} and {2:.6g} · mean: {1:.6g}",
+  "Для контрольных границ нужно {0} проверок с метриками": "{0} checks with metrics are required for control limits",
+  "Не удалось проверить дрейф партии": "Could not check the lot for drift",
+  "Режим": "Mode",
+  "Стенд": "Bench",
+  "Метрика": "Metric"
 }
