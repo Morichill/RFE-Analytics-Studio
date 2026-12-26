@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 from .archive_backup import (BACKUP, POINTER, BackupPlan, create_backup, digest_tree, file_stamps, inspect_member,
                              require_space, restore_backup, restore_project, separate, snapshot)
 from .file_io import atomic_json, file_digest
+from .archive_links import absolute_path, resolve_archive_link
 from .report_redaction import anonymize_report
 from .resource_lock import resource_lease
 
@@ -104,7 +105,7 @@ def move_workspace(root):
 def read_pointer(root):
     data = json.loads((root / POINTER).read_text(encoding="utf-8-sig"))
     target = data.get("target", "")
-    if data.get("schema") not in (1, 2) or not isinstance(target, str) or not Path(target).is_absolute():
+    if data.get("schema") not in (1, 2) or not isinstance(target, str) or absolute_path(target) is None:
         raise ValueError("Некорректный указатель длительной записи")
     data["local_original"] = (move_workspace(root) / "original" / "recording.json").is_file()
     return data
@@ -132,7 +133,7 @@ def locate_recording(directory):
     if not (root / POINTER).is_file():
         return original if (original / "recording.json").is_file() else root
     pointer = read_pointer(root)
-    target = Path(pointer["target"])
+    target = Path(resolve_archive_link(root, pointer["target"]))
     manifest = target / "recording.json"
     if not manifest.is_file():
         if verified_local_original(original, pointer):

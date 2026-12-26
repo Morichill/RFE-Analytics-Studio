@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from .file_io import atomic_json, file_digest
+from .archive_links import resolve_archive_link
 from .lab_history import CheckHistoryRow, load_check_history, run_start
 from .lab_history_export import export_history_pdf, export_samples_xlsx
 from .localization import tr
@@ -85,7 +86,7 @@ def series_report_history(archive):
 
 def resolve_series_run(archive, stored):
     root = Path(archive).resolve()
-    value = Path(stored)
+    value = Path(resolve_archive_link(root, stored))
     path = (root / value).resolve()
     if not value.is_absolute() and not path.is_relative_to(root):
         raise ValueError("Путь прогона выходит за пределы архива")

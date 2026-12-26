@@ -6,6 +6,7 @@ from io import StringIO
 import json
 import os
 import re
+import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -20,6 +21,9 @@ from PySide6.QtCore import QDate, QSettings, Qt
 from PySide6.QtWidgets import QApplication
 
 from studio.app import Studio
+from studio.archive_link_dialog import ArchiveLinkDialog
+from studio.archive_links import REGISTRY, preview_archive_links, repair_archive_links
+from studio.run_repeat import linked_run
 from studio.cli import main as cli_main
 from studio.experiment import Recipe, Step, run_recipe
 from studio.file_io import file_digest
@@ -783,6 +787,60 @@ class AnalysisWorkbenchTests(unittest.TestCase):
                     app.open_series_report_history()
                     warn.assert_not_called()
                 wait_selected(first_run)
+                moved = root / "Moved archive"
+                shutil.copytree(project.archive, moved)
+                moved_report = moved / folder.relative_to(project.archive)
+                manifest_path = moved_report / "series.json"
+                moved_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+                for entry in moved_data["jobs"]:
+                    entry["result"] = str(project.archive / entry["result"])
+                manifest_path.write_text(json.dumps(moved_data), encoding="utf-8")
+                retained = file_digest(manifest_path)
+                moved_run = moved / first_run.relative_to(project.archive)
+                archive_recipe = moved_run / "recipe.json"
+                raw_recipe = json.loads(archive_recipe.read_text(encoding="utf-8"))
+                raw_recipe["repeat_of"] = str(passed_dir)
+                archive_recipe.write_text(json.dumps(raw_recipe), encoding="utf-8")
+                journal = moved_run / "journal.jsonl"
+                start, _, events = journal.read_text(encoding="utf-8").partition("\n")
+                journal.write_text(json.dumps({**json.loads(start), "repeat_of": str(passed_dir)}) + "\n" + events,
+                                   encoding="utf-8")
+                dialog = ArchiveLinkDialog(moved, app)
+                dialog.former.setText(str(project.archive))
+                dialog.preview()
+                self.assertTrue(dialog.apply_button.isEnabled())
+                self.assertFalse((moved / REGISTRY).exists())
+                dialog.apply()
+                self.assertEqual(file_digest(manifest_path), retained)
+                moved_reference = moved / passed_dir.relative_to(project.archive)
+                self.assertEqual(Path(Recipe.load(archive_recipe).repeat_of), moved_reference)
+                self.assertEqual(linked_run(moved_run), moved_reference)
+                relocated = read_series_report(moved_report, series_id)
+                with patch.object(app, "show_json") as verify:
+                    dialog.verify()
+                    summary = verify.call_args.args[1]
+                self.assertGreater(summary["verified_checksums"], 0)
+                self.assertTrue(any(row["file"] == "journal.jsonl" for row in summary["checksum_problems"]))
+                self.assertEqual(verify_series_report(moved, relocated)["outputs"]["trends.pdf"]["status"], "verified")
+                self.assertFalse(any(row.status == "proposed" for row in preview_archive_links(moved, str(project.archive))))
+                dialog.deleteLater()
+
+                foreign = root / "Foreign archive"
+                foreign.mkdir()
+                target = foreign / "series-reports" / series_id
+                target.mkdir(parents=True)
+                fake_run = foreign / "demo" / "shot"
+                fake_run.mkdir(parents=True)
+                (fake_run / "results.csv").write_text("data", encoding="utf-8")
+                foreign_manifest = {"jobs": [{"result": "C:/OLD ARCHIVE/demo/shot"}]}
+                file = target / "series.json"
+                file.write_text(json.dumps(foreign_manifest), encoding="utf-8")
+                preview = preview_archive_links(foreign, "c:/old archive")
+                self.assertEqual([row.status for row in preview], ["proposed"])
+                file.write_text(json.dumps({"jobs": []}), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "изменились"):
+                    repair_archive_links(foreign, "c:/old archive", preview)
+                self.assertFalse((foreign / REGISTRY).exists())
             finally:
                 app.close()
                 self.application.processEvents()

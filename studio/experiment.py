@@ -374,12 +374,16 @@ class Recipe:
 
     @classmethod
     def load(cls, path):
+        from .archive_links import resolve_archive_link
         from .projects import map_plan_paths, project_root_for, resolve_reference
         path = Path(path)
         data = json.loads(path.read_text(encoding="utf-8-sig"))
         if isinstance(data, dict):
             root = project_root_for(path)
             map_plan_paths(data, lambda value: resolve_reference(root, value))
+            for key in ("repeat_of", "analysis_template"):
+                if isinstance(data.get(key), str) and data[key]:
+                    data[key] = resolve_archive_link(path.parent, data[key])
             if isinstance(data.get("analysis_template"), str) and data["analysis_template"]:
                 data["analysis_template"] = str((path.parent / data["analysis_template"]).resolve())
         return cls.from_data(data)

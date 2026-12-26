@@ -67,9 +67,13 @@ def check_repeat(recipe, bound, stand):
 
 
 def linked_run(directory):
+    from .archive_links import resolve_archive_link
+
     value = start_record(directory).get("repeat_of")
     if not value:
         return None
+    if isinstance(value, str):
+        value = resolve_archive_link(directory, value)
     if not isinstance(value, str) or not (Path(value) / "results.csv").is_file():
         raise ValueError("Папка исходного прогона недоступна")
     return Path(value)

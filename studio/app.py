@@ -821,6 +821,7 @@ class Studio(QMainWindow):
         project.addAction("Локальные адаптеры…").triggered.connect(self.open_adapters)
         project.addAction("Отвязать сценарий от исходного прогона").triggered.connect(self.detach_repeat)
         archive = self.menuBar().addMenu("Архив")
+        archive.addAction("Ссылки при переносе архива…").triggered.connect(self.open_archive_links)
         archive.addAction("История отчётов серий…").triggered.connect(self.open_series_report_history)
         archive.addAction("Сводка проверок по шаблонам…").triggered.connect(self.open_lab_history)
         for title, action in (("Создать резервную копию…", self.backup_archive),
@@ -1257,6 +1258,14 @@ class Studio(QMainWindow):
 
     def current_archive(self):
         return Path(self.output.text().strip() or self.archive_path).resolve()
+
+    def open_archive_links(self):
+        from .archive_link_dialog import ArchiveLinkDialog
+
+        if not self.busy:
+            dialog = ArchiveLinkDialog(self.current_archive(), self)
+            dialog.exec()
+            dialog.deleteLater()
 
     def archive_copy_progress(self, done, total, name):
         self.signals.event.emit("archive_progress", f"{done} / {total} · {name}")
