@@ -27,6 +27,8 @@ Diagnostics → Archive compatibility checks project and archive formats against
 
 For externally stored recordings, Studio checks the format and the SHA‑256 digests of the manifest, recording parts and file tree. For a legacy pointer without a tree digest, Studio verifies the manifest and parts and reports a warning. The report shows the stored path, the path resolved using any repaired links, and unavailable files or folders. If a recording is damaged, incompatible or unavailable, the installer keeps the active version.
 
+To relink a recording, select it in the report, choose the folder containing its `recording.json` file, and select Verify and save path. Studio checks the saved digests, updates the path after successful verification, and checks the archive again for the same build. If the original drive is available again, select Run the check again.
+
 ## Connections
 
 The GW Instek LCR-76100 uses the COM port assigned by Windows. The tested OWON ODP3063 and Rigol DS1202Z-E use USBTMC with NI-VISA. Set USB Device to Computer on the Rigol. The S-100 needs a compatible CCD SDK and a calibration file for the specific spectrometer if the wavelength axis is used.

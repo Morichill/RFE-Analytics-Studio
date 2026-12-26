@@ -325,7 +325,8 @@ def check_update(source, location, project=None, *, archive=None):
               "update" if version_order(data["version"]) > version_order(old) else "older")
     return {"current": old, "available": data["version"], "change": change, "platform": data["platform"],
             "current_build_id": current.get("build_id"), "build_id": data["build_id"], "channel": data.get("channel"),
-            "project_schema": data["project_schema"], "packages": data.get("packages", {}),
+            "project_schema": data["project_schema"], "archive_formats": data.get("archive_formats", FORMATS),
+            "packages": data.get("packages", {}),
             "drivers": data.get("drivers", {}), "archives": archives}
 
 

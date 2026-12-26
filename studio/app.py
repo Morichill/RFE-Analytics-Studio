@@ -1033,8 +1033,8 @@ class Studio(QMainWindow):
             location = self.installed_location() or Path(os.environ["LOCALAPPDATA"]) / "Programs" / "RFE Analytics Studio"
             project = self.project.root if self.project else None
             archive = self.current_archive()
-            self.start_job("release_update_check", lambda: check_update(bundle, location, project, archive=archive),
-                           "Проверка локального обновления…")
+            self.start_archive_preflight("release_update_check",
+                                         lambda: check_update(bundle, location, project, archive=archive))
 
     def install_release(self):
         from .releases import install
@@ -1210,8 +1210,37 @@ class Studio(QMainWindow):
 
         project = self.project.root if self.project else None
         archive = self.current_archive()
-        self.start_job("archive_compatibility", lambda: check_archives(projects=(project,), roots=(archive,)),
-                       "Совместимость архива…")
+        self.start_archive_preflight("archive_compatibility",
+                                     lambda: check_archives(projects=(project,), roots=(archive,)))
+
+    def start_archive_preflight(self, job, check, report=None, selection=None):
+        from .archive_compatibility import FORMATS, repair_recording_path
+
+        def work():
+            if selection is None:
+                return check(), check, None
+            recording, folder = selection
+            try:
+                attempt = repair_recording_path(recording, folder, formats=report.get("archive_formats", FORMATS))
+            except (OSError, ValueError, RuntimeError) as error:
+                attempt = {"saved": False, "path": folder, "message": str(error)}
+            updated = check() if attempt["saved"] else report
+            return updated, check, attempt
+
+        message = ("Проверка нового пути…" if selection else
+                   "Проверка локального обновления…" if job == "release_update_check" else "Совместимость архива…")
+        self.start_job(job, work, message)
+
+    def show_archive_preflight(self, job, result, check, attempt):
+        if self.closed_requested:
+            return
+        from .archive_preflight_dialog import ArchivePreflightDialog
+
+        update = job == "release_update_check"
+        title = "Локальное обновление" if update else "Совместимость архива"
+        dialog = ArchivePreflightDialog(title, result, result["archives"] if update else result, self, attempt=attempt)
+        if dialog.exec() and not self.busy:
+            self.start_archive_preflight(job, check, result, dialog.selection)
 
     def toggle_exchange_trace(self, enabled):
         from . import services
@@ -4744,17 +4773,7 @@ class Studio(QMainWindow):
         elif job == "installation_diagnostics" and not self.closed_requested:
             self.show_json("Диагностика установки", result)
         elif job in {"archive_compatibility", "release_update_check"} and not self.closed_requested:
-            update = job == "release_update_check"
-            report = result["archives"] if update else result
-            title = "Локальное обновление" if update else "Совместимость архива"
-            count = len(report["unavailable_paths"])
-            if count:
-                notice = tr("Недоступных путей · {0}. Список приведён в отчёте.").format(count)
-            elif report["compatible"]:
-                notice = "Архив совместим с выбранной сборкой."
-            else:
-                notice = "Обновление заблокировано: архив несовместим с выбранной сборкой."
-            self.show_json(title, result, notice=notice)
+            QTimer.singleShot(0, lambda: self.show_archive_preflight(job, *result))
         elif job == "learning_example":
             self.status.setText(tr("Учебный прогон сохранён"))
             self.note_learning("run")

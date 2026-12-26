@@ -1,14 +1,17 @@
 import json
+import os
 from pathlib import Path
+import shutil
 from tempfile import TemporaryDirectory
 from threading import Event
+from time import monotonic
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from studio.archive_backup import BACKUP, load_backup
 from studio.archive_catalog import ArchiveCatalog
-from studio.archive_compatibility import check_archives
+from studio.archive_compatibility import FORMATS, check_archives, repair_recording_path
 from studio.archive_links import REGISTRY, link_key
 from studio.experiment import Recipe, Step, run_recipe
 from studio.file_io import atomic_json
@@ -122,6 +125,77 @@ class ArchiveLifecycleTests(unittest.TestCase):
         self.assertTrue(result["compatible"], result)
         self.assertEqual(result["external_recordings"][0]["verified"], ["manifest", "parts"])
         self.assertEqual(result["warnings"][0]["path"], str(relocated))
+
+    def test_update_report_relinks_only_a_verified_external_recording(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtCore import QSettings
+        from PySide6.QtWidgets import QApplication
+
+        from studio.app import Studio
+        from studio.archive_preflight_dialog import ArchivePreflightDialog
+        from studio.localized_widgets import QPlainTextEdit, QPushButton
+
+        recording = self.recording()
+        medium = self.root / "Old drive"
+        medium.mkdir()
+        old = move_recording(recording, medium, 0, "2099-12-31")
+        new = self.root.resolve() / "Новое расположение"
+        old.rename(new)
+        bad = shutil.copytree(new, new.with_name("Damaged copy"))
+        part = next(bad.glob("part-*.jsonl"))
+        part.write_bytes(part.read_bytes() + b"\n")
+        pointer = recording / "recording-location.json"
+        original = json.loads(pointer.read_bytes())
+
+        app = QApplication.instance() or QApplication([])
+        settings = QSettings(str(self.root / "settings.ini"), QSettings.Format.IniFormat)
+        with patch("studio.app.QSettings", return_value=settings):
+            window = Studio(demo=True, initial_scan=False, project=self.project, ui_language="ru")
+        checks, views = [], []
+
+        def preflight():
+            checks.append("candidate")
+            return {"available": "1.11.1", "archive_formats": FORMATS,
+                    "archives": check_archives(projects=(self.project.root,))}
+
+        def work_dialog(dialog):
+            view = json.loads(dialog.findChild(QPlainTextEdit).toPlainText())
+            views.append((view, json.loads(pointer.read_bytes())))
+            if len(views) == 1:
+                next(button for button in dialog.findChildren(QPushButton)
+                     if button.text() == "Повторить проверку").click()
+            elif len(views) in (2, 3):
+                dialog.path.setText(str(bad if len(views) == 2 else new))
+                next(button for button in dialog.findChildren(QPushButton)
+                     if button.text() == "Проверить и сохранить путь").click()
+            return dialog.result()
+
+        try:
+            with patch.object(ArchivePreflightDialog, "exec", new=work_dialog):
+                window.start_archive_preflight("release_update_check", preflight)
+                until = monotonic() + 20
+                while len(views) < 4 and monotonic() < until:
+                    app.processEvents()
+            self.assertEqual(len(views), 4, views)
+            self.assertEqual(checks, ["candidate"] * 3)
+            initial = views[0][0]["archives"]
+            self.assertEqual(initial["unavailable_paths"], [str(old)])
+            failed = views[2][0]["path_check"]
+            self.assertFalse(failed["saved"])
+            self.assertEqual(failed["issues"][0]["path"], str(part))
+            self.assertEqual(views[2][1], original)
+            final = views[3][0]
+            self.assertTrue(final["path_check"]["saved"])
+            self.assertEqual(final["report"]["available"], "1.11.1")
+            self.assertTrue(final["report"]["archives"]["compatible"])
+            self.assertEqual(final["report"]["archives"]["unavailable_paths"], [])
+            self.assertEqual(json.loads(pointer.read_bytes()), {**original, "target": str(new)})
+            self.assertEqual(locate_recording(recording), new)
+            with self.assertRaisesRegex(ValueError, "Указатель записи изменился"):
+                repair_recording_path(initial["external_recordings"][0], new)
+        finally:
+            window.close()
+            app.processEvents()
 
     def test_project_backup_restores_index_and_preserves_conflicting_archive(self):
         source = self.run_archive()

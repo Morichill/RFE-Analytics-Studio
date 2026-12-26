@@ -10,6 +10,7 @@ from stat import S_ISDIR, S_ISREG
 
 from .archive_files import POINTER, RECORDING_MANIFEST, safe_path, snapshot, tree_digest
 from .archive_links import REGISTRY, absolute_path, resolve_archive_link
+from .file_io import atomic_json
 from .project_format import MANIFEST, SUPPORTED_SCHEMAS
 
 
@@ -127,9 +128,9 @@ def verify_recording_files(folder, expected, manifest_hash, tree_hash, report, p
         report["verified"].append("tree")
 
 
-def external_recording(pointer, formats):
+def external_recording(pointer, formats, *, replacement=None):
     report = {"pointer": str(pointer), "stored_path": None, "resolved_path": None,
-              "status": "invalid", "verified": [], "parts_checked": 0, "issues": []}
+              "pointer_sha256": None, "status": "invalid", "verified": [], "parts_checked": 0, "issues": []}
 
     def problem(path, error, *, unavailable=False):
         report["issues"].append({"path": str(path), "message": str(error),
@@ -140,7 +141,11 @@ def external_recording(pointer, formats):
 
     path = pointer
     try:
-        link = document(pointer)
+        raw = pointer.read_bytes()
+        report["pointer_sha256"] = sha256(raw).hexdigest()
+        link = json.loads(raw.decode("utf-8-sig"))
+        if not isinstance(link, dict):
+            raise ValueError("Некорректный указатель длительной записи")
         require_version(link.get("schema"), formats[POINTER])
         target = link.get("target")
         if not isinstance(target, str) or absolute_path(target) is None:
@@ -148,7 +153,13 @@ def external_recording(pointer, formats):
         report["stored_path"] = target
         manifest_hash = expected_digest(link, "manifest_sha256")
         tree_hash = expected_digest(link, "tree_sha256") if link["schema"] >= 2 or "tree_sha256" in link else None
-        target = resolve_archive_link(pointer.parent, target)
+        if replacement is not None:
+            target = str(replacement)
+            resolved = Path(resolve_archive_link(pointer.parent, target))
+            if resolved != replacement:
+                raise ValueError(f"Для выбранного пути действует другая ссылка · {resolved}")
+        else:
+            target = resolve_archive_link(pointer.parent, target)
         report["resolved_path"] = target
         path = folder = Path(target)
         if not folder.is_absolute():
@@ -178,6 +189,36 @@ def external_recording(pointer, formats):
         if not report["issues"]:
             report["status"] = "verified"
     return report
+
+
+def repair_recording_path(recording, folder, *, formats=FORMATS):
+    """Verify a replacement against the saved pointer, then change only its target."""
+    from .lifecycle import locked
+
+    validate_capabilities(formats)
+    if recording["status"] != "unavailable" or not recording["stored_path"] or not recording["pointer_sha256"]:
+        raise ValueError("Выберите недоступную длительную запись из отчёта")
+    pointer = Path(recording["pointer"])
+    folder = Path(folder)
+    if pointer.name != POINTER or not pointer.is_absolute() or not folder.is_absolute():
+        raise ValueError("Укажите абсолютный путь к папке длительной записи")
+    folder = folder.resolve()
+    fingerprint = recording["pointer_sha256"]
+    stale = "Указатель записи изменился. Повторите проверку архива."
+    with locked(pointer.parent, "Исправление пути длительной записи"):
+        if pointer.is_symlink() or sha256(pointer.read_bytes()).hexdigest() != fingerprint:
+            raise ValueError(stale)
+        candidate = external_recording(pointer, formats, replacement=folder)
+        if candidate["pointer_sha256"] != fingerprint:
+            raise ValueError(stale)
+        if candidate["status"] != "verified":
+            return {**candidate, "saved": False}
+        raw = pointer.read_bytes()
+        if sha256(raw).hexdigest() != fingerprint:
+            raise ValueError(stale)
+        pointer_data = json.loads(raw.decode("utf-8-sig"))
+        atomic_json(pointer, {**pointer_data, "target": str(folder)})
+    return {**candidate, "saved": True}
 
 
 def archive_members(root):
