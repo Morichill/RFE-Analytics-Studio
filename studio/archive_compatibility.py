@@ -1,11 +1,15 @@
-"""Read-only format preflight shared by the Windows and Linux installers."""
+"""Read-only archive preflight shared by the Windows and Linux installers."""
 
 import argparse
 import csv
+from hashlib import sha256
 import json
 from pathlib import Path, PureWindowsPath
+import re
+from stat import S_ISDIR, S_ISREG
 
-from .archive_links import REGISTRY
+from .archive_files import POINTER, RECORDING_MANIFEST, safe_path, snapshot, tree_digest
+from .archive_links import REGISTRY, absolute_path, resolve_archive_link
 from .project_format import MANIFEST, SUPPORTED_SCHEMAS
 
 
@@ -17,16 +21,17 @@ FORMATS = {
     "recipe.json": (1, 2),
     "manifest.json": (1,),
     "journal.jsonl": (0, 1),
-    "recording.json": (1,),
-    "recording-location.json": (1, 2),
+    RECORDING_MANIFEST: (1,),
+    POINTER: (1, 2),
     "series.json": (1, 2),
     REGISTRY: (1,),
 }
 VERSION_FIELDS = {
     "recipe.json": "version",
     "manifest.json": "schema_version",
-    "recording.json": "version",
+    RECORDING_MANIFEST: "version",
 }
+SHA256 = re.compile(r"[0-9a-fA-F]{64}")
 
 
 def document(path):
@@ -59,9 +64,125 @@ def file_version(path):
     return document(path).get(VERSION_FIELDS.get(name, "schema"))
 
 
+def require_version(version, supported):
+    if type(version) is not int or version not in supported:
+        raise ValueError(f"Формат {version if version is not None else 'не распознан'} · "
+                         f"поддерживаются версии {', '.join(map(str, supported))}")
+
+
+def expected_digest(data, key):
+    value = data.get(key)
+    if not isinstance(value, str) or not SHA256.fullmatch(value):
+        raise ValueError(f"Некорректная контрольная сумма SHA-256 · {key}")
+    return value.lower()
+
+
+def recording_parts(folder, manifest):
+    parts = manifest.get("parts")
+    if manifest.get("status") != "completed" or manifest.get("active_part") or not isinstance(parts, list):
+        raise ValueError("Длительная запись не завершена или список частей повреждён")
+    expected, names = {}, set()
+    previous = 0
+    for part in parts:
+        if not isinstance(part, dict):
+            raise ValueError("Некорректное описание части длительной записи")
+        name, first, last, size = (part.get(key) for key in ("file", "first", "last", "size"))
+        if (not isinstance(name, str) or "/" in name or name.casefold() in names
+                or type(first) is not int or type(last) is not int or not previous < first <= last
+                or type(size) is not int or size < 0):
+            raise ValueError("Некорректное описание части длительной записи")
+        part_path = safe_path(folder, name)
+        expected[part_path] = {"bytes": size, "sha256": expected_digest(part, "sha256")}
+        names.add(name.casefold())
+        previous = last
+    return expected
+
+
+def verify_recording_files(folder, expected, manifest_hash, tree_hash, report, problem):
+    for part_path in expected:
+        try:
+            if not S_ISREG(part_path.stat().st_mode):
+                raise FileNotFoundError("Часть длительной записи не является обычным файлом")
+        except OSError as error:
+            problem(part_path, error, unavailable=True)
+    if report["issues"]:
+        return
+    files = snapshot(folder)
+    if files.get(RECORDING_MANIFEST, {}).get("sha256") != manifest_hash:
+        problem(folder / RECORDING_MANIFEST, "Манифест длительной записи изменился во время проверки")
+    for part_path, metadata in expected.items():
+        actual = files.get(part_path.name)
+        if actual is None:
+            problem(part_path, "Часть длительной записи недоступна", unavailable=True)
+        elif actual != metadata:
+            problem(part_path, "Размер или контрольная сумма SHA-256 части не совпадают")
+        else:
+            report["parts_checked"] += 1
+    if report["issues"]:
+        return
+    report["verified"].append("parts")
+    if tree_hash is not None:
+        if tree_digest(files) != tree_hash:
+            raise ValueError("Контрольная сумма SHA-256 дерева длительной записи не совпадает")
+        report["verified"].append("tree")
+
+
+def external_recording(pointer, formats):
+    report = {"pointer": str(pointer), "stored_path": None, "resolved_path": None,
+              "status": "invalid", "verified": [], "parts_checked": 0, "issues": []}
+
+    def problem(path, error, *, unavailable=False):
+        report["issues"].append({"path": str(path), "message": str(error),
+                                 "code": "unavailable" if unavailable else "invalid_recording",
+                                 "pointer": str(pointer)})
+        if unavailable:
+            report["status"] = "unavailable"
+
+    path = pointer
+    try:
+        link = document(pointer)
+        require_version(link.get("schema"), formats[POINTER])
+        target = link.get("target")
+        if not isinstance(target, str) or absolute_path(target) is None:
+            raise ValueError("Указатель должен содержать абсолютный путь длительной записи")
+        report["stored_path"] = target
+        manifest_hash = expected_digest(link, "manifest_sha256")
+        tree_hash = expected_digest(link, "tree_sha256") if link["schema"] >= 2 or "tree_sha256" in link else None
+        target = resolve_archive_link(pointer.parent, target)
+        report["resolved_path"] = target
+        path = folder = Path(target)
+        if not folder.is_absolute():
+            raise FileNotFoundError("Формат пути недоступен в текущей операционной системе")
+        if not S_ISDIR(folder.stat().st_mode):
+            raise NotADirectoryError("Путь длительной записи не является каталогом")
+        path = folder / RECORDING_MANIFEST
+        safe_path(folder, RECORDING_MANIFEST)
+        if not S_ISREG(path.stat().st_mode):
+            raise FileNotFoundError("Манифест длительной записи не является обычным файлом")
+        original = path.read_bytes()
+        manifest = json.loads(original.decode("utf-8-sig"))
+        if not isinstance(manifest, dict):
+            raise ValueError("Некорректный манифест длительной записи")
+        require_version(manifest.get("version"), formats[RECORDING_MANIFEST])
+        if sha256(original).hexdigest() != manifest_hash:
+            raise ValueError("Контрольная сумма SHA-256 манифеста длительной записи не совпадает")
+        report["verified"].append("manifest")
+        expected = recording_parts(folder, manifest)
+        path = folder
+        verify_recording_files(folder, expected, manifest_hash, tree_hash, report, problem)
+    except OSError as error:
+        problem(error.filename or path, error, unavailable=True)
+    except (ValueError, RuntimeError) as error:
+        problem(path, error)
+    else:
+        if not report["issues"]:
+            report["status"] = "verified"
+    return report
+
+
 def archive_members(root):
     names = ("results.csv", "recipe.json", "manifest.json", "journal.jsonl",
-             "recording.json", "recording-location.json")
+             RECORDING_MANIFEST, POINTER)
     yield root / REGISTRY
     for parent in (root, root / "demo"):
         if not parent.is_dir() or not parent.resolve().is_relative_to(root):
@@ -78,9 +199,9 @@ def archive_members(root):
 
 
 def check_archives(*, projects=(), roots=(), formats=FORMATS, project_versions=SUPPORTED_SCHEMAS):
-    """Inspect local archive headers and manifests without opening large payloads."""
+    """Inspect local formats and stream the files of externally stored recordings."""
     validate_capabilities(formats)
-    scanned, issues, archives, warnings = {}, [], set(), []
+    scanned, issues, archives, warnings, recordings = {}, [], set(), [], []
 
     def problem(path, error):
         issues.append({"path": str(path), "message": str(error)})
@@ -117,20 +238,26 @@ def check_archives(*, projects=(), roots=(), formats=FORMATS, project_versions=S
                         continue
                     if not path.resolve().is_relative_to(root):
                         raise ValueError("Файл находится за пределами архива")
-                    supported = formats[path.name]
-                    version = file_version(path)
-                    if type(version) is not int or version not in supported:
-                        raise ValueError(f"Формат {version if version is not None else 'не распознан'} · "
-                                         f"поддерживаются версии {', '.join(map(str, supported))}")
+                    if path.name == POINTER:
+                        recording = external_recording(path, formats)
+                        recordings.append(recording)
+                        issues.extend(recording["issues"])
+                        if recording["status"] != "verified":
+                            continue
+                        if "tree" not in recording["verified"]:
+                            warnings.append({"path": recording["resolved_path"],
+                                             "message": "Старый указатель не содержит контрольную сумму дерева записи"})
+                    else:
+                        require_version(file_version(path), formats[path.name])
                     scanned[path.name] = scanned.get(path.name, 0) + 1
-                    if path.name == "recording-location.json" and not (path.parent / "recording.json").is_file():
-                        warnings.append({"path": str(path), "message": "Содержимое внешней записи не проверялось"})
                 except (OSError, ValueError, csv.Error, RuntimeError) as error:
                     problem(path, error)
         except (OSError, ValueError, RuntimeError) as error:
             problem(root, error)
+    unavailable = sorted({row["path"] for row in issues if row.get("code") == "unavailable"})
     return {"compatible": not issues, "archives": [str(path) for path in sorted(archives)],
-            "checked": scanned, "issues": issues, "warnings": warnings}
+            "checked": scanned, "unavailable_paths": unavailable,
+            "external_recordings": recordings, "issues": issues, "warnings": warnings}
 
 
 def data_archive_sources(data):

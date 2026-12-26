@@ -36,15 +36,17 @@ jobs:
           fixture="$RUNNER_TEMP/archive fixture"
           future="$fixture/runs/future"
           mkdir -p "$future"
-          printf '{"schema_version":999}\n' > "$future/manifest.json"
+          missing="$RUNNER_TEMP/detached recording"
+          printf '{"schema":1,"target":"%s","manifest_sha256":"%064d"}\n' "$missing" 0 > "$future/recording-location.json"
           set +e
           installer="$PWD/packaging/install-linux.sh"
-          (cd "$RUNNER_TEMP" && STUDIO_DATA="archive fixture" RFE_DESKTOP_SHORTCUT=0 PYTHON=python bash "$installer")
+          (cd "$RUNNER_TEMP" && STUDIO_DATA="archive fixture" RFE_DESKTOP_SHORTCUT=0 PYTHON=python bash "$installer") > "$RUNNER_TEMP/preflight.json"
           status=$?
           set -e
           test "$status" -eq 2
           test ! -e "$XDG_DATA_HOME/applications/rfe-analytics-studio.desktop"
-          test "$(cat "$future/manifest.json")" = '{"schema_version":999}'
+          python -c 'import json, sys; report = json.load(open(sys.argv[1])); assert report["unavailable_paths"] == [sys.argv[2]], report' "$RUNNER_TEMP/preflight.json" "$missing"
+          test -f "$future/recording-location.json"
           RFE_DESKTOP_SHORTCUT=0 PYTHON=python bash packaging/install-linux.sh
           app=$(find "$XDG_DATA_HOME/rfe-analytics-studio" -maxdepth 1 -name 'app-*' -type d)
           "$app/.venv/bin/python" "$app/Run Studio.pyw" validate "$app/examples/demo-1000.json" --demo

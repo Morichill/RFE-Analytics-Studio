@@ -1085,6 +1085,7 @@
   "Диагностика установки…": "Installation diagnostics…",
   "Совместимость архива": "Archive compatibility",
   "Совместимость архива…": "Archive compatibility…",
+  "Недоступных путей · {0}. Список приведён в отчёте.": "Unavailable paths · {0}. See the list in the report.",
   "Архив совместим с выбранной сборкой.": "The archive is compatible with the selected build.",
   "Обновление заблокировано: архив несовместим с выбранной сборкой.": "Update blocked because the archive is incompatible with the selected build.",
   "Учебные примеры": "Learning examples",

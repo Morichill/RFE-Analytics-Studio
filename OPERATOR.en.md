@@ -23,7 +23,9 @@ In demo mode, choose Help → Learning examples. Select the electrical bench, tw
 
 Diagnostics → Installation diagnostics checks the runtime architecture, program files, dependencies, write access to project and archive directories, and a short simulator run. From a Windows command prompt use `"Start Installed.cmd" diagnose-install`. On Linux run `.venv/bin/python -m studio diagnose-install` from the installed application directory.
 
-Diagnostics → Archive compatibility checks project and local archive formats against the current build. On Windows, Release → Check for updates uses the selected offline bundle. The installers check archive formats before switching versions. For a separate Linux project, pass `RFE_PROJECT="/path/to/project"` to the installer or run `python -m studio check-archive-update --project "/path/to/project"` from the new build. The check reads headers and manifests and flags links to externally stored recordings.
+Diagnostics → Archive compatibility checks project and archive formats against the current build. On Windows, Release → Check for updates uses the selected offline bundle. For a separate Linux project, pass `RFE_PROJECT="/path/to/project"` to the installer or run `python -m studio check-archive-update --project "/path/to/project"` from the new build.
+
+For externally stored recordings, Studio checks the format and the SHA‑256 digests of the manifest, recording parts and file tree. For a legacy pointer without a tree digest, Studio verifies the manifest and parts and reports a warning. The report shows the stored path, the path resolved using any repaired links, and unavailable files or folders. If a recording is damaged, incompatible or unavailable, the installer keeps the active version.
 
 ## Connections
 

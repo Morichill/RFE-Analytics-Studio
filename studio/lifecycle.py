@@ -6,8 +6,9 @@ from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
 
-from .archive_backup import (BACKUP, POINTER, BackupPlan, create_backup, digest_tree, file_stamps, inspect_member,
-                             require_space, restore_backup, restore_project, separate, snapshot)
+from .archive_backup import (BACKUP, BackupPlan, create_backup, digest_tree, inspect_member, require_space,
+                             restore_backup, restore_project, separate)
+from .archive_files import POINTER, file_stamps, snapshot, tree_digest
 from .file_io import atomic_json, file_digest
 from .archive_links import absolute_path, resolve_archive_link
 from .report_redaction import anonymize_report
@@ -109,10 +110,6 @@ def read_pointer(root):
         raise ValueError("Некорректный указатель длительной записи")
     data["local_original"] = (move_workspace(root) / "original" / "recording.json").is_file()
     return data
-
-
-def tree_digest(files):
-    return sha256(json.dumps(files, sort_keys=True).encode("utf-8")).hexdigest()
 
 
 def verified_local_original(original, pointer):

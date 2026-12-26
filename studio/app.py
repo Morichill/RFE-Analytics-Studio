@@ -4743,8 +4743,18 @@ class Studio(QMainWindow):
             self.show_json("Проверенная сборка", result)
         elif job == "installation_diagnostics" and not self.closed_requested:
             self.show_json("Диагностика установки", result)
-        elif job == "archive_compatibility" and not self.closed_requested:
-            self.show_json("Совместимость архива", result)
+        elif job in {"archive_compatibility", "release_update_check"} and not self.closed_requested:
+            update = job == "release_update_check"
+            report = result["archives"] if update else result
+            title = "Локальное обновление" if update else "Совместимость архива"
+            count = len(report["unavailable_paths"])
+            if count:
+                notice = tr("Недоступных путей · {0}. Список приведён в отчёте.").format(count)
+            elif report["compatible"]:
+                notice = "Архив совместим с выбранной сборкой."
+            else:
+                notice = "Обновление заблокировано: архив несовместим с выбранной сборкой."
+            self.show_json(title, result, notice=notice)
         elif job == "learning_example":
             self.status.setText(tr("Учебный прогон сохранён"))
             self.note_learning("run")
@@ -4765,11 +4775,6 @@ class Studio(QMainWindow):
                     atomic_json(Path(target), result)
                 except (OSError, ValueError) as error:
                     QMessageBox.warning(self, "Пробный перенос", str(error))
-        elif job == "release_update_check":
-            if not self.closed_requested:
-                self.show_json("Локальное обновление", result,
-                               notice=("Архив совместим с выбранной сборкой." if result["archives"]["compatible"]
-                                       else "Обновление заблокировано: архив несовместим с выбранной сборкой."))
         elif job in {"release_install", "release_rollback"}:
             self.status.setText(f"{tr('Активная версия изменена. Перезапустите Studio.')} · {result}")
         else:

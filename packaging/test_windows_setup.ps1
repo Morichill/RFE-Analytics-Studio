@@ -105,14 +105,23 @@ atomic_json(manifest, data)
 
     $archivedRun = Join-Path $data 'runs\future'
     New-Item -ItemType Directory -Path $archivedRun -Force | Out-Null
-    $archivedManifest = Join-Path $archivedRun 'manifest.json'
-    '{"schema_version":999}' | Set-Content -Encoding utf8 -LiteralPath $archivedManifest
+    $archivedPointer = Join-Path $archivedRun 'recording-location.json'
+    $external = Join-Path $work 'Detached recording'
+    $link = ConvertTo-Json -Compress -InputObject @{schema=1; target=$external; manifest_sha256=('0' * 64)}
+    Set-Content -Encoding utf8 -LiteralPath $archivedPointer -Value $link
+    $preflight = & $runtime -B -m studio.releases check-update $Bundle $Location
+    Assert-NativeExit 'Report unavailable external recording' 2
+    $unavailable = ($preflight | Out-String | ConvertFrom-Json).result.archives.unavailable_paths
+    if ($unavailable.Count -ne 1 -or $unavailable[0] -ne $external) {
+        throw 'Preflight did not report the unavailable external recording path'
+    }
     & $runtime -B -m studio.releases rollback $Location
-    Assert-NativeExit 'Reject rollback with incompatible archived run' 2
-    if ((Get-Content -Raw -LiteralPath $pointer | ConvertFrom-Json).version -ne $version) {
+    Assert-NativeExit 'Reject rollback with unavailable external recording' 2
+    if ((Get-Content -Raw -LiteralPath $pointer | ConvertFrom-Json).version -ne $version -or
+            (Get-Content -Raw -LiteralPath $archivedPointer).Trim() -ne $link) {
         throw 'Incompatible archive changed the active version'
     }
-    Remove-Item -LiteralPath $archivedManifest
+    Remove-Item -LiteralPath $archivedPointer
 
     $future = Join-Path $data 'studio-project.json'
     '{"version": 999}' | Set-Content -Encoding utf8 -LiteralPath $future

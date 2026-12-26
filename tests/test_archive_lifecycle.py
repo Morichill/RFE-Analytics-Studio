@@ -8,6 +8,8 @@ from unittest.mock import patch
 
 from studio.archive_backup import BACKUP, load_backup
 from studio.archive_catalog import ArchiveCatalog
+from studio.archive_compatibility import check_archives
+from studio.archive_links import REGISTRY, link_key
 from studio.experiment import Recipe, Step, run_recipe
 from studio.file_io import atomic_json
 from studio.lifecycle import (BackupPlan, Retention, create_backup, locate_recording, move_recording, read_pointer,
@@ -44,6 +46,82 @@ class ArchiveLifecycleTests(unittest.TestCase):
                                           Stand("source", "Стенд"))
         self.assertEqual(state, "completed")
         return location
+
+    def test_update_preflight_verifies_external_recording_and_reports_unavailable_files(self):
+        recording = self.recording()
+        medium = self.root / "Внешнее хранилище"
+        medium.mkdir()
+        target = move_recording(recording, medium, 0, "2099-12-31")
+        pointer_path = recording / "recording-location.json"
+        pointer_bytes = pointer_path.read_bytes()
+
+        def preflight():
+            return check_archives(projects=(self.project.root,))
+
+        result = preflight()
+        self.assertTrue(result["compatible"], result)
+        [verified] = result["external_recordings"]
+        self.assertEqual(verified["verified"], ["manifest", "parts", "tree"])
+        self.assertEqual(verified["resolved_path"], str(target))
+        parts = sorted(target.glob("part-*.jsonl"))
+        self.assertEqual(verified["parts_checked"], len(parts))
+
+        manifest_path = target / "recording.json"
+        manifest_bytes = manifest_path.read_bytes()
+        atomic_json(manifest_path, {**json.loads(manifest_bytes), "version": 999})
+        result = preflight()
+        self.assertFalse(result["compatible"])
+        self.assertIn("999", result["issues"][0]["message"])
+        manifest_path.write_bytes(manifest_bytes + b"\n")
+        self.assertIn("SHA-256", preflight()["issues"][0]["message"])
+        manifest_path.write_bytes(manifest_bytes)
+
+        part = parts[0]
+        payload = part.read_bytes()
+        part.write_bytes(bytes((payload[0] ^ 1,)) + payload[1:])
+        result = preflight()
+        self.assertFalse(result["compatible"])
+        self.assertEqual(result["issues"][0]["path"], str(part))
+        self.assertIn("SHA-256", result["issues"][0]["message"])
+        part.write_bytes(payload)
+
+        extra = target / "unexpected.json"
+        atomic_json(extra, {"changed": True})
+        result = preflight()
+        self.assertFalse(result["compatible"])
+        self.assertIn("дерева", result["issues"][0]["message"])
+        extra.unlink()
+
+        part.unlink()
+        result = preflight()
+        self.assertFalse(result["compatible"])
+        self.assertEqual(result["unavailable_paths"], [str(part)])
+        self.assertEqual(result["external_recordings"][0]["status"], "unavailable")
+        part.write_bytes(payload)
+
+        relocated = self.project.archive / "cold-storage" / recording.name
+        relocated.parent.mkdir()
+        target.rename(relocated)
+        result = preflight()
+        self.assertFalse(result["compatible"])
+        self.assertEqual(result["unavailable_paths"], [str(target)])
+        atomic_json(self.project.archive / REGISTRY, {"schema": 1, "links": {
+            link_key(str(target)): relocated.relative_to(self.project.archive).as_posix()
+        }})
+        result = preflight()
+        self.assertTrue(result["compatible"], result)
+        self.assertEqual(result["unavailable_paths"], [])
+        self.assertEqual(result["external_recordings"][0]["resolved_path"], str(relocated))
+        self.assertEqual(pointer_path.read_bytes(), pointer_bytes)
+
+        legacy = json.loads(pointer_bytes)
+        legacy["schema"] = 1
+        legacy.pop("tree_sha256")
+        atomic_json(pointer_path, legacy)
+        result = preflight()
+        self.assertTrue(result["compatible"], result)
+        self.assertEqual(result["external_recordings"][0]["verified"], ["manifest", "parts"])
+        self.assertEqual(result["warnings"][0]["path"], str(relocated))
 
     def test_project_backup_restores_index_and_preserves_conflicting_archive(self):
         source = self.run_archive()
