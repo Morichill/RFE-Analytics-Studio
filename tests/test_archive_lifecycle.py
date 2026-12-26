@@ -204,7 +204,7 @@ class ArchiveLifecycleTests(unittest.TestCase):
 
         from studio.app import Studio
         from studio.archive_preflight_dialog import ArchivePreflightDialog
-        from studio.localized_widgets import QFileDialog, QPlainTextEdit, QPushButton, QTableWidget
+        from studio.localized_widgets import QComboBox, QFileDialog, QPlainTextEdit, QPushButton, QTableWidget
 
         base = self.root.resolve()
         medium = base / "Old drive"
@@ -246,13 +246,30 @@ class ArchiveLifecycleTests(unittest.TestCase):
                 save = next(button for button in dialog.findChildren(QPushButton)
                             if button.text() == "Проверить и сохранить выбранные пути")
                 self.assertFalse(save.isEnabled())
-                for name, target in (("unique", targets["unique"]), ("ambiguous", duplicate)):
-                    original = json.loads(originals[name])["target"]
-                    row = next(i for i in range(table.rowCount()) if table.item(i, 0).text() == original)
-                    combo = table.cellWidget(row, 2)
-                    choice = combo.findData(str(target))
-                    self.assertGreater(choice, 0)
-                    combo.setCurrentIndex(choice)
+                indices = {table.item(i, 0).text(): i for i in range(table.rowCount())}
+                rows = {name: indices[json.loads(raw)["target"]] for name, raw in originals.items()}
+                status_filter = next(box for box in dialog.findChildren(QComboBox)
+                                     if box.accessibleName() == "Фильтр по статусу")
+                bulk = next(button for button in dialog.findChildren(QPushButton)
+                            if button.text() == "Выбрать все однозначные совпадения")
+                for status, visible in (("ambiguous", {"ambiguous"}), ("not_found", {"missing"}),
+                                        ("unverified", {"damaged"}), ("verified", {"unique", "skip"})):
+                    status_filter.setCurrentIndex(status_filter.findData(status))
+                    self.assertEqual({name for name, i in rows.items() if not table.isRowHidden(i)}, visible)
+                status_filter.setCurrentIndex(status_filter.findData("ambiguous"))
+                bulk.click()
+                ambiguous = table.cellWidget(rows["ambiguous"], 2)
+                self.assertIsNone(ambiguous.currentData())
+                self.assertEqual(dialog.batch_choices, {
+                    str(recordings[name] / "recording-location.json"): str(targets[name])
+                    for name in ("unique", "skip")
+                })
+                ambiguous.setCurrentIndex(ambiguous.findData(str(duplicate)))
+                bulk.click()
+                status_filter.setCurrentIndex(0)
+                self.assertFalse(any(table.isRowHidden(i) for i in rows.values()))
+                self.assertEqual(ambiguous.currentData(), str(duplicate))
+                table.cellWidget(rows["skip"], 2).setCurrentIndex(0)
                 part = next(targets["unique"].glob("part-*.jsonl"))
                 part.write_bytes(part.read_bytes() + b"\n")
                 save.click()

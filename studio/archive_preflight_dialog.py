@@ -96,7 +96,20 @@ class ArchivePreflightDialog(QDialog):
         layout.addLayout(actions)
 
     def add_batch_preview(self, layout, preview):
-        table = QTableWidget(len(preview["recordings"]), 3)
+        rows = preview["recordings"]
+        filters = QHBoxLayout()
+        status_filter = QComboBox()
+        status_filter.setAccessibleName("Фильтр по статусу")
+        status_filter.addItem("Все статусы")
+        for status, label in SEARCH_STATUS.items():
+            status_filter.addItem(label, status)
+        filters.addWidget(status_filter)
+        select_unique = QPushButton("Выбрать все однозначные совпадения")
+        select_unique.setToolTip("Выбирает единственные проверенные копии во всём предпросмотре")
+        filters.addWidget(select_unique)
+        layout.addLayout(filters)
+
+        table = QTableWidget(len(rows), 3)
         table.setHorizontalHeaderLabels(("Недоступная запись", "Статус", "Копия для сохранения"))
         table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         table.horizontalHeader().setStretchLastSection(True)
@@ -107,7 +120,8 @@ class ArchivePreflightDialog(QDialog):
         save.setEnabled(False)
         save.clicked.connect(self.save_batch)
         layout.addWidget(save)
-        for index, row in enumerate(preview["recordings"]):
+        unique_choices = []
+        for index, row in enumerate(rows):
             original = QTableWidgetItem(row["stored_path"])
             original.setToolTip(row["pointer"])
             table.setItem(index, 0, original)
@@ -124,6 +138,21 @@ class ArchivePreflightDialog(QDialog):
             choices.currentIndexChanged.connect(
                 lambda _, pointer=row["pointer"], box=choices: self.choose_copy(pointer, box.currentData(), save))
             table.setCellWidget(index, 2, choices)
+            if len(row["verified_paths"]) == 1:
+                unique_choices.append(choices)
+
+        def filter_rows():
+            status = status_filter.currentData()
+            for index, row in enumerate(rows):
+                table.setRowHidden(index, status is not None and row["status"] != status)
+
+        def select_unique_paths():
+            for choices in unique_choices:
+                choices.setCurrentIndex(1)
+
+        status_filter.currentIndexChanged.connect(filter_rows)
+        select_unique.setEnabled(bool(unique_choices))
+        select_unique.clicked.connect(select_unique_paths)
 
     def choose_copy(self, pointer, path, save):
         if path is None:
