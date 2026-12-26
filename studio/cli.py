@@ -261,7 +261,7 @@ def device_info(device):
             "transport": device.transport, "stable_id": device.stable_id}
 
 
-def validate_resources(recipe):
+def validate_resources(recipe, *, reserved_load_outputs=None):
     planned_outputs = set()
     for index, step in enumerate(recipe.steps, 1):
         if not step.enabled:
@@ -297,6 +297,11 @@ def validate_resources(recipe):
                     raise CliError("resource_output_unavailable", f"Шаг {index} · проверьте путь вывода · {value}",
                                    step=index, parameter=key, path=str(path))
                 planned_outputs.add(path)
+                if key == "load_file" and reserved_load_outputs is not None:
+                    if path in reserved_load_outputs:
+                        raise CliError("resource_output_unavailable", f"Шаг {index} · файл LOAD уже запланирован · {value}",
+                                       step=index, parameter=key, path=str(path))
+                    reserved_load_outputs.add(path)
 
 
 def check_output(directory, recipe):

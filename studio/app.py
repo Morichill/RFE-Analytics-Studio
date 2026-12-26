@@ -1523,6 +1523,8 @@ class Studio(QMainWindow):
 
     def enqueue_samples(self):
         from .methods import sample_series
+        from .series_preview import preview_series
+        from .series_preview_dialog import SeriesPreviewDialog
         if self.busy:
             return
         try:
@@ -1542,15 +1544,17 @@ class Studio(QMainWindow):
             missing = sorted(set(codes) - library.keys())
             if missing:
                 raise ValueError(f"В библиотеке отсутствуют образцы · {', '.join(missing)}")
-            if len(codes) != len(set(codes)) and QMessageBox.question(
-                    self, "Серия образцов", "Список содержит повторные измерения. Сохранить их в очереди?",
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No
-            ) != QMessageBox.StandardButton.Yes:
-                return
             samples = [library[key] for key in codes]
             plans = sample_series(base, samples, operator)
-            identities = self.run_queue.add_many(plans, self.active_stand, self.demo,
-                                                 Path(self.output.text().strip() or self.archive_path).resolve())
+            output = self.current_archive()
+            rows, problems = preview_series(plans, self.archive_runs(str(output)), self.devices,
+                                             self.active_stand, self.demo, output)
+            dialog = SeriesPreviewDialog(rows, problems, self)
+            accepted = dialog.exec() == QDialog.DialogCode.Accepted
+            dialog.deleteLater()
+            if not accepted or problems or any(row.problems for row in rows):
+                return
+            identities = self.run_queue.add_many(plans, self.active_stand, self.demo, output)
             self.status.setText(f"Серия образцов в очереди · {len(identities)}")
             self.refresh_queue()
             self.open_queue()
@@ -3750,9 +3754,18 @@ class Studio(QMainWindow):
             recipe, stand = self.run_queue.load(job)
             if replace(stand, name=self.active_stand.name) != self.active_stand:
                 raise ValueError(f"Настройки стенда для задания #{job.id} изменились. Добавьте задание с текущей конфигурацией")
-            bind_recipe(recipe, self.devices, stand)
             from .methods import SERIES_PREFIX
-            if recipe.metadata.notes.startswith(SERIES_PREFIX) and QMessageBox.question(
+            sample_job = recipe.metadata.notes.startswith(SERIES_PREFIX)
+            if sample_job:
+                from .series_preview import archive_resources, recipe_resources
+
+                problems = (archive_resources(job.output, recipe.disk_reserve_mib)
+                            + recipe_resources(recipe, self.devices, stand))
+                if problems:
+                    raise ValueError(f"{job.title} · {' · '.join(problems)}")
+            else:
+                bind_recipe(recipe, self.devices, stand)
+            if sample_job and QMessageBox.question(
                     self, "Смена образца", f"Установите образец «{recipe.metadata.sample}» и подтвердите подключение.",
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No
             ) != QMessageBox.StandardButton.Yes:

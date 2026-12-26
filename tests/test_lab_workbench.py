@@ -47,6 +47,8 @@ from studio.results import Run, Series, describe_run, index_run, read_series
 from studio.simulator import Simulator
 from studio.samples import Sample
 from studio.series_report_dialog import SeriesReportDialog
+from studio.series_preview import preview_series
+from studio.series_preview_dialog import SeriesPreviewDialog
 from studio.series_reports import read_series_report, report_search_entries, verify_series_report
 
 
@@ -675,9 +677,46 @@ class AnalysisWorkbenchTests(unittest.TestCase):
                     raise histories[-1]
                 self.assertEqual(histories, [None, None])
 
-                plans = sample_series(snapshot_recipe, [Sample("QC-1"), Sample("QC-2")], "Operator")
-                _, _, series_id, _ = sample_series_marker(plans[0].metadata.notes)
-                job_ids = app.run_queue.add_many(plans, app.active_stand, True, project.archive)
+                plans = sample_series(snapshot_recipe, [Sample("QC-1"), Sample("QC-2"), Sample("QC-1")], "Operator")
+                archived_runs = app.archive_runs(str(project.archive))
+                rows, storage = preview_series(plans, archived_runs, devices, app.active_stand, True, project.archive)
+                self.assertEqual([(row.sample, row.repeat) for row in rows], [("QC-1", 1), ("QC-2", 1), ("QC-1", 2)])
+                self.assertFalse(storage)
+                self.assertTrue(all(row.estimate is not None and row.observations for row in rows))
+                self.assertTrue(all(not row.problems for row in rows))
+                unavailable, _ = preview_series(
+                    (replace(plans[0], analysis_template=str(root / "missing.json")),),
+                    (), (), app.active_stand, True, project.archive,
+                )
+                self.assertIsNone(unavailable[0].estimate)
+                self.assertEqual(len(unavailable[0].problems), 2)
+                blocked = SeriesPreviewDialog(unavailable, (), app)
+                self.assertFalse(blocked.enqueue.isEnabled())
+                blocked.deleteLater()
+
+                app.apply_recipe(snapshot_recipe)
+                app.sample_library.save((Sample("QC-1"), Sample("QC-2")))
+                def confirm_preview(dialog):
+                    self.assertTrue(dialog.enqueue.isEnabled())
+                    self.assertEqual(dialog.table.rowCount(), 2)
+                    self.assertEqual(dialog.table.item(0, 1).text(), "QC-1")
+                    dialog.enqueue.click()
+                    return dialog.result()
+
+                with (
+                    patch("studio.app.QInputDialog.getMultiLineText", return_value=("QC-1\nQC-2", True)),
+                    patch("studio.app.QInputDialog.getText", return_value=("Operator", True)),
+                    patch.object(SeriesPreviewDialog, "exec", new=confirm_preview),
+                    patch.object(app, "open_queue"),
+                    patch.object(QMessageBox, "warning") as warn,
+                ):
+                    app.enqueue_samples()
+                    warn.assert_not_called()
+                queued = [job for job in app.run_queue.jobs() if job.state == "queued"]
+                self.assertEqual(len(queued), 2)
+                job_ids = [job.id for job in queued]
+                first_recipe, _ = app.run_queue.load(queued[0])
+                _, _, series_id, _ = sample_series_marker(first_recipe.metadata.notes)
                 self.assertNotIn(series_id, app.run_queue.finished_series())
                 measurements = iter((Simulator(0, profile=replace(sim.profile, signal_peak_v=sim.profile.signal_peak_v * 2)),
                                      Simulator(0, profile=sim.profile)))
