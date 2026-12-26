@@ -14,10 +14,6 @@ fi
 script=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 source=$(dirname -- "$script")
 python=${PYTHON:-python3}
-case "$python" in
-    /*) ;;
-    */*) python="$PWD/$python" ;;
-esac
 "$python" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) and sys.maxsize > 2**32 else "RFE Studio requires 64-bit Python 3.12 or later")'
 if [ -f "$source/linux-platform" ]; then
     expected=$(cat "$source/linux-platform")
@@ -49,7 +45,7 @@ cp "$script/Run Studio.pyw" "$source/requirements.txt" "$source/OPERATOR.md" "$s
 printf '%s\n' "$machine" > "$stage/linux-platform"
 set -- --data "${STUDIO_DATA:-"$base/Data"}"
 if [ -n "${RFE_PROJECT:-}" ]; then set -- "$@" --project "$RFE_PROJECT"; fi
-if ! (cd "$stage" && "$python" -B -m studio.archive_compatibility "$@"); then
+if ! PYTHONPATH="$stage" "$python" -B -P -m studio.archive_compatibility "$@"; then
     printf '%s\n' 'Archive compatibility check failed. The current launcher is unchanged.' >&2
     exit 2
 fi

@@ -38,7 +38,8 @@ jobs:
           mkdir -p "$future"
           printf '{"schema_version":999}\n' > "$future/manifest.json"
           set +e
-          STUDIO_DATA="$fixture" RFE_DESKTOP_SHORTCUT=0 PYTHON=python bash packaging/install-linux.sh
+          installer="$PWD/packaging/install-linux.sh"
+          (cd "$RUNNER_TEMP" && STUDIO_DATA="archive fixture" RFE_DESKTOP_SHORTCUT=0 PYTHON=python bash "$installer")
           status=$?
           set -e
           test "$status" -eq 2
