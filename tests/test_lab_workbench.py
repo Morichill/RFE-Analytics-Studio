@@ -812,7 +812,7 @@ class AnalysisWorkbenchTests(unittest.TestCase):
                 self.assertFalse((moved / REGISTRY).exists())
                 dialog.apply()
                 self.assertEqual(file_digest(manifest_path), retained)
-                moved_reference = moved / passed_dir.relative_to(project.archive)
+                moved_reference = (moved / passed_dir.relative_to(project.archive)).resolve()
                 self.assertEqual(Path(Recipe.load(archive_recipe).repeat_of), moved_reference)
                 self.assertEqual(linked_run(moved_run), moved_reference)
                 relocated = read_series_report(moved_report, series_id)
