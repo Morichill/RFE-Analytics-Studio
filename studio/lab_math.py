@@ -9,6 +9,7 @@ import numpy as np
 
 
 MAX_POINTS = 200_000
+CHANNEL_INPUTS = tuple(f"ch{i}" for i in range(1, 7))
 NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,39}")
 OPERATORS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
              ast.Div: operator.truediv, ast.Pow: operator.pow, ast.Mod: operator.mod}
@@ -150,7 +151,7 @@ class LabFunction:
         return LabFunction(self.name, arguments, self.source.strip())
 
 
-def input_bindings(text, count):
+def input_bindings(text, count, channels=()):
     """Resolve the editor's positional argument sources."""
     if not text.strip():
         if count <= 2:
@@ -159,15 +160,21 @@ def input_bindings(text, count):
     sources = tuple(value.strip() for value in text.split(","))
     if len(sources) != count:
         raise ValueError("Число источников должно совпадать с числом аргументов")
+    available = {"x", "y", *channels}
     values = []
     for source in sources:
-        if source in {"x", "y"}:
+        if source in available:
             values.append(source)
             continue
+        if source in CHANNEL_INPUTS:
+            raise ValueError(f"{source} · канал не выбран для анализа")
         try:
             value = float(source)
         except ValueError:
-            raise ValueError("Источником может быть x, y или конечное число") from None
+            message = "Источником может быть x, y, выбранный канал или конечное число" if channels else (
+                "Источником может быть x, y или конечное число"
+            )
+            raise ValueError(message) from None
         if not isfinite(value):
             raise ValueError("Источником может быть x, y или конечное число")
         values.append(value)

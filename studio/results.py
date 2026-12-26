@@ -348,6 +348,7 @@ class ResultsPage(QWidget):
     full_table_requested = Signal(object, object, int)
     analysis_requested = Signal(object, object, int, object)
     lab_requested = Signal()
+    lab_channels_requested = Signal()
     lab_batch_requested = Signal()
     lab_template_requested = Signal()
     lab_check_requested = Signal(object)
@@ -467,6 +468,7 @@ class ResultsPage(QWidget):
                                  ("Сравнить синтетику и опыт", self.fit_simulation),
                                  ("Свести два способа измерения", self.compare_methods),
                                  ("Применить функцию к ряду…", self.lab_requested.emit),
+                                 ("Многоканальный анализ…", self.lab_channels_requested.emit),
                                  ("Пакетный анализ…", self.lab_batch_requested.emit),
                                  ("Применить шаблон пакетного анализа…", self.lab_template_requested.emit),
                                  ("Проверка по шаблону анализа…", lambda: self.lab_check_requested.emit(self.visible_run)),

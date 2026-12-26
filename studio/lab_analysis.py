@@ -9,7 +9,7 @@ import numpy as np
 
 from .analysis_tools import samples
 from .file_io import atomic_json, csv_text, file_digest
-from .lab_math import MAX_POINTS, LabFunction, compute, input_bindings
+from .lab_math import CHANNEL_INPUTS, MAX_POINTS, LabFunction, compute, input_bindings
 from .localization import tr
 from .results import Run, Series, index_run, match_series, read_series
 
@@ -30,7 +30,7 @@ class SavedFunction:
         if not all(isinstance(value, str) for value in (inputs, axis_label, result_label)):
             raise ValueError("Неверные настройки сохранённой функции")
         if inputs:
-            input_bindings(inputs, len(function.arguments))
+            input_bindings(inputs, len(function.arguments), CHANNEL_INPUTS)
         return cls(function, inputs, axis_label, result_label)
 
     def record(self):
@@ -63,8 +63,8 @@ class Analysis:
     default_labels: tuple[str, str] = field(default_factory=lambda: (tr("Отсчёт"), tr("Результат")))
 
     @classmethod
-    def prepare(cls, preset, library):
-        sources = input_bindings(preset.inputs, len(preset.function.arguments))
+    def prepare(cls, preset, library, *, channels=()):
+        sources = input_bindings(preset.inputs, len(preset.function.arguments), channels)
         functions = tuple(item.function for item in library if item.function.name != preset.function.name)
         return cls(preset, sources, functions)
 
@@ -72,9 +72,9 @@ class Analysis:
         return {"function": asdict(self.preset.function), "functions": [asdict(fn) for fn in self.functions],
                 "bindings": dict(zip(self.preset.function.arguments, self.sources, strict=True))}
 
-    def evaluate(self, source):
+    def evaluate(self, source, *, channels=None):
         x, y, provenance = source
-        series = {"x": x, "y": y}
+        series = {**(channels or {}), "x": x, "y": y}
         values, axis, metrics = compute(self.preset.function, [series.get(key, key) for key in self.sources],
                                         self.functions)
         if axis is None and values.ndim == 1:

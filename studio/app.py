@@ -397,6 +397,7 @@ class Studio(QMainWindow):
                 page.full_table_requested.connect(self.open_full_table)
                 page.analysis_requested.connect(self.open_analysis)
                 page.lab_requested.connect(self.open_lab)
+                page.lab_channels_requested.connect(self.open_lab_channels)
                 page.lab_batch_requested.connect(self.open_lab_batch)
                 page.lab_template_requested.connect(self.open_lab_template)
                 page.lab_check_requested.connect(self.show_lab_check)
@@ -852,6 +853,7 @@ class Studio(QMainWindow):
         methods.addAction("Результаты серий образцов…").triggered.connect(self.show_sample_groups)
         analysis = self.menuBar().addMenu("Анализ")
         analysis.addAction("Вычислительная лаборатория…").triggered.connect(self.open_lab)
+        analysis.addAction("Многоканальный анализ…").triggered.connect(self.open_lab_channels)
         analysis.addAction("Пакетный анализ…").triggered.connect(self.open_lab_batch)
         analysis.addAction("Применить шаблон пакетного анализа…").triggered.connect(self.open_lab_template)
         analysis.addAction("Редактор пользовательских функций…").triggered.connect(lambda: self.open_lab(editor=True))
@@ -2229,7 +2231,7 @@ class Studio(QMainWindow):
                                                           "archive_simulation_choices", "archive_simulation_fit",
                                                           "archive_recording_parts", "archive_recording_export",
                                                           "archive_index", "archive_layers", "archive_lab_batch", "archive_lab_history",
-                                                          "archive_lot_quality",
+                                                          "archive_lot_quality", "archive_lab_channels",
                                                           "archive_backup",
                                                           "archive_backup_scheduled", "archive_restore",
                                                           "archive_restore_project", "archive_relocate", "journal_replay"))
@@ -3015,9 +3017,34 @@ class Studio(QMainWindow):
 
         def work():
             source = archive_source(run, series, cycle, region, restore_order, lambda: pause(self.cancel))
-            return source, run.directory
+            return source, run.directory, None
 
         self.start_job("archive_lab", work, "Подготовка ряда для анализа…")
+
+    def open_lab_channels(self):
+        from .lab_channels import align_archive_channels
+        from .lab_channels_dialog import ChannelSelectionDialog
+
+        if self.busy:
+            return
+        run = self.results.visible_run
+        if run is None:
+            QMessageBox.warning(self, "Многоканальный анализ", "Откройте архивный прогон")
+            return
+        dialog = ChannelSelectionDialog(run, self.results.active_index, self.results.series.currentData(),
+                                        self.results.cycle.currentData(), self)
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        request = dialog.request
+        dialog.deleteLater()
+        if not accepted:
+            return
+        channels, options = request
+
+        def work():
+            source, aligned = align_archive_channels(run, channels, **options, check_cancel=lambda: pause(self.cancel))
+            return source, run.directory, aligned
+
+        self.start_job("archive_lab_channels", work, "Совмещение каналов по времени…")
 
     def open_lab_batch(self):
         from .lab_analysis import read_library
@@ -4420,12 +4447,15 @@ class Studio(QMainWindow):
         elif job == "archive_analysis":
             if not self.closed_requested:
                 AnalysisDialog(*result, self).exec()
-        elif job == "archive_lab":
+        elif job in {"archive_lab", "archive_lab_channels"}:
             if not self.closed_requested:
                 from .lab_dialog import LabDialog
                 try:
-                    source, directory = result
-                    LabDialog(self.state_path / "lab-functions.json", source, self, archive_directory=directory).exec()
+                    source, directory, channels = result
+                    dialog = LabDialog(self.state_path / "lab-functions.json", source, self, archive_directory=directory,
+                                       channels=channels)
+                    dialog.exec()
+                    dialog.deleteLater()
                 except (OSError, ValueError, TypeError) as error:
                     QMessageBox.warning(self, "Вычислительная лаборатория", str(error))
         elif job == "archive_lab_batch":

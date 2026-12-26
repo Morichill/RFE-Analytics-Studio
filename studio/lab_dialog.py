@@ -7,7 +7,7 @@ from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout
 
 from .file_io import atomic_json
 from .lab_analysis import Analysis, SavedFunction, read_library, write_analysis_csv
-from .lab_math import BUILTINS, LabFunction, TEMPLATES, compile_source, input_bindings
+from .lab_math import BUILTINS, CHANNEL_INPUTS, LabFunction, TEMPLATES, compile_source, input_bindings
 from .localized_widgets import QComboBox, QDialog, QFileDialog, QFormLayout, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, PlotWidget
 from .localization import tr
 from .resource_lock import ResourceBusy, resource_lease
@@ -15,13 +15,16 @@ from .widgets import button
 
 
 class LabDialog(QDialog):
-    def __init__(self, path, source, parent, *, editor=False, archive_directory=None):
+    def __init__(self, path, source, parent, *, editor=False, archive_directory=None, channels=None):
         super().__init__(parent)
-        self.setWindowTitle("Редактор пользовательских функций" if editor else "Вычислительная лаборатория")
+        title = "Многоканальный анализ" if channels else "Вычислительная лаборатория"
+        self.setWindowTitle("Редактор пользовательских функций" if editor else title)
         self.resize(930, 760)
         self.path = Path(path)
         self.archive_directory = Path(archive_directory).resolve() if archive_directory else None
         self.x, self.y, self.provenance = source
+        self.channels = channels or {}
+        self.channel_names = ", ".join(self.channels)
         self.result = None
         self.library = self.read_library()
         layout = QVBoxLayout(self)
@@ -29,6 +32,13 @@ class LabDialog(QDialog):
         description.setWordWrap(True)
         layout.addWidget(description)
         layout.addWidget(QLabel(f"{tr('Точек')} · {len(self.y):,}"))
+        if self.channels:
+            units = " · ".join(f"{key} [{item['formula_unit']}]" for key, item in self.provenance["channels"].items())
+            hint = QLabel(f"{tr('Единицы в формуле')} · x [s] · {units}")
+            hint.setWordWrap(True)
+            layout.addWidget(hint)
+            missed = self.provenance["alignment"]["unmatched_reference_points"]
+            layout.addWidget(QLabel(tr("Точек ch1 без пары: {0}").format(missed)))
         chooser = QHBoxLayout()
         self.saved = QComboBox()
         chooser.addWidget(self.saved, 1)
@@ -46,10 +56,13 @@ class LabDialog(QDialog):
         layout.addLayout(chooser)
         form = QFormLayout()
         self.name = QLineEdit("my_analysis")
-        self.arguments = QLineEdit("x, y")
-        self.inputs = QLineEdit()
+        self.arguments = QLineEdit(self.channel_names or "x, y")
+        self.inputs = QLineEdit(self.channel_names)
         self.inputs.setPlaceholderText("x, y, 15")
-        self.inputs.setToolTip("Укажите x, y или число для каждого аргумента, в порядке объявления.")
+        if self.channels:
+            self.inputs.setToolTip("Укажите x, y, выбранный канал или конечное число для каждого аргумента.")
+        else:
+            self.inputs.setToolTip("Укажите x, y или число для каждого аргумента, в порядке объявления.")
         self.axis_label = QLineEdit()
         self.result_label = QLineEdit()
         form.addRow("Имя функции", self.name)
@@ -58,7 +71,7 @@ class LabDialog(QDialog):
         form.addRow("Подпись оси X", self.axis_label)
         form.addRow("Подпись результата", self.result_label)
         layout.addLayout(form)
-        self.code = QPlainTextEdit(TEMPLATES["Скользящее среднее и СКЗ"])
+        self.code = QPlainTextEdit("out = ch1" if self.channels else TEMPLATES["Скользящее среднее и СКЗ"])
         self.code.setAccessibleName(tr("Редактор кода анализа"))
         self.code.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
         layout.addWidget(self.code, 2)
@@ -66,7 +79,8 @@ class LabDialog(QDialog):
         layout.addWidget(self.position)
         self.code.cursorPositionChanged.connect(self.update_position)
         self.update_position()
-        hint = QLabel("Запишите итог в out, новую ось в axis, скалярные метрики в metric_*. "
+        hint = QLabel("Запишите итог в out, новую ось в axis, скалярные метрики в metric_*." if self.channels else
+                      "Запишите итог в out, новую ось в axis, скалярные метрики в metric_*. "
                       "Источники по умолчанию: y для одного аргумента, x и y для двух.")
         hint.setWordWrap(True)
         layout.addWidget(hint)
@@ -135,10 +149,11 @@ class LabDialog(QDialog):
         self.saved.setCurrentIndex(0)
         self.templates.setCurrentIndex(0)
         self.name.clear()
-        self.arguments.setText("x, y")
-        for field in (self.inputs, self.axis_label, self.result_label):
+        self.arguments.setText(self.channel_names or "x, y")
+        self.inputs.setText(self.channel_names)
+        for field in (self.axis_label, self.result_label):
             field.clear()
-        self.code.setPlainText("out = y")
+        self.code.setPlainText("out = ch1" if self.channels else "out = y")
         self.name.setFocus()
 
     def load_example(self):
@@ -158,7 +173,7 @@ class LabDialog(QDialog):
         try:
             item = self.definition()
             if self.inputs.text().strip():
-                input_bindings(self.inputs.text(), len(item.arguments))
+                input_bindings(self.inputs.text(), len(item.arguments), CHANNEL_INPUTS)
             self.note.setText("Синтаксис проверен. Выполните анализ для проверки вычислений.")
         except (ValueError, TypeError) as error:
             self.note.setText(tr(str(error)))
@@ -232,8 +247,10 @@ class LabDialog(QDialog):
         self.curve.clear()
         try:
             preset = SavedFunction(self.definition(), self.inputs.text(), self.axis_label.text(), self.result_label.text())
-            analysis = Analysis.prepare(preset, self.library.values())
-            axis, values, axis_caption, result_caption, metrics = analysis.evaluate((self.x, self.y, self.provenance))
+            analysis = Analysis.prepare(preset, self.library.values(), channels=self.channels)
+            axis, values, axis_caption, result_caption, metrics = analysis.evaluate(
+                (self.x, self.y, self.provenance), channels=self.channels
+            )
             metadata = {"schema": 1, **analysis.record(), "input": self.provenance, "metrics": metrics}
             self.result = axis, values, axis_caption, result_caption, metadata
             if axis is not None:
