@@ -43,7 +43,7 @@ from studio.results import Run, Series, describe_run, index_run, read_series
 from studio.simulator import Simulator
 from studio.samples import Sample
 from studio.series_report_dialog import SeriesReportDialog
-from studio.series_reports import read_series_report, verify_series_report
+from studio.series_reports import read_series_report, report_search_entries, verify_series_report
 
 
 class AnalysisWorkbenchTests(unittest.TestCase):
@@ -710,6 +710,8 @@ class AnalysisWorkbenchTests(unittest.TestCase):
                 self.assertEqual(verified["inputs"][0]["files"]["analysis-template.json"]["status"], "verified")
                 legacy = verify_series_report(project.archive, replace(original_report, inputs={}, outputs={}))
                 self.assertEqual(legacy["outputs"]["trends.pdf"]["status"], "unrecorded")
+                legacy_entries = report_search_entries(project.archive, replace(original_report, inputs={}), {})
+                self.assertEqual(legacy_entries[0][1:3], ("Operator", original_report.inputs["1"]["template"]))
                 first_run = Path(jobs[job_ids[0]].result)
                 changed_path = first_run / ANALYSIS_CHECK_FILE
                 changed = json.loads(changed_path.read_text(encoding="utf-8"))
@@ -725,6 +727,25 @@ class AnalysisWorkbenchTests(unittest.TestCase):
                     dialog.status.setCurrentIndex(dialog.status.findData("out_of_limit"))
                     dialog.period.setChecked(True)
                     self.assertEqual(dialog.table.rowCount(), 1)
+                    dialog.search.setText(series_id[:12].upper())
+                    dialog.sample.setText("qc-1")
+                    dialog.operator.setText("OPER")
+                    dialog.template.setText(original_report.inputs["1"]["template_sha256"][:12])
+                    self.assertEqual(dialog.table.rowCount(), 1)
+                    dialog.operator.setText("unknown")
+                    self.assertEqual(dialog.table.rowCount(), 0)
+                    dialog.operator.setText("OPER")
+                    query = dialog.query()
+                    with patch("studio.series_report_dialog.QInputDialog.getText", return_value=("QC filter", True)):
+                        dialog.save_current_query()
+                    reopened = SeriesReportDialog(project.archive, app, query_path=project.state / "series-searches.json")
+                    try:
+                        reopened.saved_queries.setCurrentIndex(reopened.saved_queries.findData("QC filter"))
+                        reopened.apply_saved_query()
+                        self.assertEqual(reopened.query(), query)
+                        self.assertEqual(reopened.table.rowCount(), 1)
+                    finally:
+                        reopened.deleteLater()
                     with patch("studio.series_report_dialog.QDesktopServices.openUrl", return_value=True) as opened:
                         dialog.excel.click()
                         dialog.pdf.click()

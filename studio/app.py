@@ -1565,7 +1565,7 @@ class Studio(QMainWindow):
             return
         try:
             self.finish_series_reports()
-            dialog = SeriesReportDialog(self.archive_path, self)
+            dialog = SeriesReportDialog(self.archive_path, self, query_path=self.state_path / "series-searches.json")
             dialog.exec()
             target = dialog.target_run
             dialog.deleteLater()

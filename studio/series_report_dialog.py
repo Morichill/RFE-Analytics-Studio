@@ -3,12 +3,13 @@ from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QDateEdit, QHBoxLayout, QLabel, QTableWidgetItem, QVBoxLayout
 
 from .localization import tr
-from .localized_widgets import QCheckBox, QComboBox, QDialog, QInputDialog, QMessageBox, QTableWidget
+from .localized_widgets import QCheckBox, QComboBox, QDialog, QInputDialog, QLineEdit, QMessageBox, QTableWidget
 from .resource_lock import ResourceBusy
 from .series_reports import (
-    FILES, compare_series_reports, rebuild_series_report, resolve_series_run, series_report_history,
+    FILES, compare_series_reports, rebuild_series_report, report_search_entries, resolve_series_run, series_report_history,
     verify_series_report,
 )
+from .series_report_search import SeriesQuery, read_queries, save_query
 from .widgets import button
 
 
@@ -16,9 +17,11 @@ STATUS = {"completed": "Завершён", "out_of_limit": "Вне допуск�
 
 
 class SeriesReportDialog(QDialog):
-    def __init__(self, archive, parent):
+    def __init__(self, archive, parent, *, query_path=None):
         super().__init__(parent)
         self.archive = archive
+        self.query_path = query_path
+        self.applying_query = False
         self.target_run = None
         self.setWindowTitle("История отчётов серий")
         self.resize(930, 500)
@@ -41,6 +44,25 @@ class SeriesReportDialog(QDialog):
             widget.setDisplayFormat("yyyy-MM-dd")
             filters.addWidget(widget)
         filters.addStretch()
+        search_controls = QHBoxLayout()
+        layout.addLayout(search_controls)
+        self.search, self.sample, self.operator, self.template = (QLineEdit() for _ in range(4))
+        for field, caption in ((self.search, "Поиск по сериям"), (self.sample, "Образец"),
+                               (self.operator, "Оператор"), (self.template, "Шаблон анализа")):
+            field.setAccessibleName(tr(caption))
+            field.setPlaceholderText(caption)
+            field.textChanged.connect(self.refresh)
+            search_controls.addWidget(field)
+        saved = QHBoxLayout()
+        layout.addLayout(saved)
+        self.saved_queries = QComboBox()
+        self.saved_queries.setAccessibleName(tr("Сохранённые запросы серий"))
+        saved.addWidget(self.saved_queries, 1)
+        save = button("Сохранить запрос…")
+        save.setEnabled(query_path is not None)
+        save.clicked.connect(self.save_current_query)
+        saved.addWidget(save)
+        self.saved_queries.activated.connect(self.apply_saved_query)
         self.note = QLabel()
         layout.addWidget(self.note)
         self.table = QTableWidget(0, 5)
@@ -76,7 +98,8 @@ class SeriesReportDialog(QDialog):
         for control in (self.sources, self.verify, self.compare):
             provenance.addWidget(control)
         provenance.addStretch()
-        self.reports, self.errors = series_report_history(archive)
+        self.load_reports()
+        self.load_queries()
         if self.reports:
             for widget, report in ((self.since, self.reports[-1]), (self.until, self.reports[0])):
                 date = report.generated.date()
@@ -88,13 +111,73 @@ class SeriesReportDialog(QDialog):
         self.table.itemSelectionChanged.connect(self.update_actions)
         self.refresh()
 
+    def load_reports(self):
+        self.reports, self.errors = series_report_history(self.archive)
+        cache = {}
+        self.search_entries = {row.folder: report_search_entries(self.archive, row, cache) for row in self.reports}
+
+    def load_queries(self):
+        self.queries = {}
+        self.saved_queries.clear()
+        self.saved_queries.addItem("Сохранённые запросы серий", None)
+        if self.query_path is not None:
+            try:
+                self.queries = read_queries(self.query_path)
+            except (OSError, ValueError) as error:
+                self.saved_queries.setToolTip(tr(str(error)))
+        for name in sorted(self.queries, key=str.casefold):
+            self.saved_queries.addItem(name, name)
+
+    def query(self):
+        return SeriesQuery(self.search.text().strip(), self.sample.text().strip(), self.operator.text().strip(),
+                           self.template.text().strip(), self.status.currentData() or "",
+                           self.since.date().toString("yyyy-MM-dd") if self.period.isChecked() else "",
+                           self.until.date().toString("yyyy-MM-dd") if self.period.isChecked() else "")
+
+    def save_current_query(self):
+        name, accepted = QInputDialog.getText(self, "Сохранить запрос", "Название запроса")
+        name = name.strip()
+        if not accepted or not name:
+            return
+        if name in self.queries and QMessageBox.question(
+            self, "Сохранить запрос", "Заменить сохранённый запрос?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            save_query(self.query_path, name, self.query())
+            self.load_queries()
+            self.saved_queries.setCurrentIndex(self.saved_queries.findData(name))
+        except (OSError, ValueError, ResourceBusy) as error:
+            QMessageBox.warning(self, self.windowTitle(), tr(str(error)))
+
+    def apply_saved_query(self):
+        query = self.queries.get(self.saved_queries.currentData())
+        if query is None:
+            return
+        self.applying_query = True
+        try:
+            for field, value in ((self.search, query.text), (self.sample, query.sample),
+                                 (self.operator, query.operator), (self.template, query.template)):
+                field.setText(value)
+            self.status.setCurrentIndex(max(0, self.status.findData(query.status)))
+            for field, value in ((self.since, query.since), (self.until, query.until)):
+                if value:
+                    field.setDate(QDate.fromString(value, "yyyy-MM-dd"))
+            self.period.setChecked(bool(query.since or query.until))
+        finally:
+            self.applying_query = False
+        self.refresh()
+
     def refresh(self):
+        if self.applying_query:
+            return
         start, end = self.since.date().toPython(), self.until.date().toPython()
-        period, status = self.period.isChecked(), self.status.currentData()
+        period = self.period.isChecked()
         self.since.setEnabled(period)
         self.until.setEnabled(period)
-        self.visible = [row for row in self.reports if (status is None or row.status == status)
-                        and (not period or start <= row.generated.date() <= end)]
+        query = self.query()
+        self.visible = [row for row in self.reports if query.matches(row, self.search_entries[row.folder])]
         if period and start > end:
             self.note.setText(tr("Дата начала позже даты окончания"))
         else:
@@ -183,7 +266,7 @@ class SeriesReportDialog(QDialog):
             return
         try:
             rebuild_series_report(self.archive, row)
-            self.reports, self.errors = series_report_history(self.archive)
+            self.load_reports()
             self.refresh()
         except (OSError, ValueError, ImportError, ResourceBusy) as error:
             QMessageBox.warning(self, self.windowTitle(), tr(str(error)))

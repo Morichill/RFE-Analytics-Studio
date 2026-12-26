@@ -92,6 +92,28 @@ def resolve_series_run(archive, stored):
     return path
 
 
+def report_search_entries(archive, report, cache):
+    entries = []
+    for job in report.jobs:
+        captured = report.inputs.get(str(job.position), {})
+        if "operator" not in captured and job.result:
+            try:
+                path = resolve_series_run(archive, job.result)
+                if path not in cache:
+                    run = describe_run(path)
+                    checks = load_check_history((run,))
+                    cache[path] = (run.operator, checks[0].template if checks else "",
+                                   checks[0].digest if checks else "")
+                operator, template, digest = cache[path]
+            except (OSError, ValueError):
+                operator = template = digest = ""
+        else:
+            operator, template, digest = (captured.get(key, "") for key in ("operator", "template", "template_sha256"))
+        values = (job.sample, operator, template, digest, job.title, job.result)
+        entries.append(tuple(value if isinstance(value, str) else "" for value in values))
+    return tuple(entries)
+
+
 def rebuild_series_report(archive, report):
     jobs = []
     for job in report.jobs:
@@ -173,6 +195,7 @@ def save_series_reports(archive, series, jobs, *, revision=""):
                 snapshots[path] = input_hashes(path)
                 runs.append(describe_run(path))
         checks = {row.run.directory: row for row in load_check_history(runs)}
+        by_path = {run.directory: run for run in runs}
         rows = []
         for run in runs:
             if run.directory in checks:
@@ -201,6 +224,8 @@ def save_series_reports(archive, series, jobs, *, revision=""):
                 if path in snapshots:
                     check = checks.get(path)
                     inputs[str(job.position)] = {"files": snapshots[path], "analysis_status": check.status if check else None,
+                                                 "operator": by_path[path].operator, "template": check.template if check else "",
+                                                 "template_sha256": check.digest if check else "",
                                                  "rmse": check.rmse if check else None, "max_abs": check.max_abs if check else None,
                                                  "rmse_limit": check.rmse_limit if check else None,
                                                  "max_abs_limit": check.max_abs_limit if check else None}
