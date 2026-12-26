@@ -59,7 +59,7 @@ class WindowsReleaseTests(unittest.TestCase):
             report = check_update(second, location, archive=archive)["archives"]
             self.assertFalse(report["compatible"])
             self.assertEqual(report["format_source"], "release")
-            self.assertEqual(report["issues"][0]["path"], str(record))
+            self.assertEqual(Path(report["issues"][0]["path"]), record.resolve())
             with self.assertRaisesRegex(ValueError, "manifest.json"):
                 install(second, location, archive=archive)
             self.assertFalse((location / "versions" / "1.11.1").exists())
