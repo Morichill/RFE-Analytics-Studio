@@ -3,6 +3,7 @@ import json
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout
 
+from .archive_compatibility import can_repair_recording
 from .localization import tr
 from .localized_widgets import QComboBox, QDialog, QFileDialog, QLabel, QLineEdit, QPlainTextEdit, QPushButton
 
@@ -13,6 +14,7 @@ class ArchivePreflightDialog(QDialog):
         self.setWindowTitle(title)
         self.resize(820, 560)
         self.selection = None
+        self.batch_folder = None
         layout = QVBoxLayout(self)
         count = len(report["unavailable_paths"])
         if count:
@@ -25,8 +27,15 @@ class ArchivePreflightDialog(QDialog):
         summary.setWordWrap(True)
         layout.addWidget(summary)
         if attempt:
-            outcome = QLabel("Новый путь сохранён." if attempt["saved"] else "Новый путь не сохранён.")
-            layout.addWidget(outcome)
+            if "search" in attempt:
+                search = attempt["search"]
+                outcome = tr("Пакетный поиск завершён. Сохранено путей · {0} из {1}.").format(
+                    search["saved"], search["total"])
+            elif attempt.get("batch"):
+                outcome = "Пакетный поиск не завершён."
+            else:
+                outcome = "Новый путь сохранён." if attempt["saved"] else "Новый путь не сохранён."
+            layout.addWidget(QLabel(outcome))
 
         text = QPlainTextEdit(json.dumps({"path_check": attempt, "report": result} if attempt else result,
                                          ensure_ascii=False, indent=2))
@@ -36,8 +45,7 @@ class ArchivePreflightDialog(QDialog):
 
         self.recording = QComboBox()
         self.path = QLineEdit()
-        candidates = [row for row in report["external_recordings"]
-                      if row["status"] == "unavailable" and row["stored_path"] and row["pointer_sha256"]]
+        candidates = [row for row in report["external_recordings"] if can_repair_recording(row)]
         if candidates:
             self.recording.setAccessibleName("Недоступная запись")
             self.recording.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
@@ -63,6 +71,10 @@ class ArchivePreflightDialog(QDialog):
             self.path.textChanged.connect(lambda value: apply.setEnabled(bool(value.strip())))
             self.recording.currentIndexChanged.connect(self.path.clear)
             actions.addWidget(apply)
+            batch = QPushButton("Найти и сохранить пути…")
+            batch.setToolTip("Искать недоступные записи в папке и её подпапках")
+            batch.clicked.connect(self.search_folder)
+            actions.addWidget(batch)
         retry = QPushButton("Повторить проверку")
         retry.clicked.connect(self.accept)
         close = QPushButton("Закрыть")
@@ -80,4 +92,10 @@ class ArchivePreflightDialog(QDialog):
     def verify_path(self):
         if self.path.text().strip() and self.recording.currentData():
             self.selection = (self.recording.currentData(), self.path.text())
+            self.accept()
+
+    def search_folder(self):
+        folder = QFileDialog.getExistingDirectory(self, "Папка поиска длительных записей")
+        if folder:
+            self.batch_folder = folder
             self.accept()

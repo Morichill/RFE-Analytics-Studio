@@ -1213,22 +1213,34 @@ class Studio(QMainWindow):
         self.start_archive_preflight("archive_compatibility",
                                      lambda: check_archives(projects=(project,), roots=(archive,)))
 
-    def start_archive_preflight(self, job, check, report=None, selection=None):
+    def start_archive_preflight(self, job, check, report=None, selection=None, batch_folder=None):
         from .archive_compatibility import FORMATS, repair_recording_path
+        from .archive_recording_search import search_and_repair_recordings
 
         def work():
-            if selection is None:
+            if selection is None and batch_folder is None:
                 return check(), check, None
-            recording, folder = selection
+            formats = report.get("archive_formats", FORMATS)
             try:
-                attempt = repair_recording_path(recording, folder, formats=report.get("archive_formats", FORMATS))
+                if batch_folder is not None:
+                    archives = report["archives"] if job == "release_update_check" else report
+                    search = search_and_repair_recordings(archives["external_recordings"], batch_folder,
+                                                          formats=formats)
+                    attempt = {"saved": search["saved"] > 0, "search": search}
+                else:
+                    recording, folder = selection
+                    attempt = repair_recording_path(recording, folder, formats=formats)
             except (OSError, ValueError, RuntimeError) as error:
-                attempt = {"saved": False, "path": folder, "message": str(error)}
+                path = batch_folder if batch_folder is not None else selection[1]
+                attempt = {"saved": False, "batch": batch_folder is not None, "path": path, "message": str(error)}
             updated = check() if attempt["saved"] else report
             return updated, check, attempt
 
-        message = ("Проверка нового пути…" if selection else
-                   "Проверка локального обновления…" if job == "release_update_check" else "Совместимость архива…")
+        message = "Проверка локального обновления…" if job == "release_update_check" else "Совместимость архива…"
+        if batch_folder is not None:
+            message = "Поиск длительных записей…"
+        elif selection is not None:
+            message = "Проверка нового пути…"
         self.start_job(job, work, message)
 
     def show_archive_preflight(self, job, result, check, attempt):
@@ -1240,7 +1252,7 @@ class Studio(QMainWindow):
         title = "Локальное обновление" if update else "Совместимость архива"
         dialog = ArchivePreflightDialog(title, result, result["archives"] if update else result, self, attempt=attempt)
         if dialog.exec() and not self.busy:
-            self.start_archive_preflight(job, check, result, dialog.selection)
+            self.start_archive_preflight(job, check, result, dialog.selection, dialog.batch_folder)
 
     def toggle_exchange_trace(self, enabled):
         from . import services

@@ -197,6 +197,80 @@ class ArchiveLifecycleTests(unittest.TestCase):
             window.close()
             app.processEvents()
 
+    def test_update_report_batch_search_only_saves_unique_verified_paths(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtCore import QSettings
+        from PySide6.QtWidgets import QApplication
+
+        from studio.app import Studio
+        from studio.archive_preflight_dialog import ArchivePreflightDialog
+        from studio.localized_widgets import QFileDialog, QPlainTextEdit, QPushButton
+
+        base = self.root.resolve()
+        medium = base / "Old drive"
+        medium.mkdir()
+        search = base / "Восстановленные копии"
+        nested = search / "2024" / "January"
+        nested.mkdir(parents=True)
+        recordings = {name: self.recording() for name in ("unique", "ambiguous", "damaged", "missing")}
+        originals, targets = {}, {}
+        for name, recording in recordings.items():
+            path = move_recording(recording, medium, 0, "2099-12-31")
+            originals[name] = (recording / "recording-location.json").read_bytes()
+            targets[name] = path.rename(base / name if name == "missing" else nested / name)
+        duplicate = shutil.copytree(targets["ambiguous"], search / "duplicate")
+        bad_copy = shutil.copytree(targets["unique"], search / "damaged replica")
+        for folder in (bad_copy, targets["damaged"]):
+            part = next(folder.glob("part-*.jsonl"))
+            part.write_bytes(part.read_bytes() + b"\n")
+
+        app = QApplication.instance() or QApplication([])
+        settings = QSettings(str(base / "settings.ini"), QSettings.Format.IniFormat)
+        with patch("studio.app.QSettings", return_value=settings):
+            window = Studio(demo=True, initial_scan=False, project=self.project, ui_language="ru")
+        views = []
+
+        def preflight():
+            return {"available": "1.11.1", "archive_formats": FORMATS,
+                    "archives": check_archives(projects=(self.project.root,))}
+
+        def work_dialog(dialog):
+            views.append(json.loads(dialog.findChild(QPlainTextEdit).toPlainText()))
+            if len(views) == 1:
+                next(button for button in dialog.findChildren(QPushButton)
+                     if button.text() == "Найти и сохранить пути…").click()
+            return dialog.result()
+
+        try:
+            with patch.object(ArchivePreflightDialog, "exec", new=work_dialog), (
+                patch.object(QFileDialog, "getExistingDirectory", return_value=str(search))
+            ):
+                window.start_archive_preflight("release_update_check", preflight)
+                until = monotonic() + 25
+                while len(views) < 2 and monotonic() < until:
+                    app.processEvents()
+            self.assertEqual(len(views), 2)
+            final = views[1]
+            result = final["path_check"]["search"]
+            self.assertEqual((result["saved"], result["total"]), (1, 4))
+            by_pointer = {Path(row["pointer"]).parent: row for row in result["recordings"]}
+            self.assertEqual(by_pointer[recordings["unique"]]["status"], "saved")
+            self.assertEqual(by_pointer[recordings["unique"]]["rejected_paths"][0]["path"], str(bad_copy))
+            multiple = by_pointer[recordings["ambiguous"]]
+            self.assertEqual(multiple["status"], "ambiguous")
+            self.assertEqual(set(multiple["verified_paths"]), {str(targets["ambiguous"]), str(duplicate)})
+            self.assertEqual(by_pointer[recordings["damaged"]]["status"], "unverified")
+            self.assertEqual(by_pointer[recordings["missing"]]["status"], "not_found")
+            self.assertEqual(locate_recording(recordings["unique"]), targets["unique"])
+            for name in ("ambiguous", "damaged", "missing"):
+                self.assertEqual((recordings[name] / "recording-location.json").read_bytes(), originals[name])
+            self.assertEqual(final["report"]["available"], "1.11.1")
+            self.assertFalse(final["report"]["archives"]["compatible"])
+            self.assertEqual(len(final["report"]["archives"]["unavailable_paths"]), 3)
+        finally:
+            window.close()
+            app.processEvents()
+
     def test_project_backup_restores_index_and_preserves_conflicting_archive(self):
         source = self.run_archive()
         self.recipe.save(self.project.plans / "plan.json")

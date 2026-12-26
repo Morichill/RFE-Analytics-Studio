@@ -130,7 +130,8 @@ def verify_recording_files(folder, expected, manifest_hash, tree_hash, report, p
 
 def external_recording(pointer, formats, *, replacement=None):
     report = {"pointer": str(pointer), "stored_path": None, "resolved_path": None,
-              "pointer_sha256": None, "status": "invalid", "verified": [], "parts_checked": 0, "issues": []}
+              "pointer_sha256": None, "manifest_sha256": None, "status": "invalid", "verified": [],
+              "parts_checked": 0, "issues": []}
 
     def problem(path, error, *, unavailable=False):
         report["issues"].append({"path": str(path), "message": str(error),
@@ -152,6 +153,7 @@ def external_recording(pointer, formats, *, replacement=None):
             raise ValueError("Указатель должен содержать абсолютный путь длительной записи")
         report["stored_path"] = target
         manifest_hash = expected_digest(link, "manifest_sha256")
+        report["manifest_sha256"] = manifest_hash
         tree_hash = expected_digest(link, "tree_sha256") if link["schema"] >= 2 or "tree_sha256" in link else None
         if replacement is not None:
             target = str(replacement)
@@ -191,12 +193,17 @@ def external_recording(pointer, formats, *, replacement=None):
     return report
 
 
+def can_repair_recording(recording):
+    return (recording["status"] == "unavailable" and bool(recording["stored_path"])
+            and bool(recording["pointer_sha256"]) and bool(recording["manifest_sha256"]))
+
+
 def repair_recording_path(recording, folder, *, formats=FORMATS):
     """Verify a replacement against the saved pointer, then change only its target."""
     from .lifecycle import locked
 
     validate_capabilities(formats)
-    if recording["status"] != "unavailable" or not recording["stored_path"] or not recording["pointer_sha256"]:
+    if not can_repair_recording(recording):
         raise ValueError("Выберите недоступную длительную запись из отчёта")
     pointer = Path(recording["pointer"])
     folder = Path(folder)
