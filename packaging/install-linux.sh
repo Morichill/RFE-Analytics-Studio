@@ -14,8 +14,11 @@ fi
 script=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 source=$(dirname -- "$script")
 python=${PYTHON:-python3}
+case "$python" in
+    /*) ;;
+    */*) python="$PWD/$python" ;;
+esac
 "$python" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) and sys.maxsize > 2**32 else "RFE Studio requires 64-bit Python 3.12 or later")'
-set --
 if [ -f "$source/linux-platform" ]; then
     expected=$(cat "$source/linux-platform")
     if [ "$machine" != "$expected" ]; then
@@ -24,7 +27,6 @@ if [ -f "$source/linux-platform" ]; then
     fi
     "$python" -c 'import sys; sys.exit(0 if sys.version_info[:2] == (3, 12) else "This offline package requires Python 3.12. Set PYTHON=python3.12.")'
     test -d "$source/wheelhouse"
-    set -- --no-index --find-links "$source/wheelhouse"
 fi
 version=$(sed -n 's/^VERSION = "\([0-9][0-9.]*\)"$/\1/p' "$source/studio/releases.py")
 test -n "$version"
@@ -44,6 +46,15 @@ trap 'exit 143' TERM
 cp -R "$source/studio" "$source/examples" "$stage/"
 cp "$script/Run Studio.pyw" "$source/requirements.txt" "$source/OPERATOR.md" "$source/OPERATOR.en.md" \
     "$source/ROADMAP-1000.md" "$stage/"
+printf '%s\n' "$machine" > "$stage/linux-platform"
+set -- --data "${STUDIO_DATA:-"$base/Data"}"
+if [ -n "${RFE_PROJECT:-}" ]; then set -- "$@" --project "$RFE_PROJECT"; fi
+if ! (cd "$stage" && "$python" -B -m studio.archive_compatibility "$@"); then
+    printf '%s\n' 'Archive compatibility check failed. The current launcher is unchanged.' >&2
+    exit 2
+fi
+set --
+if [ -f "$source/linux-platform" ]; then set -- --no-index --find-links "$source/wheelhouse"; fi
 "$python" -m venv "$stage/.venv"
 "$stage/.venv/bin/python" -m pip --disable-pip-version-check install --only-binary=:all: "$@" -r "$stage/requirements.txt"
 mv -T -- "$stage" "$target"

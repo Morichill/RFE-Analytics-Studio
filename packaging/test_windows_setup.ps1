@@ -97,6 +97,22 @@ atomic_json(manifest, data)
     $start = Join-Path $Location 'Start Installed.cmd'
     & $start validate $plan --demo --format json
     Assert-NativeExit 'Launch after update'
+    $diagnostics = & $start diagnose-install
+    Assert-NativeExit 'Installation diagnostics after update'
+    if (($diagnostics | Out-String | ConvertFrom-Json).layout -ne 'windows-installed') {
+        throw 'Installation diagnostics did not detect the active installation'
+    }
+
+    $archivedRun = Join-Path $data 'runs\future'
+    New-Item -ItemType Directory -Path $archivedRun -Force | Out-Null
+    $archivedManifest = Join-Path $archivedRun 'manifest.json'
+    '{"schema_version":999}' | Set-Content -Encoding utf8 -LiteralPath $archivedManifest
+    & $runtime -B -m studio.releases rollback $Location
+    Assert-NativeExit 'Reject rollback with incompatible archived run' 2
+    if ((Get-Content -Raw -LiteralPath $pointer | ConvertFrom-Json).version -ne $version) {
+        throw 'Incompatible archive changed the active version'
+    }
+    Remove-Item -LiteralPath $archivedManifest
 
     $future = Join-Path $data 'studio-project.json'
     '{"version": 999}' | Set-Content -Encoding utf8 -LiteralPath $future

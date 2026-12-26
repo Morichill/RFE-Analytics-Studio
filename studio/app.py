@@ -879,6 +879,7 @@ class Studio(QMainWindow):
                               ("Внести отказ…", self.inject_fault), ("Открыть запись обмена…", self.open_replay),
                               ("Начать запись сначала", self.rewind_replay),
                               ("Отключить отказ или повтор", self.reset_simulation_source),
+                              ("Учебные примеры…", self.open_learning_examples),
                               ("Начать учебный сеанс…", self.tutorial)):
             simulation.addAction(title).triggered.connect(action)
         support = self.menuBar().addMenu("Диагностика")
@@ -889,6 +890,8 @@ class Studio(QMainWindow):
                               ("Просмотреть журнал обмена…", self.show_exchange_trace),
                               ("Просмотреть проблемы…", self.show_crashes),
                               ("Диагностика среды…", self.show_environment),
+                              ("Диагностика установки…", self.show_installation_diagnostics),
+                              ("Совместимость архива…", self.show_archive_compatibility),
                               ("Проверить совместимость…", self.show_firmware),
                               ("Показать нагрузку…", self.open_performance),
                               ("Показать узкие места…", self.open_profile_report),
@@ -940,6 +943,7 @@ class Studio(QMainWindow):
         help_action.setShortcut(QKeySequence("F1"))
         help_action.triggered.connect(self.screen_help)
         help_menu.addAction("Начать учебный сеанс…").triggered.connect(self.tutorial)
+        help_menu.addAction("Учебные примеры…").triggered.connect(self.open_learning_examples)
         try:
             self.keys = keymap(json.loads(self.settings.value("keys", "{}", type=str)))
         except ValueError:
@@ -1028,7 +1032,8 @@ class Studio(QMainWindow):
         if bundle:
             location = self.installed_location() or Path(os.environ["LOCALAPPDATA"]) / "Programs" / "RFE Analytics Studio"
             project = self.project.root if self.project else None
-            self.start_job("release_update_check", lambda: check_update(bundle, location, project),
+            archive = self.current_archive()
+            self.start_job("release_update_check", lambda: check_update(bundle, location, project, archive=archive),
                            "Проверка локального обновления…")
 
     def install_release(self):
@@ -1040,7 +1045,9 @@ class Studio(QMainWindow):
         location = self.installed_location() or QFileDialog.getExistingDirectory(self, "Папка установки Studio")
         if location:
             project = self.project.root if self.project else None
-            self.start_job("release_install", lambda: install(bundle, location, project), "Установка офлайн…")
+            archive = self.current_archive()
+            self.start_job("release_install", lambda: install(bundle, location, project, archive=archive),
+                           "Установка офлайн…")
 
     def rollback_release(self):
         from .releases import rollback
@@ -1052,7 +1059,9 @@ class Studio(QMainWindow):
                                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                                 QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes:
             project = self.project.root if self.project else None
-            self.start_job("release_rollback", lambda: rollback(location, project), "Проверка предыдущей версии…")
+            archive = self.current_archive()
+            self.start_job("release_rollback", lambda: rollback(location, project, archive=archive),
+                           "Проверка предыдущей версии…")
 
     def release_log(self):
         location = self.installed_location()
@@ -1182,6 +1191,27 @@ class Studio(QMainWindow):
         close.clicked.connect(dialog.accept)
         layout.addWidget(close)
         dialog.exec()
+
+    def show_installation_diagnostics(self):
+        if self.busy:
+            return
+        from .installation_diagnostics import diagnose_installation
+
+        archive = self.current_archive()
+        data = Path(os.environ["STUDIO_DATA"]) if os.environ.get("STUDIO_DATA") else (
+            self.project.root if self.project else self.state_path)
+        self.start_job("installation_diagnostics", lambda: diagnose_installation(data=data, archive=archive),
+                       "Диагностика установки…")
+
+    def show_archive_compatibility(self):
+        if self.busy:
+            return
+        from .archive_compatibility import check_archives
+
+        project = self.project.root if self.project else None
+        archive = self.current_archive()
+        self.start_job("archive_compatibility", lambda: check_archives(projects=(project,), roots=(archive,)),
+                       "Совместимость архива…")
 
     def toggle_exchange_trace(self, enabled):
         from . import services
@@ -1830,6 +1860,25 @@ class Studio(QMainWindow):
         self.learning_dialog.show()
         self.learning_dialog.raise_()
         self.learning_dialog.activateWindow()
+
+    def open_learning_examples(self):
+        if not self.simulation_available():
+            return
+        from .learning_examples import EXAMPLES, run_example
+
+        examples = {tr(example.title): example for example in EXAMPLES.values()}
+        selected, accepted = QInputDialog.getItem(self, "Учебные примеры", "Выберите пример", list(examples),
+                                                  editable=False)
+        if not accepted:
+            return
+        example = examples[selected]
+        if QMessageBox.question(self, tr(example.title), tr(example.instruction),
+                                QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel,
+                                QMessageBox.StandardButton.Ok) != QMessageBox.StandardButton.Ok:
+            return
+        archive = self.current_archive()
+        self.start_job("learning_example", lambda: run_example(example, archive, self.cancel),
+                       "Учебный прогон…")
 
     def note_learning(self, key):
         if self.demo and self.learning_dialog is not None:
@@ -4692,6 +4741,15 @@ class Studio(QMainWindow):
                 self.show_json("Перенос записи", result)
         elif job == "release_verify":
             self.show_json("Проверенная сборка", result)
+        elif job == "installation_diagnostics" and not self.closed_requested:
+            self.show_json("Диагностика установки", result)
+        elif job == "archive_compatibility" and not self.closed_requested:
+            self.show_json("Совместимость архива", result)
+        elif job == "learning_example":
+            self.status.setText(tr("Учебный прогон сохранён"))
+            self.note_learning("run")
+            if not self.closed_requested:
+                QTimer.singleShot(0, lambda: self.open_archive_folder(result, show_results=True))
         elif job == "release_qualification" and not self.closed_requested:
             try:
                 self.save_qualification(result)
@@ -4710,7 +4768,8 @@ class Studio(QMainWindow):
         elif job == "release_update_check":
             if not self.closed_requested:
                 self.show_json("Локальное обновление", result,
-                               notice="Проверьте версию и совместимость проекта перед установкой офлайн.")
+                               notice=("Архив совместим с выбранной сборкой." if result["archives"]["compatible"]
+                                       else "Обновление заблокировано: архив несовместим с выбранной сборкой."))
         elif job in {"release_install", "release_rollback"}:
             self.status.setText(f"{tr('Активная версия изменена. Перезапустите Studio.')} · {result}")
         else:

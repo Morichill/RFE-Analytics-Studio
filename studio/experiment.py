@@ -9,6 +9,7 @@ from pathlib import Path
 from time import perf_counter as monotonic
 from uuid import uuid4
 
+from .archive_compatibility import CSV_HEADER, LEGACY_CSV_HEADER
 from .formulas import calculate_columns, compile_formula, evaluate, ordered_calculations
 from .datasets import RECORD_MODES, RunDataset
 from .error_details import describe_error
@@ -421,11 +422,6 @@ def timestamp():
 def json_line(stream, data):
     stream.write(json.dumps(data, ensure_ascii=False, allow_nan=False) + "\n")
     stream.flush()
-
-
-LEGACY_CSV_HEADER = ("Время", "Цикл", "Шаг", "Прибор", "Адрес", "Действие", "Измерение",
-                     "Параметр", "Значение", "Ед.", "X", "Y", "Ось X", "Ось Y")
-CSV_HEADER = (*LEGACY_CSV_HEADER, "Источник значения")
 
 
 def csv_result(writer, context, result, calculated=()):

@@ -35,6 +35,36 @@ def bundle(root, version, architecture="win-amd64"):
 
 
 class WindowsReleaseTests(unittest.TestCase):
+    def test_incompatible_archived_run_keeps_current_version_and_data(self):
+        from studio.archive_compatibility import FORMATS
+
+        with TemporaryDirectory() as work, patch("studio.releases.native_platform", return_value="win-amd64"):
+            root = Path(work)
+            first = bundle(root / "first", "1.11.0")
+            second = bundle(root / "second", "1.11.1")
+            location = root / "installed"
+            install(first, location)
+            manifest = second / "release.json"
+            build = json.loads(manifest.read_text(encoding="utf-8"))
+            build["archive_formats"] = FORMATS
+            build["build_id"] = build_id(build)
+            atomic_json(manifest, build)
+            archive = root / "selected output"
+            run = archive / "demo" / "example"
+            run.mkdir(parents=True)
+            record = run / "manifest.json"
+            atomic_json(record, {"schema_version": 999})
+            pointer = location / "active.json"
+            before = (pointer.read_bytes(), record.read_bytes())
+            report = check_update(second, location, archive=archive)["archives"]
+            self.assertFalse(report["compatible"])
+            self.assertEqual(report["format_source"], "release")
+            self.assertEqual(report["issues"][0]["path"], str(record))
+            with self.assertRaisesRegex(ValueError, "manifest.json"):
+                install(second, location, archive=archive)
+            self.assertFalse((location / "versions" / "1.11.1").exists())
+            self.assertEqual((pointer.read_bytes(), record.read_bytes()), before)
+
     def test_deterministic_zip_and_same_version_conflict(self):
         from studio.file_io import file_digest
 

@@ -19,7 +19,8 @@ def main():
     env.pop("STUDIO_PORTABLE", None)
     args = sys.argv[1:]
     console = Path(sys.executable).name.lower() != "pythonw.exe"
-    is_cli = bool(args and args[0] in {"validate", "run", "export", "import-legacy"})
+    is_cli = bool(args and args[0] in {"validate", "run", "export", "import-legacy", "import-metadata",
+                                      "replay-journal", "diagnose-install", "check-archive-update"})
     if pointer.get("project") and not is_cli and not any(arg == "--project" or arg.startswith("--project=") for arg in args):
         args += ["--project", pointer["project"]]
     runtime = release / "runtime" / ("python.exe" if console else "pythonw.exe")

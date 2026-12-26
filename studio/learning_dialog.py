@@ -40,7 +40,9 @@ class LearningDialog(QDialog):
         self.check.clicked.connect(self.advance)
         reset = QPushButton("Сбросить маршрут")
         reset.clicked.connect(self.reset)
-        for button in (self.go, self.check, reset):
+        examples = QPushButton("Учебные примеры…")
+        examples.clicked.connect(self.studio.open_learning_examples)
+        for button in (self.go, self.check, reset, examples):
             actions.addWidget(button)
         layout.addLayout(actions)
         self.routes.currentIndexChanged.connect(self.change_route)

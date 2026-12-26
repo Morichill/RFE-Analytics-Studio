@@ -15,8 +15,9 @@ import sys
 from tempfile import TemporaryDirectory
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
+from .archive_compatibility import FORMATS, check_archives, data_archive_sources, validate_capabilities
 from .file_io import atomic_json, file_digest
-from .project_format import MANIFEST, SUPPORTED_SCHEMAS
+from .project_format import SUPPORTED_SCHEMAS
 from .resource_lock import ResourceBusy, resource_lease
 
 
@@ -143,6 +144,8 @@ def verify_build(path, copy_safe=False, check_host=True):
     if (not isinstance(schemas, list) or not schemas or any(type(schema) is not int or schema < 1 for schema in schemas)
             or not isinstance(listed, dict) or len({name.casefold() for name in listed}) != len(listed)):
         raise ValueError("Состав комплекта отличается от манифеста")
+    if "archive_formats" in data:
+        validate_capabilities(data["archive_formats"])
     required = REQUIRED_FILES if data["schema"] == 2 else tuple(name for name in REQUIRED_FILES if name != "runtime/pythonw.exe")
     if data["schema"] == 2:
         required += (*LAUNCHERS, "packages/PySide6/Qt6Core.dll", "offline-components.json")
@@ -225,7 +228,8 @@ def build(output, runtime_archive, wheelhouse=None, build_version=VERSION, chann
                            stdout=subprocess.DEVNULL)
         packages = {row.metadata["Name"]: row.version for row in distributions(path=[str(target / "packages")])}
         data = {"schema": 2, "version": build_version, "channel": channel, "platform": target_platform,
-                "project_schema": list(SUPPORTED_SCHEMAS), "runtime_sha256": file_digest(runtime_archive),
+                "project_schema": list(SUPPORTED_SCHEMAS), "archive_formats": FORMATS,
+                "runtime_sha256": file_digest(runtime_archive),
                 "python": python_minor, "drivers": COMPONENTS, "packages": dict(sorted(packages.items())),
                 "wheel_inputs": wheel_inputs}
         atomic_json(target / "offline-components.json", {**data, "offline": True})
@@ -281,18 +285,6 @@ def read_pointer(path):
     return data
 
 
-def check_project(project, build, *, optional=False):
-    if project is None:
-        return
-    path = Path(project) / MANIFEST
-    if optional and not path.is_file():
-        return
-    with path.open(encoding="utf-8-sig") as file:
-        version = json.load(file)["version"]
-    if type(version) is not int or version not in build["project_schema"]:
-        raise ValueError(f"Версия формата проекта {version} несовместима с этой сборкой")
-
-
 def data_location(location, current):
     if current.get("data"):
         return Path(current["data"])
@@ -301,10 +293,19 @@ def data_location(location, current):
     return location / "Data"
 
 
-def project_status(location, current, project, data):
-    if project or current.get("project"):
-        check_project(project or current["project"], data)
-    check_project(data_location(location, current), data, optional=True)
+def archive_status(location, current, project, data, archive=None):
+    defaults = data_archive_sources(data_location(location, current))
+    roots = (*defaults.get("roots", ()), archive) if archive else defaults.get("roots", ())
+    report = check_archives(projects=(project, current.get("project"), *defaults.get("projects", ())),
+                            roots=roots, formats=data.get("archive_formats", FORMATS),
+                            project_versions=data["project_schema"])
+    return {**report, "format_source": "release" if "archive_formats" in data else "legacy_baseline"}
+
+
+def require_compatible_archive(location, current, project, data, archive):
+    report = archive_status(location, current, project, data, archive)
+    if not report["compatible"]:
+        raise ValueError("\n".join(f"{row['path']} · {row['message']}" for row in report["issues"]))
 
 
 def append_log(location, action, stage, **details):
@@ -313,11 +314,11 @@ def append_log(location, action, stage, **details):
         log.write(row + "\n")
 
 
-def check_update(source, location, project=None):
+def check_update(source, location, project=None, *, archive=None):
     location = Path(location).resolve()
     current = read_pointer(location / "active.json")
     data = verify_build(source, copy_safe=True)
-    project_status(location, current, project, data)
+    archives = archive_status(location, current, project, data, archive)
     old = current.get("version")
     change = ("new" if old is None else
               ("same" if current.get("build_id") == data["build_id"] else "conflict") if old == data["version"] else
@@ -325,7 +326,7 @@ def check_update(source, location, project=None):
     return {"current": old, "available": data["version"], "change": change, "platform": data["platform"],
             "current_build_id": current.get("build_id"), "build_id": data["build_id"], "channel": data.get("channel"),
             "project_schema": data["project_schema"], "packages": data.get("packages", {}),
-            "drivers": data.get("drivers", {})}
+            "drivers": data.get("drivers", {}), "archives": archives}
 
 
 def copy_release(source, target, data):
@@ -356,7 +357,7 @@ def prepare_launcher(source, location, workspace):
             temporary.replace(target)
 
 
-def install(source, location, project=None):
+def install(source, location, project=None, *, archive=None):
     source, location = Path(source).resolve(), Path(location).resolve()
     if location.is_relative_to(source):
         raise ValueError("Выберите отдельную папку для установки")
@@ -372,7 +373,7 @@ def install(source, location, project=None):
         try:
             data = verify_build(source, copy_safe=True)
             version = data["version"]
-            project_status(location, current, project, data)
+            require_compatible_archive(location, current, project, data, archive)
             if current.get("version") and version_order(version) < version_order(current["version"]):
                 raise ValueError("Комплект старее активной версии. Используйте возврат версии.")
             versions = location / "versions"
@@ -396,7 +397,7 @@ def install(source, location, project=None):
                     prepare_launcher(target, location, workspace)
                 elif not (location / "Start Installed.ps1").exists():
                     shutil.copy2(target / "Start Installed.ps1", location / "Start Installed.ps1")
-                project_status(location, current, project, data)
+                require_compatible_archive(location, current, project, data, archive)
                 if current.get("version") == version and not project:
                     append_log(location, "install", "already_active", version=version)
                     return target
@@ -412,7 +413,7 @@ def install(source, location, project=None):
     return target
 
 
-def rollback(location, project=None):
+def rollback(location, project=None, *, archive=None):
     location = Path(location).resolve()
     pointer = location / "active.json"
     with resource_lease(str(location), "Возврат версии Studio", location / ".install-locks"):
@@ -422,7 +423,7 @@ def rollback(location, project=None):
             if not previous or previous == current["version"]:
                 raise ValueError("Отсутствует предыдущая версия")
             data = verify_build(location / "versions" / previous, copy_safe=True)
-            project_status(location, current, project, data)
+            require_compatible_archive(location, current, project, data, archive)
             append_log(location, "rollback", "checked", version=previous, active=current["version"])
             atomic_json(pointer, {**current, "version": previous, "previous": current["version"],
                                   "build_id": data["build_id"], "time": now(), "action": "rollback"})
@@ -454,6 +455,7 @@ def main(argv=None):
             command.add_argument("bundle", type=Path)
         command.add_argument("location", type=Path)
         command.add_argument("--project", type=Path)
+        command.add_argument("--archive", type=Path)
     args = cli.parse_args(argv)
     try:
         if args.action == "build":
@@ -464,17 +466,18 @@ def main(argv=None):
         elif args.action == "archive":
             result = archive_build(args.bundle, args.output)
         elif args.action == "install":
-            result = install(args.bundle, args.location, args.project)
+            result = install(args.bundle, args.location, args.project, archive=args.archive)
         elif args.action == "check-update":
-            result = check_update(args.bundle, args.location, args.project)
+            result = check_update(args.bundle, args.location, args.project, archive=args.archive)
         else:
-            result = rollback(args.location, args.project)
-        print(json.dumps({"status": "ok", "result": str(result) if isinstance(result, Path) else result},
-                         ensure_ascii=True))
+            result = rollback(args.location, args.project, archive=args.archive)
+        blocked = args.action == "check-update" and not result["archives"]["compatible"]
+        print(json.dumps({"status": "incompatible" if blocked else "ok",
+                          "result": str(result) if isinstance(result, Path) else result}, ensure_ascii=True))
     except (OSError, ValueError, KeyError, ResourceBusy, subprocess.CalledProcessError) as error:
         print(json.dumps({"status": "failed", "error": str(error)}, ensure_ascii=True), file=sys.stderr)
         return 2
-    return 0
+    return 2 if blocked else 0
 
 
 if __name__ == "__main__":

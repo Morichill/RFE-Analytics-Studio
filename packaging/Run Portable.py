@@ -38,7 +38,7 @@ def main(argv=None):
     os.environ["STUDIO_DATA"] = str(data)
     os.environ["STUDIO_PORTABLE"] = "1"
     os.environ.pop("STUDIO_INSTALL_ROOT", None)
-    from studio.app import main as studio_main
+    from studio.__main__ import main as studio_main
 
     return studio_main(args)
 

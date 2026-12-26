@@ -1080,5 +1080,22 @@
   "Запись прервана, результат подтверждён не полностью": "The interrupted change could not be fully confirmed",
   "Откройте папку проекта для совместной работы": "Open a project folder to collaborate",
   "Настройки изменились в другом окне": "The settings changed in another window",
-  "Структура проекта изменилась в другом окне. Откройте проект заново.": "The project layout changed in another window. Reopen the project."
+  "Структура проекта изменилась в другом окне. Откройте проект заново.": "The project layout changed in another window. Reopen the project.",
+  "Диагностика установки": "Installation diagnostics",
+  "Диагностика установки…": "Installation diagnostics…",
+  "Совместимость архива": "Archive compatibility",
+  "Совместимость архива…": "Archive compatibility…",
+  "Архив совместим с выбранной сборкой.": "The archive is compatible with the selected build.",
+  "Обновление заблокировано: архив несовместим с выбранной сборкой.": "Update blocked because the archive is incompatible with the selected build.",
+  "Учебные примеры": "Learning examples",
+  "Учебные примеры…": "Learning examples…",
+  "Выберите пример": "Choose an example",
+  "Учебный прогон…": "Running the learning example…",
+  "Учебный прогон сохранён": "Learning run saved",
+  "Электрический стенд": "Electrical bench",
+  "Сравните показания GW Instek, OWON и Rigol в таблице архива.": "Compare the GW Instek, OWON and Rigol readings in the archive table.",
+  "Два канала осциллографа": "Two oscilloscope channels",
+  "Откройте обе осциллограммы в лаборатории и совместите их по времени.": "Open both waveforms in the lab and align them by time.",
+  "Спектр S-100": "S-100 spectrum",
+  "Найдите пики спектра S-100 на шкале каналов и сравните два цикла.": "Find the S-100 spectrum peaks on the channel axis and compare two cycles."
 }

@@ -17,6 +17,14 @@ In demo mode select Simulation → Virtual sample. The fields accept SI units an
 
 Simulation → Start a guided session opens the current task. Open task section takes you to the relevant panel. Check task confirms a completed goal. Resetting the selected workflow requires confirmation.
 
+In demo mode, choose Help → Learning examples. Select the electrical bench, two oscilloscope channels, or the S-100 spectrum. Studio runs the recipe in a separate simulator session, saves a new run under `demo` in the archive, and opens the results. Select the same example again to repeat it.
+
+## Installation and updates
+
+Diagnostics → Installation diagnostics checks the runtime architecture, program files, dependencies, write access to project and archive directories, and a short simulator run. From a Windows command prompt use `"Start Installed.cmd" diagnose-install`. On Linux run `.venv/bin/python -m studio diagnose-install` from the installed application directory.
+
+Diagnostics → Archive compatibility checks project and local archive formats against the current build. On Windows, Release → Check for updates uses the selected offline bundle. The installers check archive formats before switching versions. For a separate Linux project, pass `RFE_PROJECT="/path/to/project"` to the installer or run `python -m studio check-archive-update --project "/path/to/project"` from the new build. The check reads headers and manifests and flags links to externally stored recordings.
+
 ## Connections
 
 The GW Instek LCR-76100 uses the COM port assigned by Windows. The tested OWON ODP3063 and Rigol DS1202Z-E use USBTMC with NI-VISA. Set USB Device to Computer on the Rigol. The S-100 needs a compatible CCD SDK and a calibration file for the specific spectrometer if the wavelength axis is used.
