@@ -5,8 +5,8 @@ from PySide6.QtWidgets import QHBoxLayout, QTableWidgetItem, QVBoxLayout
 
 from .archive_compatibility import can_repair_recording
 from .localization import tr
-from .localized_widgets import (QComboBox, QDialog, QFileDialog, QLabel, QLineEdit, QPlainTextEdit, QPushButton,
-                                QTableWidget)
+from .localized_widgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QLabel, QLineEdit, QPlainTextEdit,
+                                QPushButton, QTableWidget)
 
 
 SEARCH_STATUS = {"verified": "Копия проверена", "ambiguous": "Несколько копий", "not_found": "Совпадений нет",
@@ -104,6 +104,8 @@ class ArchivePreflightDialog(QDialog):
         for status, label in SEARCH_STATUS.items():
             status_filter.addItem(label, status)
         filters.addWidget(status_filter)
+        selected_only = QCheckBox("Только выбранные")
+        filters.addWidget(selected_only)
         select_unique = QPushButton("Выбрать все однозначные совпадения")
         select_unique.setToolTip("Выбирает единственные проверенные копии во всём предпросмотре")
         filters.addWidget(select_unique)
@@ -116,11 +118,40 @@ class ArchivePreflightDialog(QDialog):
         table.setColumnWidth(0, 250)
         table.setColumnWidth(1, 150)
         layout.addWidget(table)
+        actions = QHBoxLayout()
+        count = QLabel("")
+        clear = QPushButton("Снять весь выбор")
         save = QPushButton("Проверить и сохранить выбранные пути")
-        save.setEnabled(False)
         save.clicked.connect(self.save_batch)
-        layout.addWidget(save)
+        actions.addWidget(count)
+        actions.addStretch()
+        actions.addWidget(clear)
+        actions.addWidget(save)
+        layout.addLayout(actions)
+        copy_choices = []
         unique_choices = []
+
+        def update_selection():
+            selected = len(self.batch_choices)
+            count.setText(tr("Выбрано записей · {0}").format(selected))
+            clear.setEnabled(selected > 0)
+            save.setEnabled(selected > 0)
+
+        def update_visibility(index, row):
+            status = status_filter.currentData()
+            status_matches = status is None or row["status"] == status
+            selection_matches = not selected_only.isChecked() or row["pointer"] in self.batch_choices
+            table.setRowHidden(index, not (status_matches and selection_matches))
+
+        def choose_copy(index, row, path):
+            if path is None:
+                self.batch_choices.pop(row["pointer"], None)
+            else:
+                self.batch_choices[row["pointer"]] = path
+            update_selection()
+            if selected_only.isChecked():
+                update_visibility(index, row)
+
         for index, row in enumerate(rows):
             original = QTableWidgetItem(row["stored_path"])
             original.setToolTip(row["pointer"])
@@ -136,30 +167,30 @@ class ArchivePreflightDialog(QDialog):
                 choices.addItem(path, path)
                 choices.setItemData(choices.count() - 1, path, Qt.ItemDataRole.ToolTipRole)
             choices.currentIndexChanged.connect(
-                lambda _, pointer=row["pointer"], box=choices: self.choose_copy(pointer, box.currentData(), save))
+                lambda _, i=index, entry=row, box=choices: choose_copy(i, entry, box.currentData()))
             table.setCellWidget(index, 2, choices)
+            copy_choices.append(choices)
             if len(row["verified_paths"]) == 1:
                 unique_choices.append(choices)
 
         def filter_rows():
-            status = status_filter.currentData()
             for index, row in enumerate(rows):
-                table.setRowHidden(index, status is not None and row["status"] != status)
+                update_visibility(index, row)
 
         def select_unique_paths():
             for choices in unique_choices:
                 choices.setCurrentIndex(1)
 
+        def clear_choices():
+            for choices in copy_choices:
+                choices.setCurrentIndex(0)
+
         status_filter.currentIndexChanged.connect(filter_rows)
+        selected_only.toggled.connect(filter_rows)
         select_unique.setEnabled(bool(unique_choices))
         select_unique.clicked.connect(select_unique_paths)
-
-    def choose_copy(self, pointer, path, save):
-        if path is None:
-            self.batch_choices.pop(pointer, None)
-        else:
-            self.batch_choices[pointer] = path
-        save.setEnabled(bool(self.batch_choices))
+        clear.clicked.connect(clear_choices)
+        update_selection()
 
     def save_batch(self):
         if self.batch_choices:

@@ -204,7 +204,8 @@ class ArchiveLifecycleTests(unittest.TestCase):
 
         from studio.app import Studio
         from studio.archive_preflight_dialog import ArchivePreflightDialog
-        from studio.localized_widgets import QComboBox, QFileDialog, QPlainTextEdit, QPushButton, QTableWidget
+        from studio.localized_widgets import (QCheckBox, QComboBox, QFileDialog, QLabel, QPlainTextEdit, QPushButton,
+                                              QTableWidget)
 
         base = self.root.resolve()
         medium = base / "Old drive"
@@ -252,6 +253,13 @@ class ArchiveLifecycleTests(unittest.TestCase):
                                      if box.accessibleName() == "Фильтр по статусу")
                 bulk = next(button for button in dialog.findChildren(QPushButton)
                             if button.text() == "Выбрать все однозначные совпадения")
+                clear = next(button for button in dialog.findChildren(QPushButton)
+                             if button.text() == "Снять весь выбор")
+                selected_only = next(box for box in dialog.findChildren(QCheckBox)
+                                     if box.text() == "Только выбранные")
+                count = next(label for label in dialog.findChildren(QLabel)
+                             if label.text() == "Выбрано записей · 0")
+                self.assertFalse(clear.isEnabled())
                 for status, visible in (("ambiguous", {"ambiguous"}), ("not_found", {"missing"}),
                                         ("unverified", {"damaged"}), ("verified", {"unique", "skip"})):
                     status_filter.setCurrentIndex(status_filter.findData(status))
@@ -266,10 +274,30 @@ class ArchiveLifecycleTests(unittest.TestCase):
                 })
                 ambiguous.setCurrentIndex(ambiguous.findData(str(duplicate)))
                 bulk.click()
+                self.assertEqual(count.text(), "Выбрано записей · 3")
+                selected_only.setChecked(True)
+                self.assertEqual({name for name, i in rows.items() if not table.isRowHidden(i)}, {"ambiguous"})
+                status_filter.setCurrentIndex(0)
+                self.assertEqual({name for name, i in rows.items() if not table.isRowHidden(i)},
+                                 {"unique", "ambiguous", "skip"})
+                skip = table.cellWidget(rows["skip"], 2)
+                skip.setCurrentIndex(0)
+                self.assertTrue(table.isRowHidden(rows["skip"]))
+                self.assertEqual(count.text(), "Выбрано записей · 2")
+                status_filter.setCurrentIndex(status_filter.findData("ambiguous"))
+                clear.click()
+                self.assertEqual(count.text(), "Выбрано записей · 0")
+                self.assertEqual(dialog.batch_choices, {})
+                self.assertTrue(all(table.isRowHidden(i) for i in rows.values()))
+                self.assertFalse(clear.isEnabled())
+                self.assertFalse(save.isEnabled())
+                self.assertIsNone(table.cellWidget(rows["unique"], 2).currentData())
+                self.assertIsNone(ambiguous.currentData())
+                selected_only.setChecked(False)
                 status_filter.setCurrentIndex(0)
                 self.assertFalse(any(table.isRowHidden(i) for i in rows.values()))
-                self.assertEqual(ambiguous.currentData(), str(duplicate))
-                table.cellWidget(rows["skip"], 2).setCurrentIndex(0)
+                ambiguous.setCurrentIndex(ambiguous.findData(str(duplicate)))
+                table.cellWidget(rows["unique"], 2).setCurrentIndex(1)
                 part = next(targets["unique"].glob("part-*.jsonl"))
                 part.write_bytes(part.read_bytes() + b"\n")
                 save.click()

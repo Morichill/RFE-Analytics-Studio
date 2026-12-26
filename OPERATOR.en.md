@@ -33,6 +33,8 @@ For several recordings, choose Preview recording search and select a common fold
 
 Filtering by status preserves your selections. Select all unambiguous matches selects recordings with exactly one verified copy across the entire preview, including rows hidden by the filter. Choose the copy manually for recordings with multiple matches.
 
+Selected only shows the selected recordings that match the status filter. The counter includes all selected recordings. Clear all selections clears your choices across the entire preview, including hidden rows.
+
 ## Connections
 
 The GW Instek LCR-76100 uses the COM port assigned by Windows. The tested OWON ODP3063 and Rigol DS1202Z-E use USBTMC with NI-VISA. Set USB Device to Computer on the Rigol. The S-100 needs a compatible CCD SDK and a calibration file for the specific spectrometer if the wavelength axis is used.
