@@ -197,14 +197,14 @@ class ArchiveLifecycleTests(unittest.TestCase):
             window.close()
             app.processEvents()
 
-    def test_update_report_batch_search_only_saves_unique_verified_paths(self):
+    def test_update_report_batch_preview_saves_only_chosen_copies_after_recheck(self):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         from PySide6.QtCore import QSettings
         from PySide6.QtWidgets import QApplication
 
         from studio.app import Studio
         from studio.archive_preflight_dialog import ArchivePreflightDialog
-        from studio.localized_widgets import QFileDialog, QPlainTextEdit, QPushButton
+        from studio.localized_widgets import QFileDialog, QPlainTextEdit, QPushButton, QTableWidget
 
         base = self.root.resolve()
         medium = base / "Old drive"
@@ -212,7 +212,7 @@ class ArchiveLifecycleTests(unittest.TestCase):
         search = base / "Восстановленные копии"
         nested = search / "2024" / "January"
         nested.mkdir(parents=True)
-        recordings = {name: self.recording() for name in ("unique", "ambiguous", "damaged", "missing")}
+        recordings = {name: self.recording() for name in ("unique", "ambiguous", "damaged", "missing", "skip")}
         originals, targets = {}, {}
         for name, recording in recordings.items():
             path = move_recording(recording, medium, 0, "2099-12-31")
@@ -238,7 +238,24 @@ class ArchiveLifecycleTests(unittest.TestCase):
             views.append(json.loads(dialog.findChild(QPlainTextEdit).toPlainText()))
             if len(views) == 1:
                 next(button for button in dialog.findChildren(QPushButton)
-                     if button.text() == "Найти и сохранить пути…").click()
+                     if button.text() == "Предпросмотр поиска…").click()
+            elif len(views) == 2:
+                for name, recording in recordings.items():
+                    self.assertEqual((recording / "recording-location.json").read_bytes(), originals[name])
+                table = dialog.findChild(QTableWidget)
+                save = next(button for button in dialog.findChildren(QPushButton)
+                            if button.text() == "Проверить и сохранить выбранные пути")
+                self.assertFalse(save.isEnabled())
+                for name, target in (("unique", targets["unique"]), ("ambiguous", duplicate)):
+                    original = json.loads(originals[name])["target"]
+                    row = next(i for i in range(table.rowCount()) if table.item(i, 0).text() == original)
+                    combo = table.cellWidget(row, 2)
+                    choice = combo.findData(str(target))
+                    self.assertGreater(choice, 0)
+                    combo.setCurrentIndex(choice)
+                part = next(targets["unique"].glob("part-*.jsonl"))
+                part.write_bytes(part.read_bytes() + b"\n")
+                save.click()
             return dialog.result()
 
         try:
@@ -247,26 +264,29 @@ class ArchiveLifecycleTests(unittest.TestCase):
             ):
                 window.start_archive_preflight("release_update_check", preflight)
                 until = monotonic() + 25
-                while len(views) < 2 and monotonic() < until:
+                while len(views) < 3 and monotonic() < until:
                     app.processEvents()
-            self.assertEqual(len(views), 2)
-            final = views[1]
-            result = final["path_check"]["search"]
-            self.assertEqual((result["saved"], result["total"]), (1, 4))
-            by_pointer = {Path(row["pointer"]).parent: row for row in result["recordings"]}
-            self.assertEqual(by_pointer[recordings["unique"]]["status"], "saved")
+            self.assertEqual(len(views), 3)
+            preview = views[1]["path_check"]["preview"]
+            by_pointer = {Path(row["pointer"]).parent: row for row in preview["recordings"]}
+            self.assertEqual(by_pointer[recordings["unique"]]["status"], "verified")
             self.assertEqual(by_pointer[recordings["unique"]]["rejected_paths"][0]["path"], str(bad_copy))
             multiple = by_pointer[recordings["ambiguous"]]
             self.assertEqual(multiple["status"], "ambiguous")
             self.assertEqual(set(multiple["verified_paths"]), {str(targets["ambiguous"]), str(duplicate)})
             self.assertEqual(by_pointer[recordings["damaged"]]["status"], "unverified")
             self.assertEqual(by_pointer[recordings["missing"]]["status"], "not_found")
-            self.assertEqual(locate_recording(recordings["unique"]), targets["unique"])
-            for name in ("ambiguous", "damaged", "missing"):
+            final = views[2]
+            result = final["path_check"]["batch_result"]
+            self.assertEqual((result["saved"], result["total"]), (1, 2))
+            failed = next(row for row in result["recordings"] if not row["saved"])
+            self.assertEqual(Path(failed["pointer"]).parent, recordings["unique"])
+            self.assertEqual(locate_recording(recordings["ambiguous"]), duplicate)
+            for name in ("unique", "damaged", "missing", "skip"):
                 self.assertEqual((recordings[name] / "recording-location.json").read_bytes(), originals[name])
             self.assertEqual(final["report"]["available"], "1.11.1")
             self.assertFalse(final["report"]["archives"]["compatible"])
-            self.assertEqual(len(final["report"]["archives"]["unavailable_paths"]), 3)
+            self.assertEqual(len(final["report"]["archives"]["unavailable_paths"]), 4)
         finally:
             window.close()
             app.processEvents()

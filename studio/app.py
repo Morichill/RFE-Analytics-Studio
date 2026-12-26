@@ -1213,31 +1213,37 @@ class Studio(QMainWindow):
         self.start_archive_preflight("archive_compatibility",
                                      lambda: check_archives(projects=(project,), roots=(archive,)))
 
-    def start_archive_preflight(self, job, check, report=None, selection=None, batch_folder=None):
+    def start_archive_preflight(self, job, check, report=None, selection=None, batch_folder=None, *, batch_apply=None):
         from .archive_compatibility import FORMATS, repair_recording_path
-        from .archive_recording_search import search_and_repair_recordings
+        from .archive_recording_search import preview_recording_search, save_recording_choices
 
         def work():
-            if selection is None and batch_folder is None:
+            if selection is None and batch_folder is None and batch_apply is None:
                 return check(), check, None
             formats = report.get("archive_formats", FORMATS)
+            archives = report["archives"] if job == "release_update_check" else report
             try:
-                if batch_folder is not None:
-                    archives = report["archives"] if job == "release_update_check" else report
-                    search = search_and_repair_recordings(archives["external_recordings"], batch_folder,
-                                                          formats=formats)
-                    attempt = {"saved": search["saved"] > 0, "search": search}
+                if batch_apply is not None:
+                    preview, choices = batch_apply
+                    batch = save_recording_choices(archives["external_recordings"], preview, choices, formats=formats)
+                    attempt = {"saved": batch["saved"] > 0, "batch_result": batch}
+                elif batch_folder is not None:
+                    preview = preview_recording_search(archives["external_recordings"], batch_folder, formats=formats)
+                    attempt = {"saved": False, "preview": preview}
                 else:
                     recording, folder = selection
                     attempt = repair_recording_path(recording, folder, formats=formats)
             except (OSError, ValueError, RuntimeError) as error:
-                path = batch_folder if batch_folder is not None else selection[1]
-                attempt = {"saved": False, "batch": batch_folder is not None, "path": path, "message": str(error)}
+                path = batch_apply[0]["folder"] if batch_apply is not None else batch_folder
+                attempt = {"saved": False, "batch": path is not None,
+                           "path": path if path is not None else selection[1], "message": str(error)}
             updated = check() if attempt["saved"] else report
             return updated, check, attempt
 
         message = "Проверка локального обновления…" if job == "release_update_check" else "Совместимость архива…"
-        if batch_folder is not None:
+        if batch_apply is not None:
+            message = "Проверка выбранных путей…"
+        elif batch_folder is not None:
             message = "Поиск длительных записей…"
         elif selection is not None:
             message = "Проверка нового пути…"
@@ -1252,7 +1258,9 @@ class Studio(QMainWindow):
         title = "Локальное обновление" if update else "Совместимость архива"
         dialog = ArchivePreflightDialog(title, result, result["archives"] if update else result, self, attempt=attempt)
         if dialog.exec() and not self.busy:
-            self.start_archive_preflight(job, check, result, dialog.selection, dialog.batch_folder)
+            batch_apply = (attempt["preview"], dialog.batch_selection) if dialog.batch_selection else None
+            self.start_archive_preflight(job, check, result, dialog.selection, dialog.batch_folder,
+                                         batch_apply=batch_apply)
 
     def toggle_exchange_trace(self, enabled):
         from . import services

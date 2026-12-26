@@ -1,11 +1,16 @@
 import json
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout
+from PySide6.QtWidgets import QHBoxLayout, QTableWidgetItem, QVBoxLayout
 
 from .archive_compatibility import can_repair_recording
 from .localization import tr
-from .localized_widgets import QComboBox, QDialog, QFileDialog, QLabel, QLineEdit, QPlainTextEdit, QPushButton
+from .localized_widgets import (QComboBox, QDialog, QFileDialog, QLabel, QLineEdit, QPlainTextEdit, QPushButton,
+                                QTableWidget)
+
+
+SEARCH_STATUS = {"verified": "Копия проверена", "ambiguous": "Несколько копий", "not_found": "Совпадений нет",
+                 "unverified": "Проверка не пройдена", "error": "Ошибка чтения"}
 
 
 class ArchivePreflightDialog(QDialog):
@@ -15,6 +20,8 @@ class ArchivePreflightDialog(QDialog):
         self.resize(820, 560)
         self.selection = None
         self.batch_folder = None
+        self.batch_choices = {}
+        self.batch_selection = None
         layout = QVBoxLayout(self)
         count = len(report["unavailable_paths"])
         if count:
@@ -26,16 +33,20 @@ class ArchivePreflightDialog(QDialog):
         summary = QLabel(tr(notice).format(count))
         summary.setWordWrap(True)
         layout.addWidget(summary)
+        preview = attempt.get("preview") if attempt else None
         if attempt:
-            if "search" in attempt:
-                search = attempt["search"]
-                outcome = tr("Пакетный поиск завершён. Сохранено путей · {0} из {1}.").format(
-                    search["saved"], search["total"])
+            if preview is not None:
+                outcome = "Выберите копии, пути к которым нужно сохранить."
+            elif "batch_result" in attempt:
+                batch = attempt["batch_result"]
+                outcome = tr("Сохранено выбранных путей · {0} из {1}.").format(batch["saved"], batch["total"])
             elif attempt.get("batch"):
                 outcome = "Пакетный поиск не завершён."
             else:
                 outcome = "Новый путь сохранён." if attempt["saved"] else "Новый путь не сохранён."
             layout.addWidget(QLabel(outcome))
+        if preview is not None:
+            self.add_batch_preview(layout, preview)
 
         text = QPlainTextEdit(json.dumps({"path_check": attempt, "report": result} if attempt else result,
                                          ensure_ascii=False, indent=2))
@@ -71,7 +82,7 @@ class ArchivePreflightDialog(QDialog):
             self.path.textChanged.connect(lambda value: apply.setEnabled(bool(value.strip())))
             self.recording.currentIndexChanged.connect(self.path.clear)
             actions.addWidget(apply)
-            batch = QPushButton("Найти и сохранить пути…")
+            batch = QPushButton("Предпросмотр поиска…")
             batch.setToolTip("Искать недоступные записи в папке и её подпапках")
             batch.clicked.connect(self.search_folder)
             actions.addWidget(batch)
@@ -83,6 +94,48 @@ class ArchivePreflightDialog(QDialog):
         actions.addWidget(retry)
         actions.addWidget(close)
         layout.addLayout(actions)
+
+    def add_batch_preview(self, layout, preview):
+        table = QTableWidget(len(preview["recordings"]), 3)
+        table.setHorizontalHeaderLabels(("Недоступная запись", "Статус", "Копия для сохранения"))
+        table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        table.horizontalHeader().setStretchLastSection(True)
+        table.setColumnWidth(0, 250)
+        table.setColumnWidth(1, 150)
+        layout.addWidget(table)
+        save = QPushButton("Проверить и сохранить выбранные пути")
+        save.setEnabled(False)
+        save.clicked.connect(self.save_batch)
+        layout.addWidget(save)
+        for index, row in enumerate(preview["recordings"]):
+            original = QTableWidgetItem(row["stored_path"])
+            original.setToolTip(row["pointer"])
+            table.setItem(index, 0, original)
+            table.setItem(index, 1, QTableWidgetItem(tr(SEARCH_STATUS[row["status"]])))
+            if not row["verified_paths"]:
+                continue
+            choices = QComboBox()
+            choices.setAccessibleName("Копия для сохранения")
+            choices.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            choices.addItem("Пропустить")
+            for path in row["verified_paths"]:
+                choices.addItem(path, path)
+                choices.setItemData(choices.count() - 1, path, Qt.ItemDataRole.ToolTipRole)
+            choices.currentIndexChanged.connect(
+                lambda _, pointer=row["pointer"], box=choices: self.choose_copy(pointer, box.currentData(), save))
+            table.setCellWidget(index, 2, choices)
+
+    def choose_copy(self, pointer, path, save):
+        if path is None:
+            self.batch_choices.pop(pointer, None)
+        else:
+            self.batch_choices[pointer] = path
+        save.setEnabled(bool(self.batch_choices))
+
+    def save_batch(self):
+        if self.batch_choices:
+            self.batch_selection = dict(self.batch_choices)
+            self.accept()
 
     def browse(self):
         folder = QFileDialog.getExistingDirectory(self, "Новая папка длительной записи", self.path.text())
