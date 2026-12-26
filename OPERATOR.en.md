@@ -47,7 +47,9 @@ Revision history shows the author and time of each save. Select a saved revision
 
 Open legacy TXT previews the format, encoding and record count. For a headerless CCD Tool table, select its X axis. For comma-separated CSV, select the delimiter explicitly. The archive retains the source file and its checksum.
 
-Export to Excel and Export to Parquet take the whole run or the selected series. A trace uses the selected cycle. Excel splits data across worksheets at the row limit. The `row_index` column in Parquet is the original dataset row number.
+Export to Excel, Export to CSV and Export to Parquet take the whole run or the selected series. A trace uses the selected cycle. Excel splits data across worksheets at the row limit. CSV and Parquet share a schema, and `row_index` is the original dataset row number. Each CSV or Parquet file has a companion provenance JSON. Use Export data provenance for a standalone report.
+
+To attach a LIMS identifier, order number or measurement conditions to an open run, select Import external metadata and choose a JSON object. The provenance report includes the imported fields, source filename and checksums.
 
 Save vector plot accepts width, height, background color and font. The plot identifies the run and, for traces, the cycle. Batch export adds a numeric suffix on name collisions and records each file's outcome in a manifest.
 

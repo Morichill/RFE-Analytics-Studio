@@ -2,6 +2,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import sysconfig
 from tempfile import TemporaryDirectory
 from threading import Event
 import unittest
@@ -91,7 +92,6 @@ class DataExchangeTests(unittest.TestCase):
             self.assertEqual(entries[2]["output"], original.stem + "-3.xlsx")
 
     def test_parquet_preserves_original_indices_and_vector_exports(self):
-        import pyarrow.parquet as pq
         from PySide6.QtSvg import QSvgRenderer
         from PySide6.QtWidgets import QApplication
         from studio.vector_plot import export_vector
@@ -108,20 +108,34 @@ class DataExchangeTests(unittest.TestCase):
             series = next(row for row in index_run(run) if row.trace)
             path = root / "scope.parquet"
             export_parquet(run, path, selection=ExportSelection(series, 2))
-            table = pq.read_table(path)
-            self.assertEqual(table.schema.metadata[b"rfe_schema"], b"2")
-            self.assertEqual(table.num_rows, 1200)
-            self.assertEqual(set(table["cycle"].to_pylist()), {2})
-            self.assertGreater(table["row_index"][0].as_py(), 1200)
+            if sysconfig.get_platform() == "win-arm64":
+                import duckdb
+
+                with duckdb.connect() as db:
+                    rows = db.execute("SELECT cycle, row_index, x, y FROM read_parquet(?)", [str(path)]).fetchall()
+                    metadata = dict(db.execute("SELECT key, value FROM parquet_kv_metadata(?)", [str(path)]).fetchall())
+                cycles, indices, x, y = zip(*rows, strict=True)
+                engine = "duckdb"
+            else:
+                import pyarrow.parquet as pq
+
+                table = pq.read_table(path)
+                metadata = table.schema.metadata
+                cycles, indices, x, y = (table[name].to_pylist() for name in ("cycle", "row_index", "x", "y"))
+                engine = "pyarrow"
+            self.assertEqual(metadata[b"rfe_schema"], b"2")
+            self.assertEqual(len(indices), 1200)
+            self.assertEqual(set(cycles), {2})
+            self.assertGreater(indices[0], 1200)
             svg, pdf = root / "scope.svg", root / "scope.pdf"
-            axes = (table["x"].to_pylist(), table["y"].to_pylist(), ("Time", "Voltage"), "Capture")
+            axes = (list(x), list(y), ("Time", "Voltage"), "Capture")
             for output in (svg, pdf):
                 export_vector(output, *axes, subtitle="Source run / cycle 2", font="Missing font")
             self.assertTrue(QSvgRenderer(str(svg)).isValid())
             self.assertIn(b"Source run / cycle 2", svg.read_bytes())
             self.assertTrue(pdf.read_bytes().startswith(b"%PDF-"))
-            with patch.dict("sys.modules", {"pyarrow": None}):
-                with self.assertRaisesRegex(RuntimeError, "pyarrow"):
+            with patch.dict("sys.modules", {engine: None}):
+                with self.assertRaisesRegex(RuntimeError, engine):
                     export_parquet(run, root / "unavailable.parquet")
             self.assertFalse((root / "unavailable.parquet").exists())
         app.processEvents()

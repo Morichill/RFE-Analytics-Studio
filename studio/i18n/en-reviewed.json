@@ -1033,5 +1033,15 @@
   "Требуется выбор канала на приборе": "The instrument requires channel selection",
   "Канал отсутствует во встроенном профиле": "Channel is missing from the built-in profile",
   "Описание канала": "Channel description",
-  "Разбор команд профиля": "Profile command parsing"
+  "Разбор команд профиля": "Profile command parsing",
+  "Экспорт в CSV": "Export to CSV",
+  "Импорт внешних метаданных…": "Import external metadata…",
+  "Экспорт происхождения данных…": "Export data provenance…",
+  "Происхождение данных": "Data provenance",
+  "Происхождение данных экспортировано": "Data provenance exported",
+  "Внешние метаданные": "External metadata",
+  "Внешние метаданные добавлены": "External metadata added",
+  "Эти метаданные уже импортированы": "This metadata has already been imported",
+  "Внешние метаданные должны быть непустым объектом JSON": "External metadata must be a non-empty JSON object",
+  "Исходный файл изменился во время импорта метаданных": "The source file changed while importing metadata"
 }

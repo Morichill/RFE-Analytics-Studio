@@ -359,6 +359,8 @@ class ResultsPage(QWidget):
     legacy_requested = Signal()
     export_runs_requested = Signal()
     export_one_requested = Signal(object, object, object, str)
+    external_metadata_requested = Signal(object)
+    provenance_requested = Signal(object)
     simulation_requested = Signal(object, object, int, object, object)
 
     def __init__(self):
@@ -477,7 +479,10 @@ class ResultsPage(QWidget):
                                  ("Открыть исходный прогон", self.open_repeat_source),
                                  ("Собрать обзор", self.bundle), ("Сохранить векторный график", self.save_vector),
                                  ("Открыть старый TXT", self.legacy_requested.emit),
+                                 ("Импорт внешних метаданных…", lambda: self.external_metadata_requested.emit(self.visible_run)),
+                                 ("Экспорт происхождения данных…", lambda: self.provenance_requested.emit(self.visible_run)),
                                  ("Экспорт в Excel", lambda: self.export_current("xlsx")),
+                                 ("Экспорт в CSV", lambda: self.export_current("csv")),
                                  ("Экспорт в Parquet", lambda: self.export_current("parquet")),
                                  ("Экспортировать группу", self.export_runs_requested.emit)):
             menu.addAction(caption).triggered.connect(handler)

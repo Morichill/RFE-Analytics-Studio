@@ -9,3 +9,4 @@ psutil>=5.9,<9
 zeroconf>=0.130,<1
 openpyxl>=3.1,<4
 pyarrow>=19,<28; sys_platform != "win32" or platform_machine != "ARM64"
+duckdb>=1.5,<2; sys_platform == "win32" and platform_machine == "ARM64"

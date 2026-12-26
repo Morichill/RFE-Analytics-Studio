@@ -2,7 +2,7 @@
 setlocal
 cd /d "%~dp0"
 if not exist ".studio-env\Scripts\python.exe" goto create
-".studio-env\Scripts\python.exe" -c "from PySide6 import QtCore; import openpyxl, pyarrow, pyqtgraph, serial, pyvisa_py" >nul 2>nul
+".studio-env\Scripts\python.exe" -c "from PySide6 import QtCore; import importlib, openpyxl, pyqtgraph, serial, sysconfig, pyvisa_py; importlib.import_module('duckdb' if sysconfig.get_platform() == 'win-arm64' else 'pyarrow')" >nul 2>nul
 if errorlevel 1 goto install
 goto launch
 

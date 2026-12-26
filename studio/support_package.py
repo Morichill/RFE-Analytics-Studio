@@ -16,7 +16,7 @@ SUPPORT_LOGS = {
 SAFE_TOKEN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.+:-]{0,95}")
 SAFE_TIME = re.compile(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:[+-]\d\d:\d\d|Z)?")
 PACKAGES = ("PySide6", "PySide6-Essentials", "numpy", "pyqtgraph", "pyserial", "PyVISA", "PyVISA-py",
-            "openpyxl", "pyarrow")
+            "openpyxl", "pyarrow", "duckdb")
 
 
 @dataclass(frozen=True)

@@ -34,7 +34,7 @@ from .connection_dialog import ConnectionDialog
 from .edit_history import EditHistory, EditState
 from .experiment import MAX_RECIPE_STEPS, Recipe, Step, bind_recipe, export_results, json_line, run_recipe, timestamp
 from .datasets import atomic_json, inspect_dataset
-from .data_export import ExportSelection, batch_export, export_run
+from .data_export import ExportSelection, batch_export, export_provenance, export_run
 from .legacy_import import LegacyOptions, read_legacy, save_legacy
 from .flow import compile_flow
 from .instruments import Instruments
@@ -409,6 +409,8 @@ class Studio(QMainWindow):
                 page.legacy_requested.connect(self.open_legacy)
                 page.export_runs_requested.connect(self.export_runs)
                 page.export_one_requested.connect(self.export_one_run)
+                page.external_metadata_requested.connect(self.import_external_metadata)
+                page.provenance_requested.connect(self.export_run_provenance)
                 page.reference_requested.connect(self.reference_job)
                 page.review_requested.connect(self.review_job)
             else:
@@ -3345,6 +3347,28 @@ class Studio(QMainWindow):
             self.start_job("archive_legacy_preview", lambda: (read_legacy(source, options), output),
                            "Чтение старого файла…")
 
+    def import_external_metadata(self, run):
+        from .run_provenance import import_external_metadata
+
+        if self.busy or run is None:
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "Импорт внешних метаданных…", "", "JSON (*.json)")
+        if path:
+            self.start_job("archive_external_metadata", lambda: import_external_metadata(run.directory, path),
+                           "Импорт внешних метаданных…")
+
+    def export_run_provenance(self, run):
+        if self.busy or run is None:
+            return
+        filename, _ = QFileDialog.getSaveFileName(self, "Экспорт происхождения данных…",
+                                                  f"{run.directory.name}.provenance.json", "JSON (*.json)")
+        if filename:
+            target = Path(filename)
+            if target.suffix.casefold() != ".json":
+                target = target.with_name(target.name + ".json")
+            self.start_job("archive_export_provenance", lambda: export_provenance(run.directory, target),
+                           "Экспорт происхождения данных…")
+
     def export_one_run(self, run, series, cycle, format_name):
         if self.busy:
             return
@@ -3378,7 +3402,9 @@ class Studio(QMainWindow):
         layout.addWidget(listing)
         format_box = QComboBox()
         format_box.addItem("Excel XLSX", "xlsx")
+        format_box.addItem("CSV", "csv")
         format_box.addItem("Parquet", "parquet")
+        format_box.addItem("Происхождение данных", "provenance")
         layout.addWidget(format_box)
         naming = QComboBox()
         naming.addItem("Имя папки и название прогона", "archive-title")
@@ -4566,6 +4592,14 @@ class Studio(QMainWindow):
         elif job == "archive_export_one":
             filename, report = result
             self.status.setText(f"Экспортировано строк: {report['rows']} · {filename}")
+        elif job == "archive_external_metadata":
+            path, record, added = result
+            message = tr("Внешние метаданные добавлены" if added else "Эти метаданные уже импортированы")
+            self.status.setText(f"{message} · {path}")
+            if not self.closed_requested:
+                self.show_json("Внешние метаданные", record, notice=message)
+        elif job == "archive_export_provenance":
+            self.status.setText(f"{tr('Происхождение данных экспортировано')} · {result['provenance']}")
         elif job == "archive_recording_parts":
             if not self.closed_requested:
                 self.show_json("Части длительной записи", result)
@@ -4673,7 +4707,7 @@ class Studio(QMainWindow):
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    if argv and argv[0] in {"validate", "run", "export", "import-legacy", "replay-journal"}:
+    if argv and argv[0] in {"validate", "run", "export", "import-legacy", "import-metadata", "replay-journal"}:
         from .cli import main as command
         return command(argv)
     parser = argparse.ArgumentParser(description="RFE Analytics Studio")

@@ -15,7 +15,7 @@ from types import SimpleNamespace
 from pyvisa.errors import VisaIOError
 
 from .cli_output import EventOutput
-from .data_export import batch_export
+from .data_export import EXPORT_FORMATS, batch_export
 from .datasets import atomic_json
 from .error_details import describe_error
 from .exchange_replay import ExchangeRecorder, Replay
@@ -28,6 +28,7 @@ from .model import Cancelled, pause
 from .projects import MANIFEST, load_project, project_root_for
 from .recovery import DiskGuard
 from .run_events import RunEvents
+from .run_provenance import import_external_metadata
 from .simulator import Simulator
 from .simulation_tools import Fault, VirtualSample
 from .stands import Stand, StandStore
@@ -184,7 +185,7 @@ def parser():
     export = commands.add_parser("export")
     export.add_argument("runs", type=Path, nargs="+")
     export.add_argument("--output", type=Path, required=True)
-    export.add_argument("--kind", choices=("xlsx", "parquet"), action="append", required=True)
+    export.add_argument("--kind", choices=EXPORT_FORMATS, action="append", required=True)
     export.add_argument("--naming", choices=("archive-title", "title"), default="archive-title")
     export.add_argument("--format", choices=FORMATS, default="json")
     legacy = commands.add_parser("import-legacy")
@@ -194,6 +195,10 @@ def parser():
     legacy.add_argument("--encoding", choices=("auto", "utf-8", "cp1251", "utf-16"), default="auto")
     legacy.add_argument("--delimiter", choices=("auto", "comma"), default="auto")
     legacy.add_argument("--format", choices=FORMATS, default="json")
+    attachment = commands.add_parser("import-metadata", help="Привязать внешний JSON к архивному прогону")
+    attachment.add_argument("run", type=Path)
+    attachment.add_argument("metadata", type=Path)
+    attachment.add_argument("--format", choices=FORMATS, default="json")
     playback = commands.add_parser("replay-journal", help="Повторить журнал прогона на симуляторе")
     playback.add_argument("journal", type=Path)
     playback.add_argument("--speed", type=float, default=0, help="Скорость от 0 до 10, ноль без задержек")
@@ -567,8 +572,10 @@ def export_command(args, emit):
             diagnostics.append(diagnostic("export_format_failed", str(error), kind=kind))
     status = "failed" if diagnostics else "completed"
     files = [str(root / row["output"]) for row in entries if row["output"]]
+    provenance_files = [str(root / row["provenance"]) for row in entries if row.get("provenance")]
     return finish(emit, "export", status, code="export_failed" if diagnostics else None, diagnostics=diagnostics,
-                  manifest=manifests[0] if manifests else None, manifests=manifests, files=files, entries=entries)
+                  manifest=manifests[0] if manifests else None, manifests=manifests, files=files, entries=entries,
+                  provenance_files=provenance_files)
 
 
 def import_command(args, emit):
@@ -608,11 +615,22 @@ def replay_journal_command(args, emit):
     return finish(emit, "replay-journal", "completed", **summary)
 
 
+def import_metadata_command(args, emit):
+    try:
+        path, record, added = import_external_metadata(args.run, args.metadata)
+    except (OSError, ValueError, RuntimeError) as error:
+        code = "metadata_import_failed"
+        return finish(emit, args.command, "invalid", code=code, diagnostics=[diagnostic(code, str(error))])
+    return finish(emit, args.command, "completed", archive=str(args.run.resolve()), metadata=str(path),
+                  added=added, source_sha256=record["source_sha256"], results_sha256=record["results_sha256"])
+
+
 def main(argv):
     try:
         args = parser().parse_args(argv)
     except CliError as error:
-        command = argv[0] if argv and argv[0] in {"validate", "run", "export", "import-legacy", "replay-journal"} else "cli"
+        commands = {"validate", "run", "export", "import-legacy", "import-metadata", "replay-journal"}
+        command = argv[0] if argv and argv[0] in commands else "cli"
         return finish(EventOutput(requested_format(argv)), command, "invalid", code=error.code,
                       diagnostics=[diagnostic(error.code, str(error))], error=str(error))
     emit = EventOutput(args.format)
@@ -620,6 +638,8 @@ def main(argv):
         return export_command(args, emit)
     if args.command == "import-legacy":
         return import_command(args, emit)
+    if args.command == "import-metadata":
+        return import_metadata_command(args, emit)
     if args.command == "replay-journal":
         return replay_journal_command(args, emit)
     return scenario_command(args, emit)
