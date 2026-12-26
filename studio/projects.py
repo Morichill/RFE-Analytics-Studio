@@ -171,7 +171,7 @@ def load_project(root, migrate=False, expected=None):
     if changes:
         if not migrate:
             raise ValueError("У проекта старая версия. Сначала выполните миграцию в меню «Проект»")
-        with resource_lease(str(source), "Миграция проекта", root / ".project-locks"):
+        with resource_lease(MANIFEST, "Миграция проекта", root / ".project-locks"):
             if source.read_bytes() != raw or (expected is not None and expected != sha256(raw).hexdigest()):
                 raise ValueError("Манифест изменился. Откройте предпросмотр заново")
             version = json.loads(raw.decode("utf-8-sig"))["version"]
@@ -187,16 +187,10 @@ def load_project(root, migrate=False, expected=None):
     return project
 
 
-def update_project(project, title, view, default_plan):
-    source = project.root / MANIFEST
-    with resource_lease(str(source), "Редактирование проекта", project.root / ".project-locks"):
-        if load_project(project.root) != project:
-            raise ValueError("Проект изменился в другом окне. Откройте его заново")
-        updated = replace(project, title=title.strip(), view=view, default_plan=default_plan).validate()
-        if updated.plan and not updated.plan.is_file():
-            raise ValueError("Выбранный план по умолчанию отсутствует")
-        updated.save()
-    return updated
+def update_project(project, title, view, default_plan, *, actor="", resolutions=None):
+    from .teamwork import update_shared_settings
+
+    return update_shared_settings(project, title, view, default_plan, actor=actor, resolutions=resolutions)
 
 
 def project_root_for(path):
@@ -360,6 +354,11 @@ def prepare_project(root, title, source=None, archive=False, template=False, *, 
             for name in selected:
                 if (source.state / name).exists():
                     copy_path(source.state / name, target.state / name)
+            if mode == "copy":
+                from .teamwork import TEAM_STATE, team_state
+
+                if (source.state / TEAM_STATE).is_file():
+                    team_state(source).write(target.state / TEAM_STATE)
             if selection.plans and source.plans.exists():
                 copy_path(source.plans, target.plans)
                 rewrite_plan_files(target.plans, source.root.resolve())

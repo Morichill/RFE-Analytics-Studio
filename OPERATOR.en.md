@@ -31,6 +31,10 @@ Open a working folder from the Project menu. The `studio-project.json` manifest 
 
 Use Shared and personal settings to edit the project title, startup plan, scale and theme. A personal override takes precedence. Clear the scale override or select Use project setting for the theme to inherit the project default. The dialog shows the source of each effective value.
 
+When operators share a project folder, enter your name in Shared and personal settings. Studio merges edits to different fields and asks which value to keep for fields edited in both windows. Project → Shared settings history shows the operator and the values before and after each change.
+
+Use Project → Shared recipe templates to publish the current recipe for other operators in the same project. If someone changes a template while you are editing, compare the revisions or save your version under another name. Project copies include shared templates and their history.
+
 Choose a blank template, the current bench with its plans, or the electrical measurement template. The electrical template provides OWON, GW Instek and Rigol roles and a plan that reads their current values. The preview lists unavailable instruments. Studio records the origin of the template in the new project.
 
 Use Create copy to select plans, resource files, recipe revisions and individual runs or recording sessions. Store calibration tables, LOAD corrections and reference backgrounds in the project resources folder. When a plan is saved inside the project, Studio stores internal file references relative to the project root. Copying converts existing internal references in selected plans and revisions. External files retain their original paths. Move the entire working folder when relocating a project.

@@ -153,7 +153,7 @@ class ProjectDialog(QDialog):
 
 
 class ProjectSettingsDialog(QDialog):
-    def __init__(self, parent, project, personal):
+    def __init__(self, parent, project, personal, operator=""):
         super().__init__(parent)
         self.setWindowTitle("Общие и личные настройки…")
         layout = QVBoxLayout(self)
@@ -162,7 +162,9 @@ class ProjectSettingsDialog(QDialog):
         self.title = QLineEdit(project.title if project else "")
         self.title.setEnabled(project is not None)
         form.addRow("Название проекта", self.title)
+        self.actor = QLineEdit(operator)
         if project:
+            form.addRow("Имя оператора", self.actor)
             origin = tr(TEMPLATES.get(project.template, "Копия проекта"))
             if project.origin:
                 origin += f" · {project.origin.title}"

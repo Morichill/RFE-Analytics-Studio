@@ -64,6 +64,8 @@ from .run_queue import RunControl, RunQueue
 from .stands import Stand, StandStore
 from .synchronization import SyncSettings
 from .telemetry import DISPLAY_EVENTS, Telemetry, TelemetrySettings
+from .teamwork import SharedSettingsConflict, operator_name, team_state
+from .teamwork_dialogs import SettingsJournalDialog, SharedSettingsConflictDialog, SharedTemplatesDialog
 from .stand_dialog import StandDialog
 from .sample_dialog import LotDialog, SampleDialog
 from .samples import SampleLibrary
@@ -830,7 +832,9 @@ class Studio(QMainWindow):
                               ("Просмотреть миграцию…", lambda: self.open_project(preview=True)),
                               ("Новый проект из шаблона…", self.new_project),
                               ("Создать копию…", lambda: self.new_project(copy=True)),
-                              ("Общие и личные настройки…", self.project_parameters)):
+                              ("Общие и личные настройки…", self.project_parameters),
+                              ("Общие шаблоны сценариев…", self.open_shared_templates),
+                              ("Журнал общих настроек…", self.open_settings_journal)):
             project.addAction(title).triggered.connect(action)
         project.addAction("Локальные адаптеры…").triggered.connect(self.open_adapters)
         project.addAction("Отвязать сценарий от исходного прогона").triggered.connect(self.detach_repeat)
@@ -1868,18 +1872,17 @@ class Studio(QMainWindow):
         if self.busy:
             self.status.setText("Дождитесь завершения текущей операции.")
             return
-        dialog = ProjectSettingsDialog(self, self.project, self.personal_view())
+        dialog = ProjectSettingsDialog(self, self.project, self.personal_view(), self.team_operator())
         while dialog.exec():
             try:
                 if self.project:
-                    old_plan = self.project.default_plan
-                    new_plan = dialog.default_plan.currentData()
-                    if new_plan and old_plan != new_plan:
-                        Recipe.load(self.project.plans / new_plan)
-                    title, shared = dialog.title.text().strip(), dialog.shared()
-                    if (title, shared, new_plan) != (self.project.title, self.project.view, old_plan):
-                        self.project = update_project(self.project, title, shared, new_plan)
-                        self.setWindowTitle(f"{self.project.title} · RFE Analytics Studio")
+                    actor = operator_name(dialog.actor.text())
+                    updated = self.resolve_project_settings(dialog, actor)
+                    if updated is None:
+                        continue
+                    self.project = updated
+                    self.settings.setValue("team_operator", actor)
+                    self.setWindowTitle(f"{self.project.title} · RFE Analytics Studio")
                 personal = dialog.personal()
                 for key in ("ui_scale", "contrast"):
                     if key in personal:
@@ -1894,7 +1897,59 @@ class Studio(QMainWindow):
             except (OSError, ValueError, ResourceBusy) as error:
                 QMessageBox.warning(dialog, "Общие и личные настройки…", str(error))
                 continue
+            break
+        dialog.deleteLater()
+
+    def resolve_project_settings(self, dialog, actor):
+        resolutions = {}
+        while True:
+            try:
+                return update_project(self.project, dialog.title.text(), dialog.shared(), dialog.default_plan.currentData(),
+                                      actor=actor, resolutions=resolutions)
+            except SharedSettingsConflict as error:
+                conflict = SharedSettingsConflictDialog(error.conflicts, dialog)
+                accepted = conflict.exec() == QDialog.DialogCode.Accepted
+                resolutions.update(conflict.resolutions)
+                conflict.deleteLater()
+                if not accepted:
+                    return None
+
+    def team_operator(self):
+        stored = self.settings.value("team_operator", self.plan_metadata.operator, type=str)
+        try:
+            return operator_name(stored)
+        except ValueError:
+            return operator_name()
+
+    def open_shared_templates(self):
+        if self.busy or self.project is None:
+            if self.project is None:
+                self.status.setText("Откройте папку проекта для совместной работы")
             return
+        dialog = SharedTemplatesDialog(self.project, self.team_operator(), self.recipe, self)
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        recipe = dialog.loaded
+        actor = dialog.actor.text().strip()
+        dialog.deleteLater()
+        if actor and len(actor) <= 120:
+            self.settings.setValue("team_operator", actor)
+        if accepted and recipe is not None and (not self.steps or QMessageBox.question(
+                self, "Открыть шаблон", "Заменить текущий сценарий?", QMessageBox.StandardButton.Yes |
+                QMessageBox.StandardButton.No, QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes):
+            self.apply_recipe(recipe)
+            self.switch_page("recipe", focus=True)
+
+    def open_settings_journal(self):
+        if self.busy or self.project is None:
+            if self.project is None:
+                self.status.setText("Откройте папку проекта для совместной работы")
+            return
+        try:
+            dialog = SettingsJournalDialog(team_state(self.project).events, self)
+            dialog.exec()
+            dialog.deleteLater()
+        except (OSError, ValueError, ResourceBusy) as error:
+            QMessageBox.warning(self, "Журнал общих настроек", str(error))
 
     def personal_view(self):
         result = {}
