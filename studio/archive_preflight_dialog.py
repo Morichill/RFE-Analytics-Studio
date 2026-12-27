@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QHBoxLayout, QTableWidgetItem, QVBoxLayout
@@ -11,6 +12,44 @@ from .localized_widgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QLab
 
 SEARCH_STATUS = {"verified": "Копия проверена", "ambiguous": "Несколько копий", "not_found": "Совпадений нет",
                  "unverified": "Проверка не пройдена", "error": "Ошибка чтения"}
+
+
+class RecordingPathConfirmation(QDialog):
+    def __init__(self, rows, choices, parent):
+        super().__init__(parent)
+        self.setWindowTitle("Подтверждение сохранения путей")
+        self.resize(820, 420)
+        layout = QVBoxLayout(self)
+        notice = QLabel("После подтверждения Studio повторно проверит контрольные суммы выбранных копий.")
+        notice.setWordWrap(True)
+        layout.addWidget(notice)
+        selected = [row for row in rows if row["pointer"] in choices]
+        table = QTableWidget(len(selected), 3)
+        table.setHorizontalHeaderLabels(("Запись архива", "Старый путь", "Новый путь"))
+        table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        table.horizontalHeader().setStretchLastSection(True)
+        table.setColumnWidth(0, 170)
+        table.setColumnWidth(1, 295)
+        for index, row in enumerate(selected):
+            pointer = row["pointer"]
+            values = (Path(pointer).parent.name, row["stored_path"], choices[pointer])
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                item.setToolTip(pointer if column == 0 else value)
+                table.setItem(index, column, item)
+        layout.addWidget(table)
+        actions = QHBoxLayout()
+        actions.addStretch()
+        cancel = QPushButton("Отменить сохранение")
+        cancel.clicked.connect(self.reject)
+        cancel.setDefault(True)
+        confirm = QPushButton("Подтвердить сохранение")
+        confirm.setAutoDefault(False)
+        confirm.clicked.connect(self.accept)
+        actions.addWidget(cancel)
+        actions.addWidget(confirm)
+        layout.addLayout(actions)
+        cancel.setFocus()
 
 
 class ArchivePreflightDialog(QDialog):
@@ -122,7 +161,7 @@ class ArchivePreflightDialog(QDialog):
         count = QLabel("")
         clear = QPushButton("Снять весь выбор")
         save = QPushButton("Проверить и сохранить выбранные пути")
-        save.clicked.connect(self.save_batch)
+        save.clicked.connect(lambda: self.save_batch(rows))
         actions.addWidget(count)
         actions.addStretch()
         actions.addWidget(clear)
@@ -192,9 +231,15 @@ class ArchivePreflightDialog(QDialog):
         clear.clicked.connect(clear_choices)
         update_selection()
 
-    def save_batch(self):
-        if self.batch_choices:
-            self.batch_selection = dict(self.batch_choices)
+    def save_batch(self, rows):
+        choices = dict(self.batch_choices)
+        if not choices:
+            return
+        confirmation = RecordingPathConfirmation(rows, choices, self)
+        accepted = confirmation.exec() == QDialog.DialogCode.Accepted
+        confirmation.deleteLater()
+        if accepted:
+            self.batch_selection = choices
             self.accept()
 
     def browse(self):

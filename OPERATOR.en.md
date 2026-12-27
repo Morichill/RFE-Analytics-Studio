@@ -29,7 +29,7 @@ For externally stored recordings, Studio checks the format and the SHA‑256 dig
 
 To relink a recording, select it in the report, choose the folder containing its `recording.json` file, and select Verify and save path. Studio checks the saved digests, updates the path after successful verification, and checks the archive again for the same build. If the original drive is available again, select Run the check again.
 
-For several recordings, choose Preview recording search and select a common folder. Studio searches the folder and its subfolders and displays the verified copies. In the Copy to save column, choose a path for each recording or leave it set to Skip. Verify and save selected paths checks the checksums again and saves the paths that pass. The result shows which paths were saved and which checks failed.
+For several recordings, choose Preview recording search and select a common folder. Studio searches the folder and its subfolders and displays the verified copies. In the Copy to save column, choose a path for each recording or leave it set to Skip. Verify and save selected paths opens a confirmation dialog with the old and new paths for each selected recording. Cancel returns to the preview and preserves the selection. After confirmation, Studio checks the checksums again and saves the paths that pass. The result shows which paths were saved and which checks failed.
 
 Filtering by status preserves your selections. Select all unambiguous matches selects recordings with exactly one verified copy across the entire preview, including rows hidden by the filter. Choose the copy manually for recordings with multiple matches.
 

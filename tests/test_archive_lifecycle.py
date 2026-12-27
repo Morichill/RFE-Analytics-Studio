@@ -203,7 +203,7 @@ class ArchiveLifecycleTests(unittest.TestCase):
         from PySide6.QtWidgets import QApplication
 
         from studio.app import Studio
-        from studio.archive_preflight_dialog import ArchivePreflightDialog
+        from studio.archive_preflight_dialog import ArchivePreflightDialog, RecordingPathConfirmation
         from studio.localized_widgets import (QCheckBox, QComboBox, QFileDialog, QLabel, QPlainTextEdit, QPushButton,
                                               QTableWidget)
 
@@ -230,10 +230,26 @@ class ArchiveLifecycleTests(unittest.TestCase):
         with patch("studio.app.QSettings", return_value=settings):
             window = Studio(demo=True, initial_scan=False, project=self.project, ui_language="ru")
         views = []
+        confirmations = []
 
         def preflight():
             return {"available": "1.11.1", "archive_formats": FORMATS,
                     "archives": check_archives(projects=(self.project.root,))}
+
+        def confirm_paths(dialog):
+            table = dialog.findChild(QTableWidget)
+            actual = {tuple(table.item(row, column).text() for column in range(3))
+                      for row in range(table.rowCount())}
+            self.assertEqual(actual, {
+                (recordings[name].name, json.loads(originals[name])["target"], str(target))
+                for name, target in (("unique", targets["unique"]), ("ambiguous", duplicate))
+            })
+            cancel, confirm = (next(button for button in dialog.findChildren(QPushButton) if button.text() == label)
+                               for label in ("Отменить сохранение", "Подтвердить сохранение"))
+            self.assertTrue(cancel.isDefault())
+            confirmations.append(actual)
+            (cancel if len(confirmations) == 1 else confirm).click()
+            return dialog.result()
 
         def work_dialog(dialog):
             views.append(json.loads(dialog.findChild(QPlainTextEdit).toPlainText()))
@@ -298,20 +314,30 @@ class ArchiveLifecycleTests(unittest.TestCase):
                 self.assertFalse(any(table.isRowHidden(i) for i in rows.values()))
                 ambiguous.setCurrentIndex(ambiguous.findData(str(duplicate)))
                 table.cellWidget(rows["unique"], 2).setCurrentIndex(1)
+                status_filter.setCurrentIndex(status_filter.findData("ambiguous"))
+                save.click()
+                self.assertEqual(len(confirmations), 1)
+                self.assertIsNone(dialog.batch_selection)
+                self.assertEqual(count.text(), "Выбрано записей · 2")
+                self.assertTrue(table.isRowHidden(rows["unique"]))
+                self.assertEqual(ambiguous.currentData(), str(duplicate))
+                for name, recording in recordings.items():
+                    self.assertEqual((recording / "recording-location.json").read_bytes(), originals[name])
                 part = next(targets["unique"].glob("part-*.jsonl"))
                 part.write_bytes(part.read_bytes() + b"\n")
                 save.click()
             return dialog.result()
 
         try:
-            with patch.object(ArchivePreflightDialog, "exec", new=work_dialog), (
-                patch.object(QFileDialog, "getExistingDirectory", return_value=str(search))
-            ):
+            with (patch.object(ArchivePreflightDialog, "exec", new=work_dialog),
+                  patch.object(RecordingPathConfirmation, "exec", new=confirm_paths),
+                  patch.object(QFileDialog, "getExistingDirectory", return_value=str(search))):
                 window.start_archive_preflight("release_update_check", preflight)
                 until = monotonic() + 25
                 while len(views) < 3 and monotonic() < until:
                     app.processEvents()
             self.assertEqual(len(views), 3)
+            self.assertEqual(len(confirmations), 2)
             preview = views[1]["path_check"]["preview"]
             by_pointer = {Path(row["pointer"]).parent: row for row in preview["recordings"]}
             self.assertEqual(by_pointer[recordings["unique"]]["status"], "verified")
