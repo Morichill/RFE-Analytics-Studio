@@ -73,7 +73,7 @@ def preview_recording_search(recordings, folder, *, formats=FORMATS):
     return {"folder": str(folder), "scan_issues": issues, "recordings": results}
 
 
-def save_recording_choices(recordings, preview, choices, *, formats=FORMATS):
+def save_recording_choices(recordings, preview, choices, *, formats=FORMATS, write_change=None):
     allowed = {row["pointer"]: row["verified_paths"] for row in preview["recordings"]}
     sources = {row["pointer"]: row for row in recordings if can_repair_recording(row)}
     if any(pointer not in sources or folder not in allowed.get(pointer, ()) for pointer, folder in choices.items()):
@@ -81,7 +81,7 @@ def save_recording_choices(recordings, preview, choices, *, formats=FORMATS):
     results = []
     for pointer, folder in choices.items():
         try:
-            result = repair_recording_path(sources[pointer], folder, formats=formats)
+            result = repair_recording_path(sources[pointer], folder, formats=formats, write_change=write_change)
         except (OSError, ValueError, RuntimeError) as error:
             result = {"pointer": pointer, "resolved_path": folder, "saved": False, "message": str(error)}
         results.append(result)

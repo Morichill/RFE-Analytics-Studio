@@ -35,6 +35,8 @@ Filtering by status preserves your selections. Select all unambiguous matches se
 
 Selected only shows the selected recordings that match the status filter. The counter includes all selected recordings. Clear all selections clears your choices across the entire preview, including hidden rows.
 
+Archive → External recording path history lists the time, old path, and new path for individual and batch saves. Undo last batch save restores the old paths for recordings changed by the latest batch. Studio stops the undo if a pointer has changed since that save. Restored paths appear as unavailable again if the original drive is disconnected.
+
 ## Connections
 
 The GW Instek LCR-76100 uses the COM port assigned by Windows. The tested OWON ODP3063 and Rigol DS1202Z-E use USBTMC with NI-VISA. Set USB Device to Computer on the Rigol. The S-100 needs a compatible CCD SDK and a calibration file for the specific spectrometer if the wavelength axis is used.

@@ -840,6 +840,7 @@ class Studio(QMainWindow):
         project.addAction("Отвязать сценарий от исходного прогона").triggered.connect(self.detach_repeat)
         archive = self.menuBar().addMenu("Архив")
         archive.addAction("Ссылки при переносе архива…").triggered.connect(self.open_archive_links)
+        archive.addAction("Журнал путей внешних записей…").triggered.connect(self.open_recording_path_history)
         archive.addAction("История отчётов серий…").triggered.connect(self.open_series_report_history)
         archive.addAction("Сводка проверок по шаблонам…").triggered.connect(self.open_lab_history)
         archive.addAction("Качество по партиям…").triggered.connect(lambda: self.open_lab_history(quality=True))
@@ -1216,6 +1217,9 @@ class Studio(QMainWindow):
     def start_archive_preflight(self, job, check, report=None, selection=None, batch_folder=None, *, batch_apply=None):
         from .archive_compatibility import FORMATS, repair_recording_path
         from .archive_recording_search import preview_recording_search, save_recording_choices
+        from .recording_path_history import recording_path_history
+
+        archive = self.current_archive()
 
         def work():
             if selection is None and batch_folder is None and batch_apply is None:
@@ -1225,14 +1229,18 @@ class Studio(QMainWindow):
             try:
                 if batch_apply is not None:
                     preview, choices = batch_apply
-                    batch = save_recording_choices(archives["external_recordings"], preview, choices, formats=formats)
+                    with recording_path_history(archive) as history:
+                        batch = save_recording_choices(archives["external_recordings"], preview, choices,
+                                                       formats=formats, write_change=history.operation("batch"))
                     attempt = {"saved": batch["saved"] > 0, "batch_result": batch}
                 elif batch_folder is not None:
                     preview = preview_recording_search(archives["external_recordings"], batch_folder, formats=formats)
                     attempt = {"saved": False, "preview": preview}
                 else:
                     recording, folder = selection
-                    attempt = repair_recording_path(recording, folder, formats=formats)
+                    with recording_path_history(archive) as history:
+                        attempt = repair_recording_path(recording, folder, formats=formats,
+                                                        write_change=history.operation("single"))
             except (OSError, ValueError, RuntimeError) as error:
                 path = batch_apply[0]["folder"] if batch_apply is not None else batch_folder
                 attempt = {"saved": False, "batch": path is not None,
@@ -1261,6 +1269,31 @@ class Studio(QMainWindow):
             batch_apply = (attempt["preview"], dialog.batch_selection) if dialog.batch_selection else None
             self.start_archive_preflight(job, check, result, dialog.selection, dialog.batch_folder,
                                          batch_apply=batch_apply)
+
+    def open_recording_path_history(self):
+        if not self.busy:
+            self.load_recording_path_history(self.current_archive())
+
+    def load_recording_path_history(self, archive, undo_batch=None):
+        from .recording_path_history import recording_path_history
+
+        def work():
+            with recording_path_history(archive) as history:
+                if undo_batch is not None:
+                    history.undo(undo_batch)
+                return archive, history.report()
+
+        self.start_job("recording_path_history", work, "Чтение журнала путей…" if undo_batch is None else
+                       "Отмена пакетного сохранения путей…")
+
+    def show_recording_path_history(self, archive, report):
+        if self.closed_requested:
+            return
+        from .archive_preflight_dialog import RecordingPathHistoryDialog
+
+        dialog = RecordingPathHistoryDialog(report, self)
+        if dialog.exec() and not self.busy:
+            self.load_recording_path_history(archive, report["undo_batch"])
 
     def toggle_exchange_trace(self, enabled):
         from . import services
@@ -4794,6 +4827,8 @@ class Studio(QMainWindow):
             self.show_json("Диагностика установки", result)
         elif job in {"archive_compatibility", "release_update_check"} and not self.closed_requested:
             QTimer.singleShot(0, lambda: self.show_archive_preflight(job, *result))
+        elif job == "recording_path_history" and not self.closed_requested:
+            QTimer.singleShot(0, lambda: self.show_recording_path_history(*result))
         elif job == "learning_example":
             self.status.setText(tr("Учебный прогон сохранён"))
             self.note_learning("run")

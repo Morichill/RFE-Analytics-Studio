@@ -6,12 +6,57 @@ from PySide6.QtWidgets import QHBoxLayout, QTableWidgetItem, QVBoxLayout
 
 from .archive_compatibility import can_repair_recording
 from .localization import tr
-from .localized_widgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QLabel, QLineEdit, QPlainTextEdit,
-                                QPushButton, QTableWidget)
+from .localized_widgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QLabel, QLineEdit, QMessageBox,
+                                QPlainTextEdit, QPushButton, QTableWidget)
 
 
 SEARCH_STATUS = {"verified": "Копия проверена", "ambiguous": "Несколько копий", "not_found": "Совпадений нет",
                  "unverified": "Проверка не пройдена", "error": "Ошибка чтения"}
+PATH_ACTIONS = {"single": "Одиночное сохранение", "batch": "Пакетное сохранение", "undo": "Отмена сохранения"}
+PATH_STATUS = {"saved": "Сохранено", "not_applied": "Без изменений", "conflict": "Конфликт"}
+
+
+class RecordingPathHistoryDialog(QDialog):
+    def __init__(self, report, parent):
+        super().__init__(parent)
+        self.setWindowTitle("Журнал путей внешних записей")
+        self.resize(1050, 480)
+        layout = QVBoxLayout(self)
+        rows = [(operation, row) for operation in report["operations"] for row in operation["entries"]]
+        if not rows:
+            layout.addWidget(QLabel("В журнале путей пока нет изменений."))
+        table = QTableWidget(len(rows), 6)
+        table.setHorizontalHeaderLabels(("Время", "Операция", "Запись архива", "Старый путь", "Новый путь", "Статус"))
+        table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        for column, width in enumerate((165, 165, 140, 230, 230, 110)):
+            table.setColumnWidth(column, width)
+        for index, (operation, row) in enumerate(rows):
+            pointer = row["pointer"]
+            values = (operation["time"], tr(PATH_ACTIONS[operation["kind"]]), Path(pointer).parent.name,
+                      row["old_path"], row["new_path"], tr(PATH_STATUS[row["status"]]))
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                item.setToolTip(pointer if column == 2 else value)
+                table.setItem(index, column, item)
+        layout.addWidget(table)
+        actions = QHBoxLayout()
+        actions.addStretch()
+        undo = QPushButton("Отменить последнее пакетное сохранение")
+        undo.setEnabled(bool(report["undo_batch"]))
+        undo.clicked.connect(lambda: self.confirm_undo(report["undo_count"]))
+        actions.addWidget(undo)
+        close = QPushButton("Закрыть")
+        close.clicked.connect(self.reject)
+        actions.addWidget(close)
+        layout.addLayout(actions)
+
+    def confirm_undo(self, count):
+        answer = QMessageBox.question(self, "Отмена пакетного сохранения путей",
+                                      tr("Вернуть старые пути для {0} записей?").format(count),
+                                      QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                      QMessageBox.StandardButton.No)
+        if answer == QMessageBox.StandardButton.Yes:
+            self.accept()
 
 
 class RecordingPathConfirmation(QDialog):

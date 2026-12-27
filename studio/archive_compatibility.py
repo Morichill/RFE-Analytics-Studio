@@ -198,7 +198,7 @@ def can_repair_recording(recording):
             and bool(recording["pointer_sha256"]) and bool(recording["manifest_sha256"]))
 
 
-def repair_recording_path(recording, folder, *, formats=FORMATS):
+def repair_recording_path(recording, folder, *, formats=FORMATS, write_change=None):
     """Verify a replacement against the saved pointer, then change only its target."""
     from .lifecycle import locked
 
@@ -224,7 +224,11 @@ def repair_recording_path(recording, folder, *, formats=FORMATS):
         if sha256(raw).hexdigest() != fingerprint:
             raise ValueError(stale)
         pointer_data = json.loads(raw.decode("utf-8-sig"))
-        atomic_json(pointer, {**pointer_data, "target": str(folder)})
+        updated = {**pointer_data, "target": str(folder)}
+        if write_change is None:
+            atomic_json(pointer, updated)
+        else:
+            write_change(pointer, pointer_data, updated)
     return {**candidate, "saved": True}
 
 

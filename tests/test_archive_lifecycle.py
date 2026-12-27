@@ -21,6 +21,7 @@ from studio.model import Cancelled
 from studio.performance import read_recording_parts
 from studio.projects import load_project, prepare_project
 from studio.recording import RecordingPlan, run_recording
+from studio.recording_path_history import recording_path_history
 from studio.report_redaction import RedactionPlan, anonymize_report
 from studio.reports import ReportOptions, build_report, report_html
 from studio.simulator import Simulator
@@ -191,6 +192,13 @@ class ArchiveLifecycleTests(unittest.TestCase):
             self.assertEqual(final["report"]["archives"]["unavailable_paths"], [])
             self.assertEqual(json.loads(pointer.read_bytes()), {**original, "target": str(new)})
             self.assertEqual(locate_recording(recording), new)
+            with recording_path_history(self.project.archive) as history:
+                report = history.report()
+            self.assertIsNone(report["undo_batch"])
+            [single] = report["operations"]
+            self.assertEqual(single["kind"], "single")
+            self.assertEqual(single["entries"][0]["old_path"], str(old))
+            self.assertEqual(single["entries"][0]["new_path"], str(new))
             with self.assertRaisesRegex(ValueError, "Указатель записи изменился"):
                 repair_recording_path(initial["external_recordings"][0], new)
         finally:
@@ -203,9 +211,10 @@ class ArchiveLifecycleTests(unittest.TestCase):
         from PySide6.QtWidgets import QApplication
 
         from studio.app import Studio
-        from studio.archive_preflight_dialog import ArchivePreflightDialog, RecordingPathConfirmation
-        from studio.localized_widgets import (QCheckBox, QComboBox, QFileDialog, QLabel, QPlainTextEdit, QPushButton,
-                                              QTableWidget)
+        from studio.archive_preflight_dialog import (ArchivePreflightDialog, RecordingPathConfirmation,
+                                                     RecordingPathHistoryDialog)
+        from studio.localized_widgets import (QCheckBox, QComboBox, QFileDialog, QLabel, QMessageBox, QPlainTextEdit,
+                                              QPushButton, QTableWidget)
 
         base = self.root.resolve()
         medium = base / "Old drive"
@@ -358,6 +367,48 @@ class ArchiveLifecycleTests(unittest.TestCase):
             self.assertEqual(final["report"]["available"], "1.11.1")
             self.assertFalse(final["report"]["archives"]["compatible"])
             self.assertEqual(len(final["report"]["archives"]["unavailable_paths"]), 4)
+            pointer = recordings["ambiguous"] / "recording-location.json"
+            saved = json.loads(pointer.read_bytes())
+            with recording_path_history(self.project.archive) as history:
+                report = history.report()
+                batch_id = report["undo_batch"]
+                self.assertEqual(report["undo_count"], 1)
+                self.assertEqual(report["operations"][0]["entries"], [{
+                    "pointer": str(pointer), "old_path": json.loads(originals["ambiguous"])["target"],
+                    "new_path": str(duplicate), "status": "saved",
+                }])
+                changed = {**saved, "target": str(targets["ambiguous"])}
+                atomic_json(pointer, changed)
+                with self.assertRaisesRegex(ValueError, "Указатель записи изменился"):
+                    history.undo(batch_id)
+                self.assertEqual(json.loads(pointer.read_bytes()), changed)
+                atomic_json(pointer, saved)
+
+            undo_buttons = []
+
+            def open_history(dialog):
+                button = next(button for button in dialog.findChildren(QPushButton)
+                              if button.text() == "Отменить последнее пакетное сохранение")
+                undo_buttons.append(button.isEnabled())
+                if button.isEnabled():
+                    button.click()
+                return dialog.result()
+
+            with (patch.object(RecordingPathHistoryDialog, "exec", new=open_history),
+                  patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes)):
+                window.open_recording_path_history()
+                until = monotonic() + 25
+                while len(undo_buttons) < 2 and monotonic() < until:
+                    app.processEvents()
+            self.assertEqual(undo_buttons, [True, False])
+            with recording_path_history(self.project.archive) as history:
+                report = history.report()
+            self.assertIsNone(report["undo_batch"])
+            undo, batch = report["operations"]
+            self.assertEqual((undo["kind"], undo["undo_of"]), ("undo", batch["id"]))
+            self.assertEqual(undo["entries"][0]["old_path"], str(duplicate))
+            self.assertEqual(json.loads(pointer.read_bytes()), json.loads(originals["ambiguous"]))
+            self.assertFalse(check_archives(projects=(self.project.root,))["compatible"])
         finally:
             window.close()
             app.processEvents()
