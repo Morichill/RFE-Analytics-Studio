@@ -16,7 +16,21 @@ def read_pointer(path):
     if (path.name != POINTER or not path.is_absolute() or path.is_symlink()
             or path.parent.is_symlink() or path.parent.is_junction()):
         raise ValueError(f"Недопустимый путь указателя · {path}")
-    return json.loads(path.read_text(encoding="utf-8-sig"))
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict) or not isinstance(data.get("target"), str):
+        raise ValueError(f"Некорректный указатель длительной записи · {path}")
+    return data
+
+
+def undo_row(entry):
+    pointer = Path(entry["pointer"])
+    row = {"pointer": str(pointer), "current_path": None, "restore_path": entry["before"]["target"]}
+    try:
+        current = read_pointer(pointer)
+    except (OSError, ValueError) as error:
+        return {**row, "conflict": str(error)}
+    conflict = "" if current == entry["after"] else f"Указатель записи изменился после сохранения · {pointer}"
+    return {**row, "current_path": current["target"], "conflict": conflict}
 
 
 class RecordingPathHistory:
@@ -78,18 +92,26 @@ class RecordingPathHistory:
                      "new_path": row["after"]["target"], "status": row["status"]} for row in op["entries"]]}
                     for op in reversed(self.operations)]}
 
-    def undo(self, batch_id):
-        from .lifecycle import locked
-
+    def batch_entries(self, batch_id):
         current_batch, remaining = self.undoable_batch()
         if not remaining or current_batch != batch_id:
             raise ValueError("Пакет сохранения изменился. Откройте журнал заново.")
+        return remaining
+
+    def preview_undo(self, batch_id):
+        return {"batch": batch_id, "rows": [undo_row(entry) for entry in self.batch_entries(batch_id)]}
+
+    def undo(self, batch_id):
+        from .lifecycle import locked
+
+        remaining = self.batch_entries(batch_id)
         with ExitStack() as locks:
             for row in sorted(remaining, key=lambda row: row["pointer"]):
                 pointer = Path(row["pointer"])
                 locks.enter_context(locked(pointer.parent, "Отмена пакетного сохранения путей"))
-                if read_pointer(pointer) != row["after"]:
-                    raise ValueError(f"Указатель записи изменился после сохранения · {pointer}")
+                conflict = undo_row(row)["conflict"]
+                if conflict:
+                    raise ValueError(conflict)
             change = self.operation("undo", undo_of=batch_id)
             for row in remaining:
                 change(Path(row["pointer"]), row["after"], row["before"])

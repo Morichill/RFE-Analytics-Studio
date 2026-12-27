@@ -1274,26 +1274,37 @@ class Studio(QMainWindow):
         if not self.busy:
             self.load_recording_path_history(self.current_archive())
 
-    def load_recording_path_history(self, archive, undo_batch=None):
+    def load_recording_path_history(self, archive, undo_batch=None, *, preview_batch=None):
         from .recording_path_history import recording_path_history
 
         def work():
             with recording_path_history(archive) as history:
                 if undo_batch is not None:
                     history.undo(undo_batch)
-                return archive, history.report()
+                preview = history.preview_undo(preview_batch) if preview_batch is not None else None
+                return archive, history.report(), preview
 
-        self.start_job("recording_path_history", work, "Чтение журнала путей…" if undo_batch is None else
-                       "Отмена пакетного сохранения путей…")
+        message = "Чтение журнала путей…"
+        if undo_batch is not None:
+            message = "Отмена пакетного сохранения путей…"
+        elif preview_batch is not None:
+            message = "Проверка путей перед отменой…"
+        self.start_job("recording_path_history", work, message)
 
-    def show_recording_path_history(self, archive, report):
+    def show_recording_path_history(self, archive, report, preview=None):
         if self.closed_requested:
             return
-        from .archive_preflight_dialog import RecordingPathHistoryDialog
+        from .archive_preflight_dialog import RecordingPathHistoryDialog, RecordingPathUndoDialog
 
+        if preview is not None:
+            dialog = RecordingPathUndoDialog(preview, self)
+            if dialog.exec():
+                if not self.busy:
+                    self.load_recording_path_history(archive, undo_batch=preview["batch"])
+                return
         dialog = RecordingPathHistoryDialog(report, self)
         if dialog.exec() and not self.busy:
-            self.load_recording_path_history(archive, report["undo_batch"])
+            self.load_recording_path_history(archive, preview_batch=report["undo_batch"])
 
     def toggle_exchange_trace(self, enabled):
         from . import services

@@ -212,8 +212,8 @@ class ArchiveLifecycleTests(unittest.TestCase):
 
         from studio.app import Studio
         from studio.archive_preflight_dialog import (ArchivePreflightDialog, RecordingPathConfirmation,
-                                                     RecordingPathHistoryDialog)
-        from studio.localized_widgets import (QCheckBox, QComboBox, QFileDialog, QLabel, QMessageBox, QPlainTextEdit,
+                                                     RecordingPathHistoryDialog, RecordingPathUndoDialog)
+        from studio.localized_widgets import (QCheckBox, QComboBox, QFileDialog, QLabel, QPlainTextEdit,
                                               QPushButton, QTableWidget)
 
         base = self.root.resolve()
@@ -377,30 +377,57 @@ class ArchiveLifecycleTests(unittest.TestCase):
                     "pointer": str(pointer), "old_path": json.loads(originals["ambiguous"])["target"],
                     "new_path": str(duplicate), "status": "saved",
                 }])
+                self.assertEqual(history.preview_undo(batch_id)["rows"][0]["conflict"], "")
+                pointer.unlink()
+                unavailable = history.preview_undo(batch_id)["rows"][0]
+                self.assertIsNone(unavailable["current_path"])
+                self.assertTrue(unavailable["conflict"])
                 changed = {**saved, "target": str(targets["ambiguous"])}
                 atomic_json(pointer, changed)
                 with self.assertRaisesRegex(ValueError, "Указатель записи изменился"):
                     history.undo(batch_id)
                 self.assertEqual(json.loads(pointer.read_bytes()), changed)
-                atomic_json(pointer, saved)
 
             undo_buttons = []
+            previews = []
 
             def open_history(dialog):
                 button = next(button for button in dialog.findChildren(QPushButton)
-                              if button.text() == "Отменить последнее пакетное сохранение")
+                              if button.text() == "Предпросмотр отмены пакетного сохранения…")
                 undo_buttons.append(button.isEnabled())
                 if button.isEnabled():
                     button.click()
                 return dialog.result()
 
+            def open_undo_preview(dialog):
+                table = dialog.findChild(QTableWidget)
+                self.assertEqual(table.rowCount(), 1)
+                self.assertEqual(table.item(0, 2).text(), json.loads(originals["ambiguous"])["target"])
+                buttons = {button.text(): button for button in dialog.findChildren(QPushButton)}
+                confirm = buttons["Восстановить прежние пути"]
+                previews.append(confirm.isEnabled())
+                if len(previews) == 1:
+                    self.assertFalse(confirm.isEnabled())
+                    self.assertEqual(table.item(0, 1).text(), changed["target"])
+                    self.assertEqual(table.item(0, 3).text(), "Конфликт")
+                    self.assertTrue(table.item(0, 3).font().bold())
+                    self.assertEqual(json.loads(pointer.read_bytes()), changed)
+                    buttons["Назад к журналу"].click()
+                    atomic_json(pointer, saved)
+                else:
+                    self.assertTrue(confirm.isEnabled())
+                    self.assertEqual(table.item(0, 1).text(), str(duplicate))
+                    confirm.click()
+                return dialog.result()
+
             with (patch.object(RecordingPathHistoryDialog, "exec", new=open_history),
-                  patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes)):
+                  patch.object(RecordingPathUndoDialog, "exec", new=open_undo_preview)):
                 window.open_recording_path_history()
                 until = monotonic() + 25
-                while len(undo_buttons) < 2 and monotonic() < until:
+                while len(undo_buttons) < 3 and monotonic() < until:
                     app.processEvents()
-            self.assertEqual(undo_buttons, [True, False])
+            self.assertEqual(previews, [False, True])
+            self.assertEqual(undo_buttons, [True, True, False])
             with recording_path_history(self.project.archive) as history:
                 report = history.report()
             self.assertIsNone(report["undo_batch"])

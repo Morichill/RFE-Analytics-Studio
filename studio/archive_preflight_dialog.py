@@ -2,11 +2,11 @@ import json
 from pathlib import Path
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QHBoxLayout, QTableWidgetItem, QVBoxLayout
+from PySide6.QtWidgets import QHBoxLayout, QStyle, QTableWidgetItem, QVBoxLayout
 
 from .archive_compatibility import can_repair_recording
 from .localization import tr
-from .localized_widgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QLabel, QLineEdit, QMessageBox,
+from .localized_widgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QLabel, QLineEdit,
                                 QPlainTextEdit, QPushButton, QTableWidget)
 
 
@@ -41,22 +41,60 @@ class RecordingPathHistoryDialog(QDialog):
         layout.addWidget(table)
         actions = QHBoxLayout()
         actions.addStretch()
-        undo = QPushButton("Отменить последнее пакетное сохранение")
+        undo = QPushButton("Предпросмотр отмены пакетного сохранения…")
         undo.setEnabled(bool(report["undo_batch"]))
-        undo.clicked.connect(lambda: self.confirm_undo(report["undo_count"]))
+        undo.clicked.connect(self.accept)
         actions.addWidget(undo)
         close = QPushButton("Закрыть")
         close.clicked.connect(self.reject)
         actions.addWidget(close)
         layout.addLayout(actions)
 
-    def confirm_undo(self, count):
-        answer = QMessageBox.question(self, "Отмена пакетного сохранения путей",
-                                      tr("Вернуть старые пути для {0} записей?").format(count),
-                                      QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                                      QMessageBox.StandardButton.No)
-        if answer == QMessageBox.StandardButton.Yes:
-            self.accept()
+
+class RecordingPathUndoDialog(QDialog):
+    def __init__(self, preview, parent):
+        super().__init__(parent)
+        self.setWindowTitle("Предпросмотр отмены пакетного сохранения")
+        self.resize(940, 440)
+        layout = QVBoxLayout(self)
+        rows = preview["rows"]
+        blocked = any(row["conflict"] for row in rows)
+        notice = ("Устраните конфликты и заново откройте предпросмотр." if blocked else
+                  "Проверьте пути перед восстановлением.")
+        layout.addWidget(QLabel(notice))
+        table = QTableWidget(len(rows), 4)
+        table.setHorizontalHeaderLabels(("Запись архива", "Текущий путь", "Восстанавливаемый путь", "Статус"))
+        table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        for column, width in enumerate((145, 300, 300, 140)):
+            table.setColumnWidth(column, width)
+        warning = self.style().standardIcon(QStyle.StandardPixmap.SP_MessageBoxWarning)
+        for index, row in enumerate(rows):
+            conflict = row["conflict"]
+            values = (Path(row["pointer"]).parent.name, row["current_path"] or tr("Указатель недоступен"),
+                      row["restore_path"], tr("Конфликт" if conflict else "Готово к восстановлению"))
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                item.setToolTip((conflict or value) if column == 3 else value)
+                if conflict and column == 3:
+                    item.setIcon(warning)
+                    font = item.font()
+                    font.setBold(True)
+                    item.setFont(font)
+                table.setItem(index, column, item)
+        layout.addWidget(table)
+        actions = QHBoxLayout()
+        actions.addStretch()
+        back = QPushButton("Назад к журналу")
+        back.clicked.connect(self.reject)
+        back.setDefault(True)
+        confirm = QPushButton("Восстановить прежние пути")
+        confirm.setAutoDefault(False)
+        confirm.setEnabled(bool(rows) and not blocked)
+        confirm.clicked.connect(self.accept)
+        actions.addWidget(back)
+        actions.addWidget(confirm)
+        layout.addLayout(actions)
+        back.setFocus()
 
 
 class RecordingPathConfirmation(QDialog):
