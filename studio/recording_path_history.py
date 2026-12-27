@@ -6,7 +6,7 @@ from uuid import uuid4
 
 from .archive_files import POINTER
 from .file_io import atomic_json
-from .resource_lock import resource_lease
+from .resource_lock import ResourceBusy, resource_lease
 
 
 HISTORY = ".rfe-recording-path-history.json"
@@ -62,12 +62,17 @@ class RecordingPathHistory:
         operation = {"id": uuid4().hex, "time": datetime.now().astimezone().isoformat(),
                      "kind": kind, "undo_of": undo_of, "entries": []}
 
-        def change(pointer, before, after):
+        def change(pointer, before, after, *, conflict=""):
             if not operation["entries"]:
                 self.operations.append(operation)
-            entry = {"pointer": str(pointer), "before": before, "after": after, "status": "pending"}
+            entry = {"pointer": str(pointer), "before": before, "after": after,
+                     "status": "conflict" if conflict else "pending"}
+            if conflict:
+                entry["message"] = conflict
             operation["entries"].append(entry)
             self.persist()
+            if conflict:
+                return
             atomic_json(pointer, after)
             entry["status"] = "saved"
             self.persist()
@@ -89,7 +94,8 @@ class RecordingPathHistory:
         return {"undo_batch": batch if remaining else None, "undo_count": len(remaining),
                 "operations": [{**op, "entries": [
                     {"pointer": row["pointer"], "old_path": row["before"]["target"],
-                     "new_path": row["after"]["target"], "status": row["status"]} for row in op["entries"]]}
+                     "new_path": row["after"]["target"], "status": row["status"],
+                     **({"message": row["message"]} if "message" in row else {})} for row in op["entries"]]}
                     for op in reversed(self.operations)]}
 
     def batch_entries(self, batch_id):
@@ -101,20 +107,26 @@ class RecordingPathHistory:
     def preview_undo(self, batch_id):
         return {"batch": batch_id, "rows": [undo_row(entry) for entry in self.batch_entries(batch_id)]}
 
-    def undo(self, batch_id):
+    def undo(self, batch_id, pointers):
         from .lifecycle import locked
 
         remaining = self.batch_entries(batch_id)
-        with ExitStack() as locks:
-            for row in sorted(remaining, key=lambda row: row["pointer"]):
-                pointer = Path(row["pointer"])
-                locks.enter_context(locked(pointer.parent, "Отмена пакетного сохранения путей"))
-                conflict = undo_row(row)["conflict"]
-                if conflict:
-                    raise ValueError(conflict)
-            change = self.operation("undo", undo_of=batch_id)
-            for row in remaining:
-                change(Path(row["pointer"]), row["after"], row["before"])
+        selected = set(pointers)
+        if not selected or not selected.issubset({row["pointer"] for row in remaining}):
+            raise ValueError("Выберите оставшиеся записи в предпросмотре отмены.")
+        change = self.operation("undo", undo_of=batch_id)
+        for row in remaining:
+            if row["pointer"] not in selected:
+                continue
+            pointer = Path(row["pointer"])
+            with ExitStack() as locks:
+                try:
+                    locks.enter_context(locked(pointer.parent, "Отмена пакетного сохранения путей"))
+                except (OSError, ResourceBusy) as error:
+                    conflict = str(error)
+                else:
+                    conflict = undo_row(row)["conflict"]
+                change(pointer, row["after"], row["before"], conflict=conflict)
 
 
 @contextmanager

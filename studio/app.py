@@ -1274,18 +1274,18 @@ class Studio(QMainWindow):
         if not self.busy:
             self.load_recording_path_history(self.current_archive())
 
-    def load_recording_path_history(self, archive, undo_batch=None, *, preview_batch=None):
+    def load_recording_path_history(self, archive, *, undo=None, preview_batch=None):
         from .recording_path_history import recording_path_history
 
         def work():
             with recording_path_history(archive) as history:
-                if undo_batch is not None:
-                    history.undo(undo_batch)
+                if undo is not None:
+                    history.undo(*undo)
                 preview = history.preview_undo(preview_batch) if preview_batch is not None else None
                 return archive, history.report(), preview
 
         message = "Чтение журнала путей…"
-        if undo_batch is not None:
+        if undo is not None:
             message = "Отмена пакетного сохранения путей…"
         elif preview_batch is not None:
             message = "Проверка путей перед отменой…"
@@ -1300,7 +1300,7 @@ class Studio(QMainWindow):
             dialog = RecordingPathUndoDialog(preview, self)
             if dialog.exec():
                 if not self.busy:
-                    self.load_recording_path_history(archive, undo_batch=preview["batch"])
+                    self.load_recording_path_history(archive, undo=(preview["batch"], dialog.selected_pointers()))
                 return
         dialog = RecordingPathHistoryDialog(report, self)
         if dialog.exec() and not self.busy:

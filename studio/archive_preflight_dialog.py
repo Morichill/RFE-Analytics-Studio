@@ -32,11 +32,13 @@ class RecordingPathHistoryDialog(QDialog):
             table.setColumnWidth(column, width)
         for index, (operation, row) in enumerate(rows):
             pointer = row["pointer"]
+            status = "Восстановлено" if operation["kind"] == "undo" and row["status"] == "saved" else (
+                PATH_STATUS[row["status"]])
             values = (operation["time"], tr(PATH_ACTIONS[operation["kind"]]), Path(pointer).parent.name,
-                      row["old_path"], row["new_path"], tr(PATH_STATUS[row["status"]]))
+                      row["old_path"], row["new_path"], tr(status))
             for column, value in enumerate(values):
                 item = QTableWidgetItem(value)
-                item.setToolTip(pointer if column == 2 else value)
+                item.setToolTip(pointer if column == 2 else row.get("message", value) if column == 5 else value)
                 table.setItem(index, column, item)
         layout.addWidget(table)
         actions = QHBoxLayout()
@@ -58,18 +60,24 @@ class RecordingPathUndoDialog(QDialog):
         self.resize(940, 440)
         layout = QVBoxLayout(self)
         rows = preview["rows"]
-        blocked = any(row["conflict"] for row in rows)
-        notice = ("Устраните конфликты и заново откройте предпросмотр." if blocked else
-                  "Проверьте пути перед восстановлением.")
-        layout.addWidget(QLabel(notice))
-        table = QTableWidget(len(rows), 4)
-        table.setHorizontalHeaderLabels(("Запись архива", "Текущий путь", "Восстанавливаемый путь", "Статус"))
+        layout.addWidget(QLabel("Выберите записи для восстановления. Конфликтные записи пропускаются."))
+        self.choices = {}
+        table = QTableWidget(len(rows), 5)
+        table.setHorizontalHeaderLabels(("Выбрать", "Запись архива", "Текущий путь", "Восстанавливаемый путь", "Статус"))
         table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        for column, width in enumerate((145, 300, 300, 140)):
+        for column, width in enumerate((70, 145, 280, 280, 140)):
             table.setColumnWidth(column, width)
         warning = self.style().standardIcon(QStyle.StandardPixmap.SP_MessageBoxWarning)
         for index, row in enumerate(rows):
             conflict = row["conflict"]
+            choice = QTableWidgetItem()
+            if not conflict:
+                choice.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsSelectable)
+                choice.setCheckState(Qt.CheckState.Unchecked)
+                self.choices[row["pointer"]] = choice
+            else:
+                choice.setFlags(Qt.ItemFlag.NoItemFlags)
+            table.setItem(index, 0, choice)
             values = (Path(row["pointer"]).parent.name, row["current_path"] or tr("Указатель недоступен"),
                       row["restore_path"], tr("Конфликт" if conflict else "Готово к восстановлению"))
             for column, value in enumerate(values):
@@ -80,21 +88,25 @@ class RecordingPathUndoDialog(QDialog):
                     font = item.font()
                     font.setBold(True)
                     item.setFont(font)
-                table.setItem(index, column, item)
+                table.setItem(index, column + 1, item)
         layout.addWidget(table)
         actions = QHBoxLayout()
         actions.addStretch()
         back = QPushButton("Назад к журналу")
         back.clicked.connect(self.reject)
         back.setDefault(True)
-        confirm = QPushButton("Восстановить прежние пути")
+        confirm = QPushButton("Восстановить выбранные пути")
         confirm.setAutoDefault(False)
-        confirm.setEnabled(bool(rows) and not blocked)
+        confirm.setEnabled(False)
+        table.itemChanged.connect(lambda _: confirm.setEnabled(bool(self.selected_pointers())))
         confirm.clicked.connect(self.accept)
         actions.addWidget(back)
         actions.addWidget(confirm)
         layout.addLayout(actions)
         back.setFocus()
+
+    def selected_pointers(self):
+        return tuple(pointer for pointer, item in self.choices.items() if item.checkState() == Qt.CheckState.Checked)
 
 
 class RecordingPathConfirmation(QDialog):

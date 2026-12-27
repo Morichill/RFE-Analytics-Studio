@@ -207,7 +207,7 @@ class ArchiveLifecycleTests(unittest.TestCase):
 
     def test_update_report_batch_preview_saves_only_chosen_copies_after_recheck(self):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-        from PySide6.QtCore import QSettings
+        from PySide6.QtCore import QSettings, Qt
         from PySide6.QtWidgets import QApplication
 
         from studio.app import Studio
@@ -222,7 +222,7 @@ class ArchiveLifecycleTests(unittest.TestCase):
         search = base / "Восстановленные копии"
         nested = search / "2024" / "January"
         nested.mkdir(parents=True)
-        recordings = {name: self.recording() for name in ("unique", "ambiguous", "damaged", "missing", "skip")}
+        recordings = {name: self.recording() for name in ("unique", "ambiguous", "damaged", "missing", "skip", "stay")}
         originals, targets = {}, {}
         for name, recording in recordings.items():
             path = move_recording(recording, medium, 0, "2099-12-31")
@@ -251,7 +251,8 @@ class ArchiveLifecycleTests(unittest.TestCase):
                       for row in range(table.rowCount())}
             self.assertEqual(actual, {
                 (recordings[name].name, json.loads(originals[name])["target"], str(target))
-                for name, target in (("unique", targets["unique"]), ("ambiguous", duplicate))
+                for name, target in (("unique", targets["unique"]), ("ambiguous", duplicate),
+                                     ("skip", targets["skip"]), ("stay", targets["stay"]))
             })
             cancel, confirm = (next(button for button in dialog.findChildren(QPushButton) if button.text() == label)
                                for label in ("Отменить сохранение", "Подтвердить сохранение"))
@@ -286,7 +287,7 @@ class ArchiveLifecycleTests(unittest.TestCase):
                              if label.text() == "Выбрано записей · 0")
                 self.assertFalse(clear.isEnabled())
                 for status, visible in (("ambiguous", {"ambiguous"}), ("not_found", {"missing"}),
-                                        ("unverified", {"damaged"}), ("verified", {"unique", "skip"})):
+                                        ("unverified", {"damaged"}), ("verified", {"unique", "skip", "stay"})):
                     status_filter.setCurrentIndex(status_filter.findData(status))
                     self.assertEqual({name for name, i in rows.items() if not table.isRowHidden(i)}, visible)
                 status_filter.setCurrentIndex(status_filter.findData("ambiguous"))
@@ -295,20 +296,20 @@ class ArchiveLifecycleTests(unittest.TestCase):
                 self.assertIsNone(ambiguous.currentData())
                 self.assertEqual(dialog.batch_choices, {
                     str(recordings[name] / "recording-location.json"): str(targets[name])
-                    for name in ("unique", "skip")
+                    for name in ("unique", "skip", "stay")
                 })
                 ambiguous.setCurrentIndex(ambiguous.findData(str(duplicate)))
                 bulk.click()
-                self.assertEqual(count.text(), "Выбрано записей · 3")
+                self.assertEqual(count.text(), "Выбрано записей · 4")
                 selected_only.setChecked(True)
                 self.assertEqual({name for name, i in rows.items() if not table.isRowHidden(i)}, {"ambiguous"})
                 status_filter.setCurrentIndex(0)
                 self.assertEqual({name for name, i in rows.items() if not table.isRowHidden(i)},
-                                 {"unique", "ambiguous", "skip"})
+                                 {"unique", "ambiguous", "skip", "stay"})
                 skip = table.cellWidget(rows["skip"], 2)
                 skip.setCurrentIndex(0)
                 self.assertTrue(table.isRowHidden(rows["skip"]))
-                self.assertEqual(count.text(), "Выбрано записей · 2")
+                self.assertEqual(count.text(), "Выбрано записей · 3")
                 status_filter.setCurrentIndex(status_filter.findData("ambiguous"))
                 clear.click()
                 self.assertEqual(count.text(), "Выбрано записей · 0")
@@ -322,12 +323,12 @@ class ArchiveLifecycleTests(unittest.TestCase):
                 status_filter.setCurrentIndex(0)
                 self.assertFalse(any(table.isRowHidden(i) for i in rows.values()))
                 ambiguous.setCurrentIndex(ambiguous.findData(str(duplicate)))
-                table.cellWidget(rows["unique"], 2).setCurrentIndex(1)
+                bulk.click()
                 status_filter.setCurrentIndex(status_filter.findData("ambiguous"))
                 save.click()
                 self.assertEqual(len(confirmations), 1)
                 self.assertIsNone(dialog.batch_selection)
-                self.assertEqual(count.text(), "Выбрано записей · 2")
+                self.assertEqual(count.text(), "Выбрано записей · 4")
                 self.assertTrue(table.isRowHidden(rows["unique"]))
                 self.assertEqual(ambiguous.currentData(), str(duplicate))
                 for name, recording in recordings.items():
@@ -358,35 +359,33 @@ class ArchiveLifecycleTests(unittest.TestCase):
             self.assertEqual(by_pointer[recordings["missing"]]["status"], "not_found")
             final = views[2]
             result = final["path_check"]["batch_result"]
-            self.assertEqual((result["saved"], result["total"]), (1, 2))
+            self.assertEqual((result["saved"], result["total"]), (3, 4))
             failed = next(row for row in result["recordings"] if not row["saved"])
             self.assertEqual(Path(failed["pointer"]).parent, recordings["unique"])
             self.assertEqual(locate_recording(recordings["ambiguous"]), duplicate)
-            for name in ("unique", "damaged", "missing", "skip"):
+            for name in ("unique", "damaged", "missing"):
                 self.assertEqual((recordings[name] / "recording-location.json").read_bytes(), originals[name])
             self.assertEqual(final["report"]["available"], "1.11.1")
             self.assertFalse(final["report"]["archives"]["compatible"])
-            self.assertEqual(len(final["report"]["archives"]["unavailable_paths"]), 4)
+            self.assertEqual(len(final["report"]["archives"]["unavailable_paths"]), 3)
             pointer = recordings["ambiguous"] / "recording-location.json"
+            skip_pointer = recordings["skip"] / "recording-location.json"
+            stay_pointer = recordings["stay"] / "recording-location.json"
             saved = json.loads(pointer.read_bytes())
             with recording_path_history(self.project.archive) as history:
                 report = history.report()
                 batch_id = report["undo_batch"]
-                self.assertEqual(report["undo_count"], 1)
-                self.assertEqual(report["operations"][0]["entries"], [{
+                self.assertEqual(report["undo_count"], 3)
+                self.assertIn({
                     "pointer": str(pointer), "old_path": json.loads(originals["ambiguous"])["target"],
                     "new_path": str(duplicate), "status": "saved",
-                }])
-                self.assertEqual(history.preview_undo(batch_id)["rows"][0]["conflict"], "")
+                }, report["operations"][0]["entries"])
                 pointer.unlink()
-                unavailable = history.preview_undo(batch_id)["rows"][0]
+                unavailable = next(row for row in history.preview_undo(batch_id)["rows"] if row["pointer"] == str(pointer))
                 self.assertIsNone(unavailable["current_path"])
                 self.assertTrue(unavailable["conflict"])
                 changed = {**saved, "target": str(targets["ambiguous"])}
                 atomic_json(pointer, changed)
-                with self.assertRaisesRegex(ValueError, "Указатель записи изменился"):
-                    history.undo(batch_id)
-                self.assertEqual(json.loads(pointer.read_bytes()), changed)
 
             undo_buttons = []
             previews = []
@@ -395,46 +394,53 @@ class ArchiveLifecycleTests(unittest.TestCase):
                 button = next(button for button in dialog.findChildren(QPushButton)
                               if button.text() == "Предпросмотр отмены пакетного сохранения…")
                 undo_buttons.append(button.isEnabled())
-                if button.isEnabled():
+                if len(undo_buttons) == 1:
                     button.click()
                 return dialog.result()
 
             def open_undo_preview(dialog):
                 table = dialog.findChild(QTableWidget)
-                self.assertEqual(table.rowCount(), 1)
-                self.assertEqual(table.item(0, 2).text(), json.loads(originals["ambiguous"])["target"])
+                self.assertEqual(table.rowCount(), 3)
+                rows = {table.item(i, 1).text(): i for i in range(table.rowCount())}
+                conflict = rows[recordings["ambiguous"].name]
+                self.assertEqual(table.item(conflict, 3).text(), json.loads(originals["ambiguous"])["target"])
                 buttons = {button.text(): button for button in dialog.findChildren(QPushButton)}
-                confirm = buttons["Восстановить прежние пути"]
-                previews.append(confirm.isEnabled())
-                if len(previews) == 1:
-                    self.assertFalse(confirm.isEnabled())
-                    self.assertEqual(table.item(0, 1).text(), changed["target"])
-                    self.assertEqual(table.item(0, 3).text(), "Конфликт")
-                    self.assertTrue(table.item(0, 3).font().bold())
-                    self.assertEqual(json.loads(pointer.read_bytes()), changed)
-                    buttons["Назад к журналу"].click()
-                    atomic_json(pointer, saved)
-                else:
-                    self.assertTrue(confirm.isEnabled())
-                    self.assertEqual(table.item(0, 1).text(), str(duplicate))
-                    confirm.click()
+                confirm = buttons["Восстановить выбранные пути"]
+                self.assertFalse(confirm.isEnabled())
+                self.assertEqual(table.item(conflict, 2).text(), changed["target"])
+                self.assertEqual(table.item(conflict, 4).text(), "Конфликт")
+                self.assertFalse(table.item(conflict, 0).flags() & Qt.ItemFlag.ItemIsUserCheckable)
+                table.item(rows[recordings["skip"].name], 0).setCheckState(Qt.CheckState.Checked)
+                self.assertTrue(confirm.isEnabled())
+                previews.append(dialog.selected_pointers())
+                confirm.click()
                 return dialog.result()
 
             with (patch.object(RecordingPathHistoryDialog, "exec", new=open_history),
                   patch.object(RecordingPathUndoDialog, "exec", new=open_undo_preview)):
                 window.open_recording_path_history()
                 until = monotonic() + 25
-                while len(undo_buttons) < 3 and monotonic() < until:
+                while len(undo_buttons) < 2 and monotonic() < until:
                     app.processEvents()
-            self.assertEqual(previews, [False, True])
-            self.assertEqual(undo_buttons, [True, True, False])
+            self.assertEqual(previews, [(str(skip_pointer),)])
+            self.assertEqual(undo_buttons, [True, True])
+            self.assertEqual(json.loads(skip_pointer.read_bytes()), json.loads(originals["skip"]))
+            self.assertEqual(locate_recording(recordings["stay"]), targets["stay"])
             with recording_path_history(self.project.archive) as history:
+                atomic_json(pointer, saved)
+                ready = history.preview_undo(batch_id)
+                self.assertFalse(any(row["conflict"] for row in ready["rows"]))
+                atomic_json(pointer, changed)
+                history.undo(batch_id, [str(pointer), str(stay_pointer)])
                 report = history.report()
-            self.assertIsNone(report["undo_batch"])
-            undo, batch = report["operations"]
+            self.assertEqual(report["undo_count"], 1)
+            undo, partial, batch = report["operations"]
             self.assertEqual((undo["kind"], undo["undo_of"]), ("undo", batch["id"]))
-            self.assertEqual(undo["entries"][0]["old_path"], str(duplicate))
-            self.assertEqual(json.loads(pointer.read_bytes()), json.loads(originals["ambiguous"]))
+            self.assertEqual({row["pointer"]: row["status"] for row in undo["entries"]},
+                             {str(pointer): "conflict", str(stay_pointer): "saved"})
+            self.assertEqual(partial["entries"][0]["pointer"], str(skip_pointer))
+            self.assertEqual(json.loads(pointer.read_bytes()), changed)
+            self.assertEqual(json.loads(stay_pointer.read_bytes()), json.loads(originals["stay"]))
             self.assertFalse(check_archives(projects=(self.project.root,))["compatible"])
         finally:
             window.close()

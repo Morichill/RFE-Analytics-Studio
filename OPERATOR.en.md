@@ -35,7 +35,7 @@ Filtering by status preserves your selections. Select all unambiguous matches se
 
 Selected only shows the selected recordings that match the status filter. The counter includes all selected recordings. Clear all selections clears your choices across the entire preview, including hidden rows.
 
-Archive → External recording path history lists the time, old path, and new path for individual and batch saves. Preview batch undo shows the current path and the path to restore for each recording in the latest batch. A changed or unavailable pointer is marked as a conflict and blocks restoration of the entire batch. Restore previous paths checks all pointers again before writing. Restored paths appear as unavailable again if the original drive is disconnected.
+Archive → External recording path history lists the time, old path, and new path for individual and batch saves. In Preview batch undo, select the recordings to restore. Restore selected paths rechecks their pointers and restores the paths that remain conflict-free. History records restored paths and conflicts detected after the preview. Remaining recordings appear the next time you open the preview. Restored paths appear as unavailable again if the original drive is disconnected.
 
 ## Connections
 
