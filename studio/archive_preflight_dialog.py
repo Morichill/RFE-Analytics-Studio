@@ -30,6 +30,8 @@ def path_table(row_count, headers, widths, *, stretch_last=False):
 class RecordingPathHistoryDialog(QDialog):
     def __init__(self, report, parent, *, focus_operation=None):
         super().__init__(parent)
+        self.report = report
+        self.retry_chain_operation = None
         self.setWindowTitle("Журнал путей внешних записей")
         self.resize(1050, 480)
         layout = QVBoxLayout(self)
@@ -69,15 +71,13 @@ class RecordingPathHistoryDialog(QDialog):
             index = table.currentRow()
             chain.setEnabled(index >= 0 and rows[index][0]["kind"] == "undo")
 
-        def open_chain():
+        def open_selected_chain():
             operation = rows[table.currentRow()][0]
-            attempts, outcomes = undo_chain(report["operations"], operation["id"])
-            dialog = RecordingPathUndoChainDialog(attempts, outcomes, self)
-            dialog.exec()
-            dialog.deleteLater()
+            if self.open_chain(operation["id"]):
+                self.accept()
 
         table.currentCellChanged.connect(update_chain_button)
-        chain.clicked.connect(open_chain)
+        chain.clicked.connect(open_selected_chain)
         update_chain_button()
         actions.addWidget(chain)
         undo = QPushButton("Предпросмотр отмены пакетного сохранения…")
@@ -89,13 +89,23 @@ class RecordingPathHistoryDialog(QDialog):
         actions.addWidget(close)
         layout.addLayout(actions)
 
+    def open_chain(self, operation_id):
+        attempts, outcomes = undo_chain(self.report["operations"], operation_id)
+        can_retry = attempts[-1]["undo_of"] == self.report["undo_batch"]
+        dialog = RecordingPathUndoChainDialog(attempts, outcomes, self, can_retry=can_retry)
+        retry = dialog.exec() == dialog.DialogCode.Accepted
+        dialog.deleteLater()
+        if retry:
+            self.retry_chain_operation = attempts[-1]["id"]
+        return retry
+
 
 def undo_path_status(row):
     return tr("Восстановлено" if row["status"] == "saved" else PATH_STATUS[row["status"]])
 
 
 class RecordingPathUndoChainDialog(QDialog):
-    def __init__(self, attempts, outcomes, parent):
+    def __init__(self, attempts, outcomes, parent, *, can_retry):
         super().__init__(parent)
         self.setWindowTitle("Цепочка отмены")
         self.resize(1050, 620)
@@ -124,9 +134,16 @@ class RecordingPathUndoChainDialog(QDialog):
                 item.setToolTip(row["pointer"] if column == 2 else value)
                 history.setItem(index, column, item)
         layout.addWidget(history)
+        actions = QHBoxLayout()
+        actions.addStretch()
+        retry = QPushButton("Повторить для оставшихся конфликтов")
+        retry.setEnabled(can_retry and conflicts > 0)
+        retry.clicked.connect(self.accept)
+        actions.addWidget(retry)
         close = QPushButton("Закрыть")
         close.clicked.connect(self.reject)
-        layout.addWidget(close, alignment=Qt.AlignmentFlag.AlignRight)
+        actions.addWidget(close)
+        layout.addLayout(actions)
 
 
 class RecordingPathUndoResultDialog(QDialog):

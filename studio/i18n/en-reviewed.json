@@ -1155,6 +1155,8 @@
   "Отмена сохранения": "Undo save",
   "Повторная попытка отмены": "Undo retry",
   "Открыть цепочку отмены": "Open undo chain",
+  "Повторить для оставшихся конфликтов": "Retry remaining conflicts",
+  "В этой цепочке нет оставшихся конфликтов.": "There are no remaining conflicts in this chain.",
   "Цепочка отмены": "Undo chain",
   "История попыток": "Attempt history",
   "Попытка": "Attempt",

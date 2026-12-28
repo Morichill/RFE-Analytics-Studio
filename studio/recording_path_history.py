@@ -43,6 +43,8 @@ def undo_chain(operations, operation_id):
         key = operation["id"]
         roots[key] = roots.get(operation.get("retry_of"), key)
         attempts.append(operation)
+    if operation_id not in roots:
+        raise ValueError("Операция отмены не найдена в журнале.")
     root = roots[operation_id]
     chain = [attempt for attempt in attempts if roots[attempt["id"]] == root]
     outcomes = {row["pointer"]: row for attempt in chain for row in attempt["entries"]}
@@ -145,6 +147,17 @@ class RecordingPathHistory:
         if not skipped:
             raise ValueError("В этой операции нет оставшихся пропущенных записей.")
         return self.undo(batch_id, skipped, retry_of=operation_id)
+
+    def retry_undo_chain(self, operation_id):
+        attempts, outcomes = undo_chain(list(reversed(self.operations)), operation_id)
+        latest = attempts[-1]
+        batch_id = latest["undo_of"]
+        remaining = {row["pointer"] for row in self.batch_entries(batch_id)}
+        conflicts = [row["pointer"] for row in outcomes
+                     if row["status"] == "conflict" and row["pointer"] in remaining]
+        if not conflicts:
+            raise ValueError("В этой цепочке нет оставшихся конфликтов.")
+        return self.undo(batch_id, conflicts, retry_of=latest["id"])
 
     def undo(self, batch_id, pointers, *, retry_of=None):
         from .lifecycle import locked
