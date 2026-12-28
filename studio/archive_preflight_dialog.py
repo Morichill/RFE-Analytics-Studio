@@ -118,7 +118,7 @@ class RecordingPathUndoDialog(QDialog):
         back.setDefault(True)
         confirm = QPushButton("Восстановить выбранные пути")
         confirm.setAutoDefault(False)
-        confirm.clicked.connect(self.accept)
+        confirm.clicked.connect(lambda: self.confirm_restore(rows))
 
         def filter_rows():
             selected = set(self.selected_pointers()) if selected_only.isChecked() else None
@@ -157,22 +157,35 @@ class RecordingPathUndoDialog(QDialog):
     def selected_pointers(self):
         return tuple(pointer for pointer, item in self.choices.items() if item.checkState() == Qt.CheckState.Checked)
 
+    def confirm_restore(self, rows):
+        selected = set(self.selected_pointers())
+        if not selected:
+            return
+        changes = [(row["pointer"], row["current_path"], row["restore_path"])
+                   for row in rows if row["pointer"] in selected]
+        if RecordingPathRestoreConfirmation(changes, self).confirmed():
+            self.accept()
+
 
 class RecordingPathConfirmation(QDialog):
-    def __init__(self, rows, choices, parent):
+    title = "Подтверждение сохранения путей"
+    notice = "После подтверждения Studio повторно проверит контрольные суммы выбранных копий."
+    path_headers = ("Старый путь", "Новый путь")
+    cancel_text = "Отменить сохранение"
+    confirm_text = "Подтвердить сохранение"
+
+    def __init__(self, changes, parent):
         super().__init__(parent)
-        self.setWindowTitle("Подтверждение сохранения путей")
+        self.setWindowTitle(self.title)
         self.resize(820, 420)
         layout = QVBoxLayout(self)
-        notice = QLabel("После подтверждения Studio повторно проверит контрольные суммы выбранных копий.")
+        notice = QLabel(self.notice)
         notice.setWordWrap(True)
         layout.addWidget(notice)
-        selected = [row for row in rows if row["pointer"] in choices]
-        table = path_table(len(selected), ("Запись архива", "Старый путь", "Новый путь"), (170, 295),
+        table = path_table(len(changes), ("Запись архива", *self.path_headers), (170, 295),
                            stretch_last=True)
-        for index, row in enumerate(selected):
-            pointer = row["pointer"]
-            values = (Path(pointer).parent.name, row["stored_path"], choices[pointer])
+        for index, (pointer, current_path, new_path) in enumerate(changes):
+            values = (Path(pointer).parent.name, current_path, new_path)
             for column, value in enumerate(values):
                 item = QTableWidgetItem(value)
                 item.setToolTip(pointer if column == 0 else value)
@@ -180,16 +193,29 @@ class RecordingPathConfirmation(QDialog):
         layout.addWidget(table)
         actions = QHBoxLayout()
         actions.addStretch()
-        cancel = QPushButton("Отменить сохранение")
+        cancel = QPushButton(self.cancel_text)
         cancel.clicked.connect(self.reject)
         cancel.setDefault(True)
-        confirm = QPushButton("Подтвердить сохранение")
+        confirm = QPushButton(self.confirm_text)
         confirm.setAutoDefault(False)
         confirm.clicked.connect(self.accept)
         actions.addWidget(cancel)
         actions.addWidget(confirm)
         layout.addLayout(actions)
         cancel.setFocus()
+
+    def confirmed(self):
+        accepted = self.exec() == QDialog.DialogCode.Accepted
+        self.deleteLater()
+        return accepted
+
+
+class RecordingPathRestoreConfirmation(RecordingPathConfirmation):
+    title = "Подтверждение восстановления путей"
+    notice = "Studio повторно проверит выбранные указатели перед восстановлением путей."
+    path_headers = ("Текущий путь", "Восстанавливаемый путь")
+    cancel_text = "Отменить восстановление"
+    confirm_text = "Подтвердить восстановление"
 
 
 class ArchivePreflightDialog(QDialog):
@@ -371,10 +397,9 @@ class ArchivePreflightDialog(QDialog):
         choices = dict(self.batch_choices)
         if not choices:
             return
-        confirmation = RecordingPathConfirmation(rows, choices, self)
-        accepted = confirmation.exec() == QDialog.DialogCode.Accepted
-        confirmation.deleteLater()
-        if accepted:
+        changes = [(row["pointer"], row["stored_path"], choices[row["pointer"]])
+                   for row in rows if row["pointer"] in choices]
+        if RecordingPathConfirmation(changes, self).confirmed():
             self.batch_selection = choices
             self.accept()
 

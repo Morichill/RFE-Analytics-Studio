@@ -212,7 +212,8 @@ class ArchiveLifecycleTests(unittest.TestCase):
 
         from studio.app import Studio
         from studio.archive_preflight_dialog import (ArchivePreflightDialog, RecordingPathConfirmation,
-                                                     RecordingPathHistoryDialog, RecordingPathUndoDialog)
+                                                     RecordingPathHistoryDialog, RecordingPathRestoreConfirmation,
+                                                     RecordingPathUndoDialog)
         from studio.localized_widgets import (QCheckBox, QComboBox, QFileDialog, QLabel, QPlainTextEdit,
                                               QPushButton, QTableWidget)
 
@@ -389,6 +390,7 @@ class ArchiveLifecycleTests(unittest.TestCase):
 
             undo_buttons = []
             previews = []
+            restore_confirmations = []
 
             def open_history(dialog):
                 button = next(button for button in dialog.findChildren(QPushButton)
@@ -396,6 +398,24 @@ class ArchiveLifecycleTests(unittest.TestCase):
                 undo_buttons.append(button.isEnabled())
                 if len(undo_buttons) == 1:
                     button.click()
+                return dialog.result()
+
+            def confirm_restore(dialog):
+                table = dialog.findChild(QTableWidget)
+                self.assertEqual(table.horizontalHeaderItem(1).text(), "Текущий путь")
+                self.assertEqual(table.horizontalHeaderItem(2).text(), "Восстанавливаемый путь")
+                names = ("skip", "stay") if not restore_confirmations else ("skip",)
+                actual = {tuple(table.item(row, column).text() for column in range(3))
+                          for row in range(table.rowCount())}
+                self.assertEqual(actual, {
+                    (recordings[name].name, str(targets[name]), json.loads(originals[name])["target"])
+                    for name in names
+                })
+                buttons = {button.text(): button for button in dialog.findChildren(QPushButton)}
+                self.assertTrue(buttons["Отменить восстановление"].isDefault())
+                button = "Отменить восстановление" if not restore_confirmations else "Подтвердить восстановление"
+                restore_confirmations.append(actual)
+                buttons[button].click()
                 return dialog.result()
 
             def open_undo_preview(dialog):
@@ -426,6 +446,14 @@ class ArchiveLifecycleTests(unittest.TestCase):
                 self.assertEqual(count.text(), "Выбрано записей · 2")
                 selected_only.setChecked(True)
                 self.assertTrue(all(table.isRowHidden(i) for i in range(table.rowCount())))
+                confirm.click()
+                self.assertEqual(dialog.result(), RecordingPathUndoDialog.DialogCode.Rejected)
+                self.assertEqual(len(restore_confirmations), 1)
+                self.assertTrue(conflicts_only.isChecked())
+                self.assertTrue(selected_only.isChecked())
+                self.assertCountEqual(dialog.selected_pointers(), [str(skip_pointer), str(stay_pointer)])
+                self.assertEqual(locate_recording(recordings["skip"]), targets["skip"])
+                self.assertEqual(locate_recording(recordings["stay"]), targets["stay"])
                 conflicts_only.setChecked(False)
                 self.assertTrue(table.isRowHidden(conflict))
                 self.assertFalse(table.isRowHidden(rows[recordings["stay"].name]))
@@ -447,12 +475,14 @@ class ArchiveLifecycleTests(unittest.TestCase):
                 return dialog.result()
 
             with (patch.object(RecordingPathHistoryDialog, "exec", new=open_history),
-                  patch.object(RecordingPathUndoDialog, "exec", new=open_undo_preview)):
+                  patch.object(RecordingPathUndoDialog, "exec", new=open_undo_preview),
+                  patch.object(RecordingPathRestoreConfirmation, "exec", new=confirm_restore)):
                 window.open_recording_path_history()
                 until = monotonic() + 25
                 while len(undo_buttons) < 2 and monotonic() < until:
                     app.processEvents()
             self.assertEqual(previews, [(str(skip_pointer),)])
+            self.assertEqual(len(restore_confirmations), 2)
             self.assertEqual(undo_buttons, [True, True])
             self.assertEqual(json.loads(skip_pointer.read_bytes()), json.loads(originals["skip"]))
             self.assertEqual(locate_recording(recordings["stay"]), targets["stay"])
