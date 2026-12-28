@@ -1131,6 +1131,8 @@
   "Готово к восстановлению": "Ready to restore",
   "Назад к журналу": "Back to history",
   "Восстановить выбранные пути": "Restore selected paths",
+  "Выбрать все записи без конфликтов": "Select all conflict-free recordings",
+  "Только конфликты": "Conflicts only",
   "Восстановлено": "Restored",
   "Выберите оставшиеся записи в предпросмотре отмены.": "Select the remaining recordings in the undo preview.",
   "В журнале путей пока нет изменений.": "There are no recording path changes yet.",

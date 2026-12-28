@@ -1,7 +1,7 @@
 import json
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSignalBlocker, Qt
 from PySide6.QtWidgets import QHBoxLayout, QStyle, QTableWidgetItem, QVBoxLayout
 
 from .archive_compatibility import can_repair_recording
@@ -61,6 +61,13 @@ class RecordingPathUndoDialog(QDialog):
         layout = QVBoxLayout(self)
         rows = preview["rows"]
         layout.addWidget(QLabel("Выберите записи для восстановления. Конфликтные записи пропускаются."))
+        filters = QHBoxLayout()
+        conflicts_only = QCheckBox("Только конфликты")
+        filters.addWidget(conflicts_only)
+        filters.addStretch()
+        select_all = QPushButton("Выбрать все записи без конфликтов")
+        filters.addWidget(select_all)
+        layout.addLayout(filters)
         self.choices = {}
         table = QTableWidget(len(rows), 5)
         table.setHorizontalHeaderLabels(("Выбрать", "Запись архива", "Текущий путь", "Восстанавливаемый путь", "Статус"))
@@ -100,6 +107,20 @@ class RecordingPathUndoDialog(QDialog):
         confirm.setEnabled(False)
         table.itemChanged.connect(lambda _: confirm.setEnabled(bool(self.selected_pointers())))
         confirm.clicked.connect(self.accept)
+
+        def filter_conflicts(checked):
+            for index, row in enumerate(rows):
+                table.setRowHidden(index, checked and not row["conflict"])
+
+        def select_conflict_free():
+            with QSignalBlocker(table):
+                for item in self.choices.values():
+                    item.setCheckState(Qt.CheckState.Checked)
+            confirm.setEnabled(bool(self.choices))
+
+        conflicts_only.toggled.connect(filter_conflicts)
+        select_all.setEnabled(bool(self.choices))
+        select_all.clicked.connect(select_conflict_free)
         actions.addWidget(back)
         actions.addWidget(confirm)
         layout.addLayout(actions)
