@@ -76,6 +76,8 @@ class RecordingPathUndoDialog(QDialog):
         filters = QHBoxLayout()
         conflicts_only = QCheckBox("Только конфликты")
         filters.addWidget(conflicts_only)
+        selected_only = QCheckBox("Только выбранные")
+        filters.addWidget(selected_only)
         filters.addStretch()
         select_all = QPushButton("Выбрать все записи без конфликтов")
         filters.addWidget(select_all)
@@ -107,32 +109,49 @@ class RecordingPathUndoDialog(QDialog):
                 table.setItem(index, column + 1, item)
         layout.addWidget(table)
         actions = QHBoxLayout()
+        count = QLabel("")
+        actions.addWidget(count)
         actions.addStretch()
+        clear = QPushButton("Снять весь выбор")
         back = QPushButton("Назад к журналу")
         back.clicked.connect(self.reject)
         back.setDefault(True)
         confirm = QPushButton("Восстановить выбранные пути")
         confirm.setAutoDefault(False)
-        confirm.setEnabled(False)
-        table.itemChanged.connect(lambda _: confirm.setEnabled(bool(self.selected_pointers())))
         confirm.clicked.connect(self.accept)
 
-        def filter_conflicts(checked):
+        def filter_rows():
+            selected = set(self.selected_pointers()) if selected_only.isChecked() else None
             for index, row in enumerate(rows):
-                table.setRowHidden(index, checked and not row["conflict"])
+                conflict_matches = not conflicts_only.isChecked() or bool(row["conflict"])
+                selection_matches = selected is None or row["pointer"] in selected
+                table.setRowHidden(index, not (conflict_matches and selection_matches))
 
-        def select_conflict_free():
+        def update_selection():
+            selected = len(self.selected_pointers())
+            count.setText(tr("Выбрано записей · {0}").format(selected))
+            clear.setEnabled(selected > 0)
+            confirm.setEnabled(selected > 0)
+            if selected_only.isChecked():
+                filter_rows()
+
+        def set_choices(check_state):
             with QSignalBlocker(table):
                 for item in self.choices.values():
-                    item.setCheckState(Qt.CheckState.Checked)
-            confirm.setEnabled(bool(self.choices))
+                    item.setCheckState(check_state)
+            update_selection()
 
-        conflicts_only.toggled.connect(filter_conflicts)
+        conflicts_only.toggled.connect(filter_rows)
+        selected_only.toggled.connect(filter_rows)
+        table.itemChanged.connect(update_selection)
         select_all.setEnabled(bool(self.choices))
-        select_all.clicked.connect(select_conflict_free)
+        select_all.clicked.connect(lambda: set_choices(Qt.CheckState.Checked))
+        clear.clicked.connect(lambda: set_choices(Qt.CheckState.Unchecked))
+        actions.addWidget(clear)
         actions.addWidget(back)
         actions.addWidget(confirm)
         layout.addLayout(actions)
+        update_selection()
         back.setFocus()
 
     def selected_pointers(self):
