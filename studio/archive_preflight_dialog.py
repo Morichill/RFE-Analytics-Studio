@@ -16,6 +16,16 @@ PATH_ACTIONS = {"single": "Одиночное сохранение", "batch": "�
 PATH_STATUS = {"saved": "Сохранено", "not_applied": "Без изменений", "conflict": "Конфликт"}
 
 
+def path_table(row_count, headers, widths, *, stretch_last=False):
+    table = QTableWidget(row_count, len(headers))
+    table.setHorizontalHeaderLabels(headers)
+    table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+    table.horizontalHeader().setStretchLastSection(stretch_last)
+    for column, width in enumerate(widths):
+        table.setColumnWidth(column, width)
+    return table
+
+
 class RecordingPathHistoryDialog(QDialog):
     def __init__(self, report, parent):
         super().__init__(parent)
@@ -25,11 +35,8 @@ class RecordingPathHistoryDialog(QDialog):
         rows = [(operation, row) for operation in report["operations"] for row in operation["entries"]]
         if not rows:
             layout.addWidget(QLabel("В журнале путей пока нет изменений."))
-        table = QTableWidget(len(rows), 6)
-        table.setHorizontalHeaderLabels(("Время", "Операция", "Запись архива", "Старый путь", "Новый путь", "Статус"))
-        table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        for column, width in enumerate((165, 165, 140, 230, 230, 110)):
-            table.setColumnWidth(column, width)
+        table = path_table(len(rows), ("Время", "Операция", "Запись архива", "Старый путь", "Новый путь", "Статус"),
+                           (165, 165, 140, 230, 230, 110))
         for index, (operation, row) in enumerate(rows):
             pointer = row["pointer"]
             status = "Восстановлено" if operation["kind"] == "undo" and row["status"] == "saved" else (
@@ -38,7 +45,12 @@ class RecordingPathHistoryDialog(QDialog):
                       row["old_path"], row["new_path"], tr(status))
             for column, value in enumerate(values):
                 item = QTableWidgetItem(value)
-                item.setToolTip(pointer if column == 2 else row.get("message", value) if column == 5 else value)
+                tooltip = value
+                if column == 2:
+                    tooltip = pointer
+                elif column == 5:
+                    tooltip = row.get("message", value)
+                item.setToolTip(tooltip)
                 table.setItem(index, column, item)
         layout.addWidget(table)
         actions = QHBoxLayout()
@@ -69,11 +81,8 @@ class RecordingPathUndoDialog(QDialog):
         filters.addWidget(select_all)
         layout.addLayout(filters)
         self.choices = {}
-        table = QTableWidget(len(rows), 5)
-        table.setHorizontalHeaderLabels(("Выбрать", "Запись архива", "Текущий путь", "Восстанавливаемый путь", "Статус"))
-        table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        for column, width in enumerate((70, 145, 280, 280, 140)):
-            table.setColumnWidth(column, width)
+        table = path_table(len(rows), ("Выбрать", "Запись архива", "Текущий путь", "Восстанавливаемый путь", "Статус"),
+                           (70, 145, 280, 280, 140))
         warning = self.style().standardIcon(QStyle.StandardPixmap.SP_MessageBoxWarning)
         for index, row in enumerate(rows):
             conflict = row["conflict"]
@@ -140,12 +149,8 @@ class RecordingPathConfirmation(QDialog):
         notice.setWordWrap(True)
         layout.addWidget(notice)
         selected = [row for row in rows if row["pointer"] in choices]
-        table = QTableWidget(len(selected), 3)
-        table.setHorizontalHeaderLabels(("Запись архива", "Старый путь", "Новый путь"))
-        table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        table.horizontalHeader().setStretchLastSection(True)
-        table.setColumnWidth(0, 170)
-        table.setColumnWidth(1, 295)
+        table = path_table(len(selected), ("Запись архива", "Старый путь", "Новый путь"), (170, 295),
+                           stretch_last=True)
         for index, row in enumerate(selected):
             pointer = row["pointer"]
             values = (Path(pointer).parent.name, row["stored_path"], choices[pointer])
@@ -266,12 +271,8 @@ class ArchivePreflightDialog(QDialog):
         filters.addWidget(select_unique)
         layout.addLayout(filters)
 
-        table = QTableWidget(len(rows), 3)
-        table.setHorizontalHeaderLabels(("Недоступная запись", "Статус", "Копия для сохранения"))
-        table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        table.horizontalHeader().setStretchLastSection(True)
-        table.setColumnWidth(0, 250)
-        table.setColumnWidth(1, 150)
+        table = path_table(len(rows), ("Недоступная запись", "Статус", "Копия для сохранения"), (250, 150),
+                           stretch_last=True)
         layout.addWidget(table)
         actions = QHBoxLayout()
         count = QLabel("")
