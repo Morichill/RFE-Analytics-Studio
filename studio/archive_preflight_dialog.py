@@ -71,6 +71,8 @@ class RecordingPathHistoryDialog(QDialog):
 
 
 class RecordingPathUndoResultDialog(QDialog):
+    RETRY = 2
+
     def __init__(self, operation, parent):
         super().__init__(parent)
         self.setWindowTitle("Итог частичной отмены")
@@ -95,6 +97,10 @@ class RecordingPathUndoResultDialog(QDialog):
         layout.addWidget(table)
         actions = QHBoxLayout()
         actions.addStretch()
+        retry = QPushButton("Повторить для пропущенных")
+        retry.setEnabled(conflicts > 0)
+        retry.clicked.connect(lambda: self.done(self.RETRY))
+        actions.addWidget(retry)
         journal = QPushButton("Открыть операцию в журнале")
         journal.clicked.connect(self.accept)
         actions.addWidget(journal)

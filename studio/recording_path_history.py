@@ -108,6 +108,19 @@ class RecordingPathHistory:
     def preview_undo(self, batch_id):
         return {"batch": batch_id, "rows": [undo_row(entry) for entry in self.batch_entries(batch_id)]}
 
+    def retry_undo(self, operation_id):
+        operation = next((row for row in self.operations
+                          if row["id"] == operation_id and row["kind"] == "undo"), None)
+        if operation is None:
+            raise ValueError("Операция отмены не найдена в журнале.")
+        batch_id = operation["undo_of"]
+        remaining = {row["pointer"] for row in self.batch_entries(batch_id)}
+        skipped = [row["pointer"] for row in operation["entries"]
+                   if row["status"] == "conflict" and row["pointer"] in remaining]
+        if not skipped:
+            raise ValueError("В этой операции нет оставшихся пропущенных записей.")
+        return self.undo(batch_id, skipped)
+
     def undo(self, batch_id, pointers):
         from .lifecycle import locked
 

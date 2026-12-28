@@ -1274,17 +1274,21 @@ class Studio(QMainWindow):
         if not self.busy:
             self.load_recording_path_history(self.current_archive())
 
-    def load_recording_path_history(self, archive, *, undo=None, preview_batch=None):
+    def load_recording_path_history(self, archive, *, undo=None, preview_batch=None, retry_operation=None):
         from .recording_path_history import recording_path_history
 
         def work():
             with recording_path_history(archive) as history:
                 operation_id = history.undo(*undo) if undo is not None else None
+                if retry_operation is not None:
+                    operation_id = history.retry_undo(retry_operation)
                 preview = history.preview_undo(preview_batch) if preview_batch is not None else None
                 return archive, history.report(), preview, operation_id
 
         message = "Чтение журнала путей…"
-        if undo is not None:
+        if retry_operation is not None:
+            message = "Повторная проверка пропущенных записей…"
+        elif undo is not None:
             message = "Отмена пакетного сохранения путей…"
         elif preview_batch is not None:
             message = "Проверка путей перед отменой…"
@@ -1299,7 +1303,12 @@ class Studio(QMainWindow):
         if operation_id is not None:
             operation = next(row for row in report["operations"] if row["id"] == operation_id)
             result = RecordingPathUndoResultDialog(operation, self)
-            if not result.exec():
+            action = result.exec()
+            if action == result.RETRY:
+                if not self.busy:
+                    self.load_recording_path_history(archive, retry_operation=operation_id)
+                return
+            if action != result.DialogCode.Accepted:
                 return
         if preview is not None:
             dialog = RecordingPathUndoDialog(preview, self)
