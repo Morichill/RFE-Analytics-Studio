@@ -213,7 +213,7 @@ class ArchiveLifecycleTests(unittest.TestCase):
         from studio.app import Studio
         from studio.archive_preflight_dialog import (ArchivePreflightDialog, RecordingPathConfirmation,
                                                      RecordingPathHistoryDialog, RecordingPathRestoreConfirmation,
-                                                     RecordingPathUndoDialog)
+                                                     RecordingPathUndoDialog, RecordingPathUndoResultDialog)
         from studio.localized_widgets import (QCheckBox, QComboBox, QFileDialog, QLabel, QPlainTextEdit,
                                               QPushButton, QTableWidget)
 
@@ -373,6 +373,8 @@ class ArchiveLifecycleTests(unittest.TestCase):
             skip_pointer = recordings["skip"] / "recording-location.json"
             stay_pointer = recordings["stay"] / "recording-location.json"
             saved = json.loads(pointer.read_bytes())
+            stay_saved = json.loads(stay_pointer.read_bytes())
+            stay_changed = {**stay_saved, "target": str(self.root / "Moved after preview")}
             with recording_path_history(self.project.archive) as history:
                 report = history.report()
                 batch_id = report["undo_batch"]
@@ -391,6 +393,7 @@ class ArchiveLifecycleTests(unittest.TestCase):
             undo_buttons = []
             previews = []
             restore_confirmations = []
+            undo_results = []
 
             def open_history(dialog):
                 button = next(button for button in dialog.findChildren(QPushButton)
@@ -398,13 +401,20 @@ class ArchiveLifecycleTests(unittest.TestCase):
                 undo_buttons.append(button.isEnabled())
                 if len(undo_buttons) == 1:
                     button.click()
+                else:
+                    table = dialog.findChild(QTableWidget)
+                    selected = table.selectedItems()
+                    self.assertTrue(selected)
+                    focused = selected[0].row()
+                    self.assertEqual(table.item(focused, 1).text(), "Отмена сохранения")
+                    self.assertIn(table.item(focused, 2).text(), {recordings["skip"].name, recordings["stay"].name})
                 return dialog.result()
 
             def confirm_restore(dialog):
                 table = dialog.findChild(QTableWidget)
                 self.assertEqual(table.horizontalHeaderItem(1).text(), "Текущий путь")
                 self.assertEqual(table.horizontalHeaderItem(2).text(), "Восстанавливаемый путь")
-                names = ("skip", "stay") if not restore_confirmations else ("skip",)
+                names = ("skip", "stay")
                 actual = {tuple(table.item(row, column).text() for column in range(3))
                           for row in range(table.rowCount())}
                 self.assertEqual(actual, {
@@ -416,6 +426,8 @@ class ArchiveLifecycleTests(unittest.TestCase):
                 button = "Отменить восстановление" if not restore_confirmations else "Подтвердить восстановление"
                 restore_confirmations.append(actual)
                 buttons[button].click()
+                if len(restore_confirmations) == 2:
+                    atomic_json(stay_pointer, stay_changed)
                 return dialog.result()
 
             def open_undo_preview(dialog):
@@ -466,28 +478,46 @@ class ArchiveLifecycleTests(unittest.TestCase):
                 self.assertEqual(dialog.selected_pointers(), ())
                 conflicts_only.setChecked(False)
                 buttons["Выбрать все записи без конфликтов"].click()
-                table.item(rows[recordings["stay"].name], 0).setCheckState(Qt.CheckState.Unchecked)
-                self.assertTrue(table.isRowHidden(rows[recordings["stay"].name]))
-                self.assertEqual(count.text(), "Выбрано записей · 1")
+                self.assertEqual(count.text(), "Выбрано записей · 2")
                 self.assertTrue(confirm.isEnabled())
                 previews.append(dialog.selected_pointers())
                 confirm.click()
                 return dialog.result()
 
+            def open_undo_result(dialog):
+                table = dialog.findChild(QTableWidget)
+                self.assertEqual(table.rowCount(), 2)
+                rows = {table.item(i, 0).text(): i for i in range(table.rowCount())}
+                restored = rows[recordings["skip"].name]
+                skipped = rows[recordings["stay"].name]
+                self.assertEqual(table.item(restored, 1).text(), json.loads(originals["skip"])["target"])
+                self.assertEqual(table.item(restored, 2).text(), "Восстановлено")
+                self.assertEqual(table.item(skipped, 1).text(), json.loads(originals["stay"])["target"])
+                self.assertEqual(table.item(skipped, 2).text(), "Пропущено из-за конфликта")
+                self.assertIn("Указатель записи изменился после сохранения", table.item(skipped, 3).text())
+                undo_results.append(rows)
+                next(button for button in dialog.findChildren(QPushButton)
+                     if button.text() == "Открыть операцию в журнале").click()
+                return dialog.result()
+
             with (patch.object(RecordingPathHistoryDialog, "exec", new=open_history),
                   patch.object(RecordingPathUndoDialog, "exec", new=open_undo_preview),
-                  patch.object(RecordingPathRestoreConfirmation, "exec", new=confirm_restore)):
+                  patch.object(RecordingPathRestoreConfirmation, "exec", new=confirm_restore),
+                  patch.object(RecordingPathUndoResultDialog, "exec", new=open_undo_result)):
                 window.open_recording_path_history()
                 until = monotonic() + 25
                 while len(undo_buttons) < 2 and monotonic() < until:
                     app.processEvents()
-            self.assertEqual(previews, [(str(skip_pointer),)])
+            self.assertEqual(len(previews), 1)
+            self.assertCountEqual(previews[0], [str(skip_pointer), str(stay_pointer)])
             self.assertEqual(len(restore_confirmations), 2)
+            self.assertEqual(len(undo_results), 1)
             self.assertEqual(undo_buttons, [True, True])
             self.assertEqual(json.loads(skip_pointer.read_bytes()), json.loads(originals["skip"]))
-            self.assertEqual(locate_recording(recordings["stay"]), targets["stay"])
+            self.assertEqual(json.loads(stay_pointer.read_bytes()), stay_changed)
             with recording_path_history(self.project.archive) as history:
                 atomic_json(pointer, saved)
+                atomic_json(stay_pointer, stay_saved)
                 ready = history.preview_undo(batch_id)
                 self.assertFalse(any(row["conflict"] for row in ready["rows"]))
                 atomic_json(pointer, changed)
@@ -498,7 +528,8 @@ class ArchiveLifecycleTests(unittest.TestCase):
             self.assertEqual((undo["kind"], undo["undo_of"]), ("undo", batch["id"]))
             self.assertEqual({row["pointer"]: row["status"] for row in undo["entries"]},
                              {str(pointer): "conflict", str(stay_pointer): "saved"})
-            self.assertEqual(partial["entries"][0]["pointer"], str(skip_pointer))
+            self.assertEqual({row["pointer"]: row["status"] for row in partial["entries"]},
+                             {str(skip_pointer): "saved", str(stay_pointer): "conflict"})
             self.assertEqual(json.loads(pointer.read_bytes()), changed)
             self.assertEqual(json.loads(stay_pointer.read_bytes()), json.loads(originals["stay"]))
             self.assertFalse(check_archives(projects=(self.project.root,))["compatible"])

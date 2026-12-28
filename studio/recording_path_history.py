@@ -72,10 +72,11 @@ class RecordingPathHistory:
             operation["entries"].append(entry)
             self.persist()
             if conflict:
-                return
+                return operation["id"]
             atomic_json(pointer, after)
             entry["status"] = "saved"
             self.persist()
+            return operation["id"]
 
         return change
 
@@ -115,6 +116,7 @@ class RecordingPathHistory:
         if not selected or not selected.issubset({row["pointer"] for row in remaining}):
             raise ValueError("Выберите оставшиеся записи в предпросмотре отмены.")
         change = self.operation("undo", undo_of=batch_id)
+        operation_id = None
         for row in remaining:
             if row["pointer"] not in selected:
                 continue
@@ -126,7 +128,8 @@ class RecordingPathHistory:
                     conflict = str(error)
                 else:
                     conflict = undo_row(row)["conflict"]
-                change(pointer, row["after"], row["before"], conflict=conflict)
+                operation_id = change(pointer, row["after"], row["before"], conflict=conflict)
+        return operation_id
 
 
 @contextmanager

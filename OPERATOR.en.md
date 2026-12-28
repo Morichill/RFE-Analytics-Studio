@@ -41,6 +41,8 @@ Conflicts only shows conflicting rows and preserves the current selection. Selec
 
 Before restoring paths, Studio shows the current path and the path to restore for every selected recording, including rows hidden by filters. Cancel restoration returns to the preview and preserves the selection.
 
+After partial undo, Studio shows which paths were restored and why conflicting recordings were skipped. Open operation in history highlights that operation in the recording path history.
+
 Selected only shows checked recordings and combines with Conflicts only. The counter and Clear all selections include checked recordings in hidden rows.
 
 ## Connections

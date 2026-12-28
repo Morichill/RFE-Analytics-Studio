@@ -1279,10 +1279,9 @@ class Studio(QMainWindow):
 
         def work():
             with recording_path_history(archive) as history:
-                if undo is not None:
-                    history.undo(*undo)
+                operation_id = history.undo(*undo) if undo is not None else None
                 preview = history.preview_undo(preview_batch) if preview_batch is not None else None
-                return archive, history.report(), preview
+                return archive, history.report(), preview, operation_id
 
         message = "Чтение журнала путей…"
         if undo is not None:
@@ -1291,18 +1290,24 @@ class Studio(QMainWindow):
             message = "Проверка путей перед отменой…"
         self.start_job("recording_path_history", work, message)
 
-    def show_recording_path_history(self, archive, report, preview=None):
+    def show_recording_path_history(self, archive, report, preview=None, operation_id=None):
         if self.closed_requested:
             return
-        from .archive_preflight_dialog import RecordingPathHistoryDialog, RecordingPathUndoDialog
+        from .archive_preflight_dialog import (RecordingPathHistoryDialog, RecordingPathUndoDialog,
+                                               RecordingPathUndoResultDialog)
 
+        if operation_id is not None:
+            operation = next(row for row in report["operations"] if row["id"] == operation_id)
+            result = RecordingPathUndoResultDialog(operation, self)
+            if not result.exec():
+                return
         if preview is not None:
             dialog = RecordingPathUndoDialog(preview, self)
             if dialog.exec():
                 if not self.busy:
                     self.load_recording_path_history(archive, undo=(preview["batch"], dialog.selected_pointers()))
                 return
-        dialog = RecordingPathHistoryDialog(report, self)
+        dialog = RecordingPathHistoryDialog(report, self, focus_operation=operation_id)
         if dialog.exec() and not self.busy:
             self.load_recording_path_history(archive, preview_batch=report["undo_batch"])
 

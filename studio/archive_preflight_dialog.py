@@ -27,7 +27,7 @@ def path_table(row_count, headers, widths, *, stretch_last=False):
 
 
 class RecordingPathHistoryDialog(QDialog):
-    def __init__(self, report, parent):
+    def __init__(self, report, parent, *, focus_operation=None):
         super().__init__(parent)
         self.setWindowTitle("Журнал путей внешних записей")
         self.resize(1050, 480)
@@ -53,12 +53,51 @@ class RecordingPathHistoryDialog(QDialog):
                 item.setToolTip(tooltip)
                 table.setItem(index, column, item)
         layout.addWidget(table)
+        if focus_operation is not None:
+            index = next(i for i, (operation, _) in enumerate(rows) if operation["id"] == focus_operation)
+            table.selectRow(index)
+            table.scrollToItem(table.item(index, 0))
+            table.setFocus()
         actions = QHBoxLayout()
         actions.addStretch()
         undo = QPushButton("Предпросмотр отмены пакетного сохранения…")
         undo.setEnabled(bool(report["undo_batch"]))
         undo.clicked.connect(self.accept)
         actions.addWidget(undo)
+        close = QPushButton("Закрыть")
+        close.clicked.connect(self.reject)
+        actions.addWidget(close)
+        layout.addLayout(actions)
+
+
+class RecordingPathUndoResultDialog(QDialog):
+    def __init__(self, operation, parent):
+        super().__init__(parent)
+        self.setWindowTitle("Итог частичной отмены")
+        self.resize(940, 440)
+        layout = QVBoxLayout(self)
+        rows = operation["entries"]
+        restored = sum(row["status"] == "saved" for row in rows)
+        conflicts = sum(row["status"] == "conflict" for row in rows)
+        layout.addWidget(QLabel(tr("Восстановлено · {0}   Пропущено из-за конфликтов · {1}").format(
+            restored, conflicts)))
+        table = path_table(len(rows), ("Запись архива", "Путь для восстановления", "Статус", "Причина"),
+                           (150, 300, 180), stretch_last=True)
+        for index, row in enumerate(rows):
+            values = (Path(row["pointer"]).parent.name, row["new_path"],
+                      tr("Восстановлено" if row["status"] == "saved" else "Пропущено из-за конфликта"),
+                      row.get("message", ""))
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                item.setToolTip(row["pointer"] if column == 0 else value)
+                table.setItem(index, column, item)
+        table.resizeRowsToContents()
+        layout.addWidget(table)
+        actions = QHBoxLayout()
+        actions.addStretch()
+        journal = QPushButton("Открыть операцию в журнале")
+        journal.clicked.connect(self.accept)
+        actions.addWidget(journal)
         close = QPushButton("Закрыть")
         close.clicked.connect(self.reject)
         actions.addWidget(close)
