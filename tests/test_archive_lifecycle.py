@@ -21,7 +21,7 @@ from studio.model import Cancelled
 from studio.performance import read_recording_parts
 from studio.projects import load_project, prepare_project
 from studio.recording import RecordingPlan, run_recording
-from studio.recording_path_history import recording_path_history
+from studio.recording_path_history import recording_path_history, undo_chain
 from studio.report_redaction import RedactionPlan, anonymize_report
 from studio.reports import ReportOptions, build_report, report_html
 from studio.simulator import Simulator
@@ -213,7 +213,8 @@ class ArchiveLifecycleTests(unittest.TestCase):
         from studio.app import Studio
         from studio.archive_preflight_dialog import (ArchivePreflightDialog, RecordingPathConfirmation,
                                                      RecordingPathHistoryDialog, RecordingPathRestoreConfirmation,
-                                                     RecordingPathUndoDialog, RecordingPathUndoResultDialog)
+                                                     RecordingPathUndoChainDialog, RecordingPathUndoDialog,
+                                                     RecordingPathUndoResultDialog)
         from studio.localized_widgets import (QCheckBox, QComboBox, QFileDialog, QLabel, QPlainTextEdit,
                                               QPushButton, QTableWidget)
 
@@ -394,6 +395,7 @@ class ArchiveLifecycleTests(unittest.TestCase):
             previews = []
             restore_confirmations = []
             undo_results = []
+            chains = []
 
             def open_history(dialog):
                 button = next(button for button in dialog.findChildren(QPushButton)
@@ -406,9 +408,33 @@ class ArchiveLifecycleTests(unittest.TestCase):
                     selected = table.selectedItems()
                     self.assertTrue(selected)
                     focused = selected[0].row()
-                    self.assertEqual(table.item(focused, 1).text(), "Отмена сохранения")
+                    self.assertEqual(table.item(focused, 1).text(), "Повторная попытка отмены")
                     self.assertEqual(table.item(focused, 2).text(), recordings["stay"].name)
                     self.assertEqual(table.item(focused, 5).text(), "Восстановлено")
+                    chain_button = next(button for button in dialog.findChildren(QPushButton)
+                                        if button.text() == "Открыть цепочку отмены")
+                    self.assertTrue(chain_button.isEnabled())
+                    chain_button.click()
+                    original = next(i for i in range(table.rowCount())
+                                    if table.item(i, 1).text() == "Отмена сохранения")
+                    table.setCurrentCell(original, 0)
+                    chain_button.click()
+                return dialog.result()
+
+            def open_chain(dialog):
+                summary, attempts = dialog.findChildren(QTableWidget)
+                self.assertEqual(summary.rowCount(), 2)
+                self.assertEqual({summary.item(i, 0).text(): (summary.item(i, 1).text(), summary.item(i, 2).text())
+                                  for i in range(summary.rowCount())}, {
+                    recordings[name].name: (json.loads(originals[name])["target"], "Восстановлено")
+                    for name in ("skip", "stay")
+                })
+                sequence = [(attempts.item(i, 0).text(), attempts.item(i, 3).text())
+                            for i in range(attempts.rowCount())]
+                self.assertCountEqual(sequence, [("1", "Восстановлено"), ("1", "Конфликт"), ("2", "Конфликт"),
+                                                 ("3", "Восстановлено")])
+                self.assertEqual([number for number, _ in sequence], ["1", "1", "2", "3"])
+                chains.append(sequence)
                 return dialog.result()
 
             def confirm_restore(dialog):
@@ -504,6 +530,12 @@ class ArchiveLifecycleTests(unittest.TestCase):
                     self.assertEqual(table.item(retried, 2).text(), "Пропущено из-за конфликта")
                     self.assertIn("Указатель записи изменился после сохранения", table.item(retried, 3).text())
                     self.assertEqual(json.loads(stay_pointer.read_bytes()), stay_changed)
+                    with recording_path_history(self.project.archive) as history:
+                        operations = history.report()["operations"]
+                        _, outcomes = undo_chain(operations, operations[0]["id"])
+                    conflicts = [row for row in outcomes if row["status"] == "conflict"]
+                    self.assertEqual([row["pointer"] for row in conflicts], [str(stay_pointer)])
+                    self.assertTrue(conflicts[0]["message"])
                     if undo_results:
                         atomic_json(stay_pointer, stay_saved)
                     retry.click()
@@ -517,6 +549,7 @@ class ArchiveLifecycleTests(unittest.TestCase):
             with (patch.object(RecordingPathHistoryDialog, "exec", new=open_history),
                   patch.object(RecordingPathUndoDialog, "exec", new=open_undo_preview),
                   patch.object(RecordingPathRestoreConfirmation, "exec", new=confirm_restore),
+                  patch.object(RecordingPathUndoChainDialog, "exec", new=open_chain),
                   patch.object(RecordingPathUndoResultDialog, "exec", new=open_undo_result)):
                 window.open_recording_path_history()
                 until = monotonic() + 25
@@ -526,6 +559,7 @@ class ArchiveLifecycleTests(unittest.TestCase):
             self.assertCountEqual(previews[0], [str(skip_pointer), str(stay_pointer)])
             self.assertEqual(len(restore_confirmations), 2)
             self.assertEqual(len(undo_results), 3)
+            self.assertEqual(len(chains), 2)
             self.assertEqual(undo_buttons, [True, True])
             self.assertEqual(json.loads(skip_pointer.read_bytes()), json.loads(originals["skip"]))
             self.assertEqual(json.loads(stay_pointer.read_bytes()), json.loads(originals["stay"]))
@@ -538,6 +572,8 @@ class ArchiveLifecycleTests(unittest.TestCase):
                     history.retry_undo(report["operations"][2]["id"])
             self.assertEqual(report["undo_count"], 1)
             undo, conflict_retry, partial, batch = report["operations"]
+            self.assertEqual(undo["retry_of"], conflict_retry["id"])
+            self.assertEqual(conflict_retry["retry_of"], partial["id"])
             self.assertEqual((undo["kind"], undo["undo_of"]), ("undo", batch["id"]))
             self.assertEqual({row["pointer"]: row["status"] for row in undo["entries"]},
                              {str(stay_pointer): "saved"})

@@ -8,6 +8,7 @@ from .archive_compatibility import can_repair_recording
 from .localization import tr
 from .localized_widgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QLabel, QLineEdit,
                                 QPlainTextEdit, QPushButton, QTableWidget)
+from .recording_path_history import undo_chain
 
 
 SEARCH_STATUS = {"verified": "Копия проверена", "ambiguous": "Несколько копий", "not_found": "Совпадений нет",
@@ -41,7 +42,8 @@ class RecordingPathHistoryDialog(QDialog):
             pointer = row["pointer"]
             status = "Восстановлено" if operation["kind"] == "undo" and row["status"] == "saved" else (
                 PATH_STATUS[row["status"]])
-            values = (operation["time"], tr(PATH_ACTIONS[operation["kind"]]), Path(pointer).parent.name,
+            action = "Повторная попытка отмены" if operation.get("retry_of") else PATH_ACTIONS[operation["kind"]]
+            values = (operation["time"], tr(action), Path(pointer).parent.name,
                       row["old_path"], row["new_path"], tr(status))
             for column, value in enumerate(values):
                 item = QTableWidgetItem(value)
@@ -55,11 +57,29 @@ class RecordingPathHistoryDialog(QDialog):
         layout.addWidget(table)
         if focus_operation is not None:
             index = next(i for i, (operation, _) in enumerate(rows) if operation["id"] == focus_operation)
+            table.setCurrentCell(index, 0)
             table.selectRow(index)
             table.scrollToItem(table.item(index, 0))
             table.setFocus()
         actions = QHBoxLayout()
         actions.addStretch()
+        chain = QPushButton("Открыть цепочку отмены")
+
+        def update_chain_button():
+            index = table.currentRow()
+            chain.setEnabled(index >= 0 and rows[index][0]["kind"] == "undo")
+
+        def open_chain():
+            operation = rows[table.currentRow()][0]
+            attempts, outcomes = undo_chain(report["operations"], operation["id"])
+            dialog = RecordingPathUndoChainDialog(attempts, outcomes, self)
+            dialog.exec()
+            dialog.deleteLater()
+
+        table.currentCellChanged.connect(update_chain_button)
+        chain.clicked.connect(open_chain)
+        update_chain_button()
+        actions.addWidget(chain)
         undo = QPushButton("Предпросмотр отмены пакетного сохранения…")
         undo.setEnabled(bool(report["undo_batch"]))
         undo.clicked.connect(self.accept)
@@ -68,6 +88,45 @@ class RecordingPathHistoryDialog(QDialog):
         close.clicked.connect(self.reject)
         actions.addWidget(close)
         layout.addLayout(actions)
+
+
+def undo_path_status(row):
+    return tr("Восстановлено" if row["status"] == "saved" else PATH_STATUS[row["status"]])
+
+
+class RecordingPathUndoChainDialog(QDialog):
+    def __init__(self, attempts, outcomes, parent):
+        super().__init__(parent)
+        self.setWindowTitle("Цепочка отмены")
+        self.resize(1050, 620)
+        layout = QVBoxLayout(self)
+        restored = sum(row["status"] == "saved" for row in outcomes)
+        conflicts = sum(row["status"] == "conflict" for row in outcomes)
+        layout.addWidget(QLabel(tr("Восстановлено · {0}   Оставшиеся конфликты · {1}").format(restored, conflicts)))
+        summary = path_table(len(outcomes), ("Запись архива", "Путь для восстановления", "Статус", "Причина"),
+                             (145, 315, 150), stretch_last=True)
+        for index, row in enumerate(outcomes):
+            values = (Path(row["pointer"]).parent.name, row["new_path"], undo_path_status(row), row.get("message", ""))
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                item.setToolTip(row["pointer"] if column == 0 else value)
+                summary.setItem(index, column, item)
+        layout.addWidget(summary)
+        layout.addWidget(QLabel("История попыток"))
+        entries = [(number, attempt, row) for number, attempt in enumerate(attempts, 1) for row in attempt["entries"]]
+        history = path_table(len(entries), ("Попытка", "Время", "Запись архива", "Статус", "Причина"),
+                             (85, 200, 145, 150), stretch_last=True)
+        for index, (number, attempt, row) in enumerate(entries):
+            values = (str(number), attempt["time"], Path(row["pointer"]).parent.name,
+                      undo_path_status(row), row.get("message", ""))
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                item.setToolTip(row["pointer"] if column == 2 else value)
+                history.setItem(index, column, item)
+        layout.addWidget(history)
+        close = QPushButton("Закрыть")
+        close.clicked.connect(self.reject)
+        layout.addWidget(close, alignment=Qt.AlignmentFlag.AlignRight)
 
 
 class RecordingPathUndoResultDialog(QDialog):

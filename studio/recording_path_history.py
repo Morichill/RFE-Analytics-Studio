@@ -33,6 +33,29 @@ def undo_row(entry):
     return {**row, "current_path": current["target"], "conflict": conflict}
 
 
+def undo_chain(operations, operation_id):
+    """Build the chronological chain and its last known outcome for each recording."""
+    roots = {}
+    attempts = []
+    for operation in reversed(operations):
+        if operation["kind"] != "undo":
+            continue
+        key = operation["id"]
+        roots[key] = roots.get(operation.get("retry_of"), key)
+        attempts.append(operation)
+    root = roots[operation_id]
+    chain = [attempt for attempt in attempts if roots[attempt["id"]] == root]
+    outcomes = {row["pointer"]: row for attempt in chain for row in attempt["entries"]}
+    batch = chain[0]["undo_of"]
+    for attempt in attempts:
+        if attempt["undo_of"] != batch:
+            continue
+        for row in attempt["entries"]:
+            if row["pointer"] in outcomes and row["status"] == "saved":
+                outcomes[row["pointer"]] = row
+    return chain, list(outcomes.values())
+
+
 class RecordingPathHistory:
     def __init__(self, path, operations):
         self.path = path
@@ -58,9 +81,11 @@ class RecordingPathHistory:
                                        "not_applied" if current == entry["before"] else "conflict")
                     self.persist()
 
-    def operation(self, kind, *, undo_of=None):
+    def operation(self, kind, *, undo_of=None, retry_of=None):
         operation = {"id": uuid4().hex, "time": datetime.now().astimezone().isoformat(),
                      "kind": kind, "undo_of": undo_of, "entries": []}
+        if retry_of is not None:
+            operation["retry_of"] = retry_of
 
         def change(pointer, before, after, *, conflict=""):
             if not operation["entries"]:
@@ -119,16 +144,16 @@ class RecordingPathHistory:
                    if row["status"] == "conflict" and row["pointer"] in remaining]
         if not skipped:
             raise ValueError("В этой операции нет оставшихся пропущенных записей.")
-        return self.undo(batch_id, skipped)
+        return self.undo(batch_id, skipped, retry_of=operation_id)
 
-    def undo(self, batch_id, pointers):
+    def undo(self, batch_id, pointers, *, retry_of=None):
         from .lifecycle import locked
 
         remaining = self.batch_entries(batch_id)
         selected = set(pointers)
         if not selected or not selected.issubset({row["pointer"] for row in remaining}):
             raise ValueError("Выберите оставшиеся записи в предпросмотре отмены.")
-        change = self.operation("undo", undo_of=batch_id)
+        change = self.operation("undo", undo_of=batch_id, retry_of=retry_of)
         operation_id = None
         for row in remaining:
             if row["pointer"] not in selected:
