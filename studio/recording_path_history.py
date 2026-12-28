@@ -148,13 +148,19 @@ class RecordingPathHistory:
             raise ValueError("В этой операции нет оставшихся пропущенных записей.")
         return self.undo(batch_id, skipped, retry_of=operation_id)
 
-    def retry_undo_chain(self, operation_id):
+    def retry_undo_chain(self, operation_id, pointers=None):
         attempts, outcomes = undo_chain(list(reversed(self.operations)), operation_id)
         latest = attempts[-1]
         batch_id = latest["undo_of"]
         remaining = {row["pointer"] for row in self.batch_entries(batch_id)}
         conflicts = [row["pointer"] for row in outcomes
                      if row["status"] == "conflict" and row["pointer"] in remaining]
+        if pointers is not None:
+            selected = set(pointers)
+            chain_pointers = {row["pointer"] for row in outcomes}
+            if not selected or not selected.issubset(chain_pointers):
+                raise ValueError("Выберите конфликтные записи этой цепочки.")
+            conflicts = [pointer for pointer in conflicts if pointer in selected]
         if not conflicts:
             raise ValueError("В этой цепочке нет оставшихся конфликтов.")
         return self.undo(batch_id, conflicts, retry_of=latest["id"])

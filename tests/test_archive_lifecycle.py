@@ -426,7 +426,7 @@ class ArchiveLifecycleTests(unittest.TestCase):
                 summary, attempts = dialog.findChildren(QTableWidget)
                 self.assertEqual(summary.rowCount(), 2)
                 recovered = len(chains) == 2
-                self.assertEqual({summary.item(i, 0).text(): (summary.item(i, 1).text(), summary.item(i, 2).text())
+                self.assertEqual({summary.item(i, 1).text(): (summary.item(i, 2).text(), summary.item(i, 3).text())
                                   for i in range(summary.rowCount())}, {
                     recordings[name].name: (json.loads(originals[name])["target"],
                                             "Восстановлено" if name == "skip" or recovered else "Конфликт")
@@ -441,12 +441,27 @@ class ArchiveLifecycleTests(unittest.TestCase):
                 chains.append(sequence)
                 retry = next(button for button in dialog.findChildren(QPushButton)
                              if button.text() == "Повторить для оставшихся конфликтов")
+                retry_selected = next(button for button in dialog.findChildren(QPushButton)
+                                      if button.text() == "Повторить для выбранных")
+                conflicts_only = next(box for box in dialog.findChildren(QCheckBox)
+                                      if box.text() == "Только оставшиеся конфликты")
+                self.assertFalse(retry_selected.isEnabled())
+                conflicts_only.setChecked(True)
+                self.assertEqual({summary.item(i, 1).text() for i in range(summary.rowCount())
+                                  if not summary.isRowHidden(i)}, set() if recovered else {recordings["stay"].name})
                 self.assertEqual(retry.isEnabled(), not recovered)
                 if not recovered:
                     self.assertEqual(json.loads(stay_pointer.read_bytes()), stay_changed)
                     if len(chains) == 2:
                         atomic_json(stay_pointer, stay_saved)
-                    retry.click()
+                        row = next(i for i in range(summary.rowCount())
+                                   if summary.item(i, 1).text() == recordings["stay"].name)
+                        summary.item(row, 0).setCheckState(Qt.CheckState.Checked)
+                        conflicts_only.setChecked(False)
+                        self.assertTrue(retry_selected.isEnabled())
+                        retry_selected.click()
+                    else:
+                        retry.click()
                 return dialog.result()
 
             def confirm_restore(dialog):
@@ -599,6 +614,33 @@ class ArchiveLifecycleTests(unittest.TestCase):
         finally:
             window.close()
             app.processEvents()
+
+    def test_chain_retry_restores_only_selected_conflicts(self):
+        medium = self.root / "External storage"
+        medium.mkdir()
+        recordings = [self.recording(), self.recording()]
+        pointers, before, saved = [], [], []
+        with recording_path_history(self.project.archive) as history:
+            batch_write = history.operation("batch")
+            for recording in recordings:
+                target = move_recording(recording, medium, 0, "2099-12-31")
+                pointer = recording / "recording-location.json"
+                original = json.loads(pointer.read_bytes())
+                updated = {**original, "target": str(target.rename(target.with_name(target.name + "-moved")))}
+                batch = batch_write(pointer, original, updated)
+                atomic_json(pointer, {**updated, "target": str(target)})
+                pointers.append(pointer)
+                before.append(original)
+                saved.append(updated)
+            operation = history.undo(batch, list(map(str, pointers)))
+            for pointer, updated in zip(pointers, saved):
+                atomic_json(pointer, updated)
+            history.retry_undo_chain(operation, [str(pointers[0])])
+            report = history.report()
+            _, outcomes = undo_chain(report["operations"], operation)
+        self.assertEqual([row["status"] for row in outcomes], ["saved", "conflict"])
+        self.assertEqual(json.loads(pointers[0].read_bytes()), before[0])
+        self.assertEqual(json.loads(pointers[1].read_bytes()), saved[1])
 
     def test_project_backup_restores_index_and_preserves_conflicting_archive(self):
         source = self.run_archive()

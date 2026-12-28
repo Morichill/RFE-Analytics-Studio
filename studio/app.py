@@ -1282,7 +1282,7 @@ class Studio(QMainWindow):
             with recording_path_history(archive) as history:
                 operation_id = history.undo(*undo) if undo is not None else None
                 if retry_chain is not None:
-                    operation_id = history.retry_undo_chain(retry_chain)
+                    operation_id = history.retry_undo_chain(*retry_chain)
                 elif retry_operation is not None:
                     operation_id = history.retry_undo(retry_operation)
                 preview = history.preview_undo(preview_batch) if preview_batch is not None else None
@@ -1323,8 +1323,8 @@ class Studio(QMainWindow):
         if (reopen_chain and dialog.open_chain(operation_id)) or dialog.exec():
             if self.busy or self.closed_requested:
                 return
-            if dialog.retry_chain_operation is not None:
-                self.load_recording_path_history(archive, retry_chain=dialog.retry_chain_operation)
+            if dialog.retry_chain_request is not None:
+                self.load_recording_path_history(archive, retry_chain=dialog.retry_chain_request)
             else:
                 self.load_recording_path_history(archive, preview_batch=report["undo_batch"])
 

@@ -31,7 +31,7 @@ class RecordingPathHistoryDialog(QDialog):
     def __init__(self, report, parent, *, focus_operation=None):
         super().__init__(parent)
         self.report = report
-        self.retry_chain_operation = None
+        self.retry_chain_request = None
         self.setWindowTitle("Журнал путей внешних записей")
         self.resize(1050, 480)
         layout = QVBoxLayout(self)
@@ -94,9 +94,9 @@ class RecordingPathHistoryDialog(QDialog):
         can_retry = attempts[-1]["undo_of"] == self.report["undo_batch"]
         dialog = RecordingPathUndoChainDialog(attempts, outcomes, self, can_retry=can_retry)
         retry = dialog.exec() == dialog.DialogCode.Accepted
-        dialog.deleteLater()
         if retry:
-            self.retry_chain_operation = attempts[-1]["id"]
+            self.retry_chain_request = (attempts[-1]["id"], dialog.retry_pointers)
+        dialog.deleteLater()
         return retry
 
 
@@ -107,20 +107,38 @@ def undo_path_status(row):
 class RecordingPathUndoChainDialog(QDialog):
     def __init__(self, attempts, outcomes, parent, *, can_retry):
         super().__init__(parent)
+        self.retry_pointers = None
         self.setWindowTitle("Цепочка отмены")
         self.resize(1050, 620)
         layout = QVBoxLayout(self)
         restored = sum(row["status"] == "saved" for row in outcomes)
         conflicts = sum(row["status"] == "conflict" for row in outcomes)
         layout.addWidget(QLabel(tr("Восстановлено · {0}   Оставшиеся конфликты · {1}").format(restored, conflicts)))
-        summary = path_table(len(outcomes), ("Запись архива", "Путь для восстановления", "Статус", "Причина"),
-                             (145, 315, 150), stretch_last=True)
+        conflicts_only = QCheckBox("Только оставшиеся конфликты")
+        layout.addWidget(conflicts_only)
+        summary = path_table(len(outcomes), ("Выбрать", "Запись архива", "Путь для восстановления", "Статус", "Причина"),
+                             (70, 145, 315, 150), stretch_last=True)
+        choices = {}
         for index, row in enumerate(outcomes):
+            choice = QTableWidgetItem()
+            if can_retry and row["status"] == "conflict":
+                choice.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsSelectable)
+                choice.setCheckState(Qt.CheckState.Unchecked)
+                choices[row["pointer"]] = choice
+            else:
+                choice.setFlags(Qt.ItemFlag.NoItemFlags)
+            summary.setItem(index, 0, choice)
             values = (Path(row["pointer"]).parent.name, row["new_path"], undo_path_status(row), row.get("message", ""))
             for column, value in enumerate(values):
                 item = QTableWidgetItem(value)
                 item.setToolTip(row["pointer"] if column == 0 else value)
-                summary.setItem(index, column, item)
+                summary.setItem(index, column + 1, item)
+
+        def filter_conflicts(checked):
+            for index, row in enumerate(outcomes):
+                summary.setRowHidden(index, checked and row["status"] != "conflict")
+
+        conflicts_only.toggled.connect(filter_conflicts)
         layout.addWidget(summary)
         layout.addWidget(QLabel("История попыток"))
         entries = [(number, attempt, row) for number, attempt in enumerate(attempts, 1) for row in attempt["entries"]]
@@ -140,6 +158,20 @@ class RecordingPathUndoChainDialog(QDialog):
         retry.setEnabled(can_retry and conflicts > 0)
         retry.clicked.connect(self.accept)
         actions.addWidget(retry)
+        retry_selected = QPushButton("Повторить для выбранных")
+        retry_selected.setEnabled(False)
+
+        def selected_pointers():
+            return tuple(pointer for pointer, item in choices.items() if item.checkState() == Qt.CheckState.Checked)
+
+        def accept_selected():
+            self.retry_pointers = selected_pointers()
+            if self.retry_pointers:
+                self.accept()
+
+        summary.itemChanged.connect(lambda _: retry_selected.setEnabled(bool(selected_pointers())))
+        retry_selected.clicked.connect(accept_selected)
+        actions.addWidget(retry_selected)
         close = QPushButton("Закрыть")
         close.clicked.connect(self.reject)
         actions.addWidget(close)

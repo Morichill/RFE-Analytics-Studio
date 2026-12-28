@@ -49,6 +49,8 @@ In the path history, select a partial undo or one of its retries and choose Open
 
 Retry remaining conflicts rechecks unresolved recordings in the open chain that are still eligible for restoration. The new attempt appears in the chain summary and attempt history.
 
+Remaining conflicts only filters the chain summary. To recheck a subset, select its recordings in the summary and choose Retry selected recordings.
+
 Selected only shows checked recordings and combines with Conflicts only. The counter and Clear all selections include checked recordings in hidden rows.
 
 ## Connections
