@@ -316,6 +316,89 @@ C 0.1 0.2 0.3 0.5 0.01
         self.assertFalse(dialog.export.isEnabled())
         self.assertFalse(dialog.residual.listDataItems())
 
+    def test_epitaxial_refinement_preview_apply_cancel_and_export(self):
+        from studio.structure_fit_dialog import StructureFitDialog
+        dialog, root, wait = self.simulator_dialog("en")
+        controls = dialog.epitaxy
+        self.assertFalse(controls.refine.isEnabled())
+        controls.demo.click()
+        wait()
+        self.assertTrue(controls.refine.isEnabled())
+        stack = dialog.film.stack
+        self.assertEqual(controls.refine.text(), "Refine layers…")
+
+        def finish(editor):
+            until = monotonic() + 120
+            while editor.timer.isActive() and monotonic() < until:
+                QApplication.processEvents()
+                sleep(0.01)
+            self.assertFalse(editor.timer.isActive(), editor.status.text())
+
+        def apply(editor):
+            self.assertEqual(len(editor.inputs), 7)
+            self.assertFalse(editor.inputs[-1][1].isChecked())
+            editor.select(False)
+            self.assertFalse(editor.run_button.isEnabled())
+            editor.offset.click()
+            self.assertTrue(editor.run_button.isEnabled())
+            editor.inputs[0][3].setValue(5.5)
+            editor.run_button.click()
+            self.assertIn("bounds", editor.status.text())
+            self.assertFalse(editor.apply.isEnabled())
+            editor.inputs[0][3].setValue(4.25)
+            editor.run_button.click()
+            editor.stop.click()
+            finish(editor)
+            self.assertFalse(editor.apply.isEnabled())
+            self.assertIn("stopped", editor.status.text())
+            editor.run_button.click()
+            finish(editor)
+            self.assertTrue(editor.apply.isEnabled(), editor.status.text())
+            self.assertIs(dialog.film.stack, stack)
+            self.assertEqual(len(editor.curve.listDataItems()), 3)
+            self.assertIn("Correlated", editor.grid.item(0, 7).text())
+            self.assertIn("Weak", editor.grid.item(6, 7).text())
+            self.assertIn("2 ·", editor.grid.item(0, 7).toolTip())
+            editor.apply.click()
+            return editor.result()
+
+        with patch.object(StructureFitDialog, "exec", apply):
+            dialog.refine_structure()
+        fit = dialog.refinement
+        self.assertTrue(dialog.export.isEnabled())
+        self.assertIs(dialog.film.stack, fit.geometry)
+        self.assertLess(fit.rwp, 0.035)
+        self.assertGreater(fit.refinement.initial_rwp, 0.3)
+        self.assertAlmostEqual(fit.period_nm, 9, delta=0.005)
+        self.assertAlmostEqual(fit.geometry.layers[1].strain_pct, 1.8, delta=0.02)
+        self.assertAlmostEqual(fit.geometry.layers[1].roughness_nm, 0.35, delta=0.07)
+        self.assertIn("warnings", dialog.status.text())
+
+        def cancel(editor):
+            self.assertIs(editor.fit, fit)
+            editor.inputs[1][1].setChecked(False)
+            self.assertIsNone(editor.fit)
+            self.assertFalse(editor.apply.isEnabled())
+            self.assertFalse(editor.inputs[1][2].isEnabled())
+            editor.reject()
+            return editor.result()
+
+        with patch.object(StructureFitDialog, "exec", cancel):
+            dialog.refine_structure()
+        self.assertIs(dialog.refinement, fit)
+        self.assertIs(dialog.film.stack, fit.geometry)
+        out = root / "refined_structure.csv"
+        with patch("studio.rietveld_dialog.QFileDialog.getSaveFileName", return_value=(str(out), "")):
+            dialog.export.click()
+        with out.open(encoding="utf-8-sig", newline="") as stream:
+            rows = list(csv.reader(stream, delimiter=";"))
+        self.assertIn("initial_Rwp", [r[0] for r in rows if r])
+        self.assertIn("initial_calculated", rows[-len(fit.angle) - 1])
+        self.assertTrue(any("weak" in row for row in rows))
+        controls.repeats.setValue(5)
+        self.assertFalse(dialog.export.isEnabled())
+        self.assertIsNone(dialog.refinement)
+
     def test_epitaxial_demo_controls_positions_export_and_mode_switch(self):
         from studio.stack_editor import StackEditor
         dialog, root, wait = self.simulator_dialog("en")

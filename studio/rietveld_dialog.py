@@ -171,6 +171,7 @@ class RietveldDialog(CalculationDialog):
             self.invalidate()
 
     def set_scan(self, scan, name, wavelength):
+        self.epitaxy.example = False
         self.scan = scan
         self.caption.setText(name)
         self.film.reset(scan.incidence_deg)
@@ -263,6 +264,7 @@ class RietveldDialog(CalculationDialog):
                 self.film.set_stack(data[2])
                 self.show_layers.setChecked(True)
             if epitaxy:
+                self.epitaxy.example = True
                 self.epitaxy.set_model(data[3])
                 self.settings.setCurrentWidget(self.epitaxy)
             if gixrd:
@@ -343,6 +345,7 @@ class RietveldDialog(CalculationDialog):
         self.show_emission.setEnabled(self.doublet.isChecked())
         self.export.setEnabled(False)
         self.calculate.setEnabled(self.scan is not None and bool(self.phases))
+        self.epitaxy.refine.setEnabled(coherent and self.calculate.isEnabled())
         self.metrics.clear()
         self.curve.clear()
         self.residual.clear()
@@ -352,13 +355,12 @@ class RietveldDialog(CalculationDialog):
         if mode == 3:
             self.status.setText("Проверьте порядок слоёв, αкр и μ для λ₁. Доли относятся к кристаллическим фазам плёнки.")
         if coherent:
-            self.status.setText("Задайте один период с общей решёткой в плоскости (001). Подбираются масштаб и линейный фон.")
+            self.status.setText("«Рассчитать» подбирает масштаб и фон. Для подбора толщин, σ и деформаций нажмите «Уточнить слои…».")
         if self.scan is not None:
             self.curve.plot(self.scan.angle, self.scan.intensity, pen="#56e0c3", name=tr("Измерение"))
             self.curve.enableAutoRange()
 
-    def run(self):
-        self.invalidate()
+    def profile_params(self):
         try:
             geometry, substrate = self.film.inputs()
         except ValueError as error:
@@ -370,13 +372,32 @@ class RietveldDialog(CalculationDialog):
                       wavelength2=self.wave2.value() if self.doublet.isChecked() else None, ratio=self.ratio.value(),
                       eta=self.eta.value(), poisson=self.poisson.isChecked(), cells=self.cells.isChecked(),
                       limits=(self.first.value(), self.last.value()))
+        if self.film.epitaxial:
+            params.pop("cells")
+            params.pop("substrate")
+            params["model"] = self.epitaxy.model()
+        return params
+
+    def refine_structure(self):
+        from .structure_fit_dialog import StructureFitDialog
+        params = self.profile_params()
+        if not params:
+            return
+        editor = StructureFitDialog(self, params)
+        if editor.exec() and editor.fit is not None:
+            self.film.set_stack(editor.fit.geometry)
+            self.present(editor.fit)
+        editor.deleteLater()
+
+    def run(self):
+        self.invalidate()
+        params = self.profile_params()
+        if not params:
+            return
         scan, phases, textures = self.scan, tuple(self.phases), tuple(self.textures)
         if self.film.epitaxial:
             from .epitaxy import fit_epitaxy
-            model = self.epitaxy.model()
-            params.pop("cells")
-            params.pop("substrate")
-            self.start("Расчёт сверхрешётки…", lambda: fit_epitaxy(scan, phases, model=model, **params), self.present)
+            self.start("Расчёт сверхрешётки…", lambda: fit_epitaxy(scan, phases, **params), self.present)
             return
 
         def work():
@@ -444,6 +465,11 @@ class RietveldDialog(CalculationDialog):
                              f"   ·   Rwp {result.rwp:.2%}   ·   R₁ {result.waves[0].reflectivity:.4%}")
         self.metrics.setToolTip("Метки показывают расчётные порядки λ₁. Некоторые сателлиты могут быть погашены.")
         self.status.setText("Когерентная модель (001). Подобраны масштаб и фон. Массовые доли не определяются.")
+        if result.refinement:
+            report = result.refinement
+            self.status.setText(tr("Уточнено параметров {0} · Rwp {1} → {2}.").format(
+                len(report.estimates), f"{report.initial_rwp:.3%}", f"{report.final_rwp:.3%}") + " " +
+                tr("Проверьте предупреждения в «Уточнить слои…»." if report.warning else "Результат применён."))
 
     def present(self, result):
         self.refinement = result

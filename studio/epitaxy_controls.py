@@ -10,12 +10,14 @@ class EpitaxyControls(QWidget):
     def __init__(self, dialog):
         super().__init__(dialog)
         self.dialog = dialog
+        self.example = False
         root = QVBoxLayout(self)
         top = QHBoxLayout()
         self.active = QCheckBox("Когерентный расчёт (001)")
         top.addWidget(self.active)
         self.repeats = field(top, "Периоды", 1, 256, 8, 0)
         self.edit = action(top, "Слои периода…", dialog.film.edit_stack)
+        self.refine = action(top, "Уточнить слои…", dialog.refine_structure)
         top.addStretch()
         self.demo = action(top, "Пример Si / SiGe", lambda: dialog.demo(epitaxy=True))
         root.addLayout(top)
@@ -42,7 +44,7 @@ class EpitaxyControls(QWidget):
         self.set_controls(False)
 
     def set_controls(self, active):
-        for widget in (self.repeats, self.edit, *self.hkl, self.acceptance, self.markers, self.logarithmic):
+        for widget in (self.repeats, self.edit, self.refine, *self.hkl, self.acceptance, self.markers, self.logarithmic):
             widget.setEnabled(active)
 
     def change_scale(self):
