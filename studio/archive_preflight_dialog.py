@@ -165,7 +165,6 @@ class RecordingPathUndoChainDialog(QDialog):
         actions.addStretch()
         retry = QPushButton("Повторить для оставшихся конфликтов")
         retry.setEnabled(can_retry and conflicts > 0)
-        retry.clicked.connect(self.accept)
         actions.addWidget(retry)
         retry_selected = QPushButton("Повторить для выбранных")
 
@@ -184,8 +183,7 @@ class RecordingPathUndoChainDialog(QDialog):
                     item.setCheckState(check_state)
             update_selection()
 
-        def accept_selected():
-            pointers = selected_pointers()
+        def confirm_retry(pointers):
             if not pointers:
                 return
             selected = set(pointers)
@@ -207,7 +205,8 @@ class RecordingPathUndoChainDialog(QDialog):
         select_all.setEnabled(bool(choices))
         select_all.clicked.connect(lambda: set_choices(Qt.CheckState.Checked))
         clear.clicked.connect(lambda: set_choices(Qt.CheckState.Unchecked))
-        retry_selected.clicked.connect(accept_selected)
+        retry.clicked.connect(lambda: confirm_retry(tuple(choices)))
+        retry_selected.clicked.connect(lambda: confirm_retry(selected_pointers()))
         actions.addWidget(retry_selected)
         close = QPushButton("Закрыть")
         close.clicked.connect(self.reject)

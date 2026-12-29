@@ -653,6 +653,7 @@ class ArchiveLifecycleTests(unittest.TestCase):
             select_all = buttons["Выбрать все оставшиеся конфликты"]
             clear = buttons["Снять весь выбор"]
             retry = buttons["Повторить для выбранных"]
+            retry_all = buttons["Повторить для оставшихся конфликтов"]
             count = next(label for label in dialog.findChildren(QLabel) if label.text() == "Выбрано записей · 0")
             self.assertFalse(clear.isEnabled())
             self.assertFalse(retry.isEnabled())
@@ -665,6 +666,7 @@ class ArchiveLifecycleTests(unittest.TestCase):
             self.assertFalse(retry.isEnabled())
             select_all.click()
             summary = dialog.findChild(QTableWidget)
+            summary.item(1, 0).setCheckState(Qt.CheckState.Unchecked)
             pointers[1].unlink()
             confirmations = []
 
@@ -686,16 +688,14 @@ class ArchiveLifecycleTests(unittest.TestCase):
                 return confirmation.result()
 
             with patch.object(RecordingPathRetryConfirmation, "exec", new=confirm_paths):
-                retry.click()
+                retry_all.click()
                 self.assertIsNone(dialog.retry_pointers)
                 self.assertEqual(dialog.result(), dialog.DialogCode.Rejected)
-                self.assertEqual(count.text(), "Выбрано записей · 2")
+                self.assertEqual(count.text(), "Выбрано записей · 1")
                 self.assertTrue(dialog.findChild(QCheckBox).isChecked())
                 self.assertEqual(json.loads(pointers[0].read_bytes()), saved[0])
                 self.assertFalse(pointers[1].exists())
                 atomic_json(pointers[1], saved[1])
-                summary.item(1, 0).setCheckState(Qt.CheckState.Unchecked)
-                self.assertEqual(count.text(), "Выбрано записей · 1")
                 retry.click()
             self.assertEqual(len(confirmations), 2)
             self.assertEqual(dialog.retry_pointers, (str(pointers[0]),))

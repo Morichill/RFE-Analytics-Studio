@@ -47,7 +47,7 @@ After resolving a conflict, choose Retry skipped recordings. Studio rechecks the
 
 In the path history, select a partial undo or one of its retries and choose Open undo chain. The summary shows restored paths and remaining conflicts. The attempt history shows how the results changed.
 
-Retry remaining conflicts rechecks unresolved recordings in the open chain that are still eligible for restoration. The new attempt appears in the chain summary and attempt history.
+Retry remaining conflicts shows the current path and the path to restore for every unresolved recording still eligible for restoration. Cancel retry returns to the chain and preserves the selection. After confirmation, Studio rechecks those recordings and updates the chain summary and attempt history.
 
 Remaining conflicts only filters the chain summary. To recheck a subset, select its recordings in the summary and choose Retry selected recordings.
 
