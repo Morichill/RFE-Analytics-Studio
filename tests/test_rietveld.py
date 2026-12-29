@@ -16,6 +16,7 @@ from studio.app import Studio
 from studio.crystal import Crystal, Texture, powder_lines, read_cif
 from studio.diffraction_dialog import DiffractionDialog
 from studio.diffraction_io import CU_KA, Scan
+from studio.localization import language, set_language
 from studio.projects import prepare_project
 from studio.rietveld import profile, refine, refinement_rows, simulated_mixture
 from studio.rietveld_dialog import RietveldDialog
@@ -168,14 +169,16 @@ C 0.1 0.2 0.3 0.5 0.01
             refine(scan, phases[:1], 1.5406, limits=(24, 35), wavelength2=1.5444,
                    textures=[Texture((1, 1, 1), 0.8, True)])
 
-    def simulator_dialog(self):
+    def simulator_dialog(self, locale="ru"):
         app = QApplication.instance() or QApplication([])
         work = TemporaryDirectory()
         self.addCleanup(work.cleanup)
         root = Path(work.name)
         settings = QSettings(str(root / "test.ini"), QSettings.Format.IniFormat)
+        self.addCleanup(set_language, language())
         with patch("studio.app.QSettings", return_value=settings):
-            studio = Studio(demo=True, initial_scan=False, project=prepare_project(root / "demo", "Demo"))
+            studio = Studio(demo=True, initial_scan=False, project=prepare_project(root / "demo", "Demo"),
+                            ui_language=locale)
         self.addCleanup(studio.close)
         parent = DiffractionDialog(studio)
         self.addCleanup(parent.close)
@@ -214,7 +217,7 @@ C 0.1 0.2 0.3 0.5 0.01
         self.assertFalse(dialog.residual.listDataItems())
 
     def test_film_ui_texture_selection_source_plots_and_csv(self):
-        dialog, root, wait = self.simulator_dialog()
+        dialog, root, wait = self.simulator_dialog("en")
         self.assertFalse(dialog.texture_mode.isEnabled())
         dialog.film_demo.click()
         wait()
@@ -234,7 +237,9 @@ C 0.1 0.2 0.3 0.5 0.01
         self.assertAlmostEqual(float(dialog.summary.item(0, 5).text()), 0.68, delta=0.005)
         self.assertAlmostEqual(float(dialog.summary.item(0, 8).text()), 0.05, delta=0.01)
         dialog.show_emission.click()
-        self.assertEqual(len(dialog.curve.listDataItems()), 5)
+        self.assertEqual([item.name() for item in dialog.curve.listDataItems()],
+                         ["Measurement", "Calculated", "Background", "Kα1", "Kα2"])
+        self.assertEqual(dialog.export.text(), "Export CSV…")
         dialog.show_emission.click()
         self.assertEqual(len(dialog.curve.listDataItems()), 3)
         dialog.summary.setCurrentCell(1, 0)

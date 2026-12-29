@@ -119,6 +119,8 @@
   "Можно выбрать до восьми фаз.": "Select up to eight phases.",
   "Симулятор · Si 62 % / 3C-SiC 38 %": "Simulator · Si 62% / 3C-SiC 38%",
   "Расчёт": "Calculated",
+  "Фон": "Background",
+  "Экспорт CSV…": "Export CSV…",
   "Дифракция · XRD и SAED…": "Diffraction · XRD and SAED…",
   "Дифракция · XRD и SAED": "Diffraction · XRD and SAED",
   "Центр слишком близко к краю или маска слишком велика.": "The centre is too close to the edge or the mask is too large.",
