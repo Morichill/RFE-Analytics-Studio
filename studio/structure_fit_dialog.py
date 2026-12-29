@@ -163,21 +163,20 @@ class StructureFitDialog(CalculationDialog):
                 angle = f"α {entry.incidence_deg:g}°" if entry.incidence_deg else tr("Задайте α")
                 self.scan_picker.addItem(f"{i} · {angle} · {entry.name}")
             self.scan_picker.setCurrentIndex(index)
-        self.show_scan()
 
     def edit_incidence(self, value):
         index = self.scan_picker.currentIndex()
         if index > 0:
             self.scans[index] = replace(self.scans[index], incidence_deg=value)
-            self.invalidate()
             self.refresh_scans(index)
+            self.invalidate()
 
     def drop_scan(self):
         index = self.scan_picker.currentIndex()
         if index > 0:
             self.scans.pop(index)
-            self.invalidate()
             self.refresh_scans(min(index, len(self.scans) - 1))
+            self.invalidate()
 
     def open_scans(self):
         paths, _ = QFileDialog.getOpenFileNames(self, "Добавить сканы GIXRD")
@@ -218,8 +217,8 @@ class StructureFitDialog(CalculationDialog):
         if len(self.scans) == previous_count:
             self.status.setText("Эти сканы уже добавлены.")
             return
-        self.invalidate()
         self.refresh_scans(previous_count)
+        self.invalidate()
 
     def select(self, checked):
         for _, selected, *_ in self.inputs:
