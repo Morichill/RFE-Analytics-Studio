@@ -103,10 +103,40 @@ def read_cif(path):
     return phases
 
 
-def powder_lines(crystal, wavelength, start, stop):
-    """Return |g| in Å⁻¹ and summed |F|², with full reciprocal-sphere multiplicity."""
+@dataclass(frozen=True)
+class Texture:
+    """March–Dollase axis normal to the specified lattice plane in a symmetric scan."""
+    hkl: tuple[int, int, int]
+    r: float
+    refine: bool = False
+
+    def __post_init__(self):
+        if (len(self.hkl) != 3 or not any(self.hkl)
+                or not all(isinstance(n, (int, np.integer)) for n in self.hkl)):
+            raise ValueError("Задайте целые индексы плоскости текстуры, отличные от (0 0 0).")
+        if not 0.2 <= self.r <= 5:
+            raise ValueError("Параметр текстуры r должен быть от 0,2 до 5.")
+
+
+@dataclass(frozen=True)
+class Reflections:
+    g: np.ndarray
+    strength: np.ndarray
+    group: np.ndarray | None = None
+    cos2: np.ndarray | None = None
+
+    def lines(self, r=1.0):
+        if self.group is None:
+            return self.g, self.strength
+        # Apply the orientation factor to each hkl *before* grouping degenerate lines.
+        correction = (r**2 * self.cos2 + (1 - self.cos2) / r)**-1.5
+        return self.g, np.bincount(self.group, weights=self.strength * correction)
+
+
+def reflections(crystal, wavelength, start, stop, texture=None, wavelength2=None):
+    """Cache reciprocal-sphere intensities and angles for repeated profile evaluation."""
     qmax = 2 * np.sin(np.deg2rad(stop / 2)) / wavelength
-    qmin = 2 * np.sin(np.deg2rad(start / 2)) / wavelength
+    qmin = 2 * np.sin(np.deg2rad(start / 2)) / (wavelength2 or wavelength)
     bounds = np.ceil(np.linalg.norm(crystal.cell, axis=1) * qmax)
     if prod(2 * float(b) + 1 for b in bounds) > 2_000_000:
         raise ValueError("Слишком много отражений. Уменьшите диапазон 2θ.")
@@ -132,8 +162,22 @@ def powder_lines(crystal, wavelength, start, stop):
             phase = 2j * np.pi * (hkl[part] @ positions)
             phase -= (g[indices, None] / 2)**2 * crystal.b_iso[mask]
             f[part] += f0[indices] * np.sum(np.exp(phase) * crystal.occupancy[mask], axis=1)
-    strength = np.bincount(group, weights=np.abs(f)**2, minlength=len(g))
+    intensity = np.abs(f)**2
+    strength = np.bincount(group, weights=intensity, minlength=len(g))
     visible = strength > strength.max(initial=0) * 1e-12
     if not np.any(visible) or not np.isfinite(strength).all():
         raise ValueError("У фазы нет доступных отражений в диапазоне скана.")
-    return g[visible], strength[visible]
+    if texture is None:
+        return Reflections(g[visible], strength[visible])
+    normal = texture.hkl @ reciprocal
+    selected = visible[group]
+    vectors = hkl[selected] @ reciprocal
+    cos = (vectors @ (normal / np.linalg.norm(normal))) / np.linalg.norm(vectors, axis=1)
+    indices = (visible.cumsum() - 1)[group[selected]]
+    return Reflections(g[visible], intensity[selected], indices, np.minimum(cos**2, 1))
+
+
+def powder_lines(crystal, wavelength, start, stop, texture=None, wavelength2=None):
+    """Return |g| in Å⁻¹ and summed |F|², with full reciprocal-sphere multiplicity."""
+    peaks = reflections(crystal, wavelength, start, stop, texture, wavelength2)
+    return peaks.lines(texture.r if texture else 1.0)

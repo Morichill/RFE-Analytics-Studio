@@ -13,10 +13,11 @@ from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import QApplication
 
 from studio.app import Studio
-from studio.crystal import powder_lines, read_cif
+from studio.crystal import Crystal, Texture, powder_lines, read_cif
 from studio.diffraction_dialog import DiffractionDialog
+from studio.diffraction_io import CU_KA, Scan
 from studio.projects import prepare_project
-from studio.rietveld import refine, simulated_mixture
+from studio.rietveld import profile, refine, refinement_rows, simulated_mixture
 from studio.rietveld_dialog import RietveldDialog
 
 
@@ -35,6 +36,36 @@ class RefinementTests(unittest.TestCase):
         from periodictable.cromermann import fxrayatq
         amplitude = fxrayatq("Si", 2 * np.pi * g[0]) * np.exp(-0.45 * (g[0] / 2)**2)
         self.assertAlmostEqual(strength[0] / amplitude**2, 256, places=5)
+
+    def test_texture_weights_each_equivalent_and_uses_reciprocal_metric(self):
+        si, _ = read_cif(CIF)
+        g, random = powder_lines(si, 1.5406, 20, 85)
+        r = 0.6
+        _, textured = powder_lines(si, 1.5406, 20, 85, Texture((1, 1, 1), r))
+        # Two of the eight Si 111 normals are parallel, the other six have cos² = 1/9.
+        expected = (2 * r**-3 + 6 * (r**2 / 9 + 8 / (9 * r))**-1.5) / 8
+        self.assertAlmostEqual(textured[0] / random[0], expected)
+        np.testing.assert_allclose(powder_lines(si, 1.5406, 20, 85, Texture((-1, 1, 0), 1)), (g, random))
+        phase = Crystal("P1", np.diag([4., 5., 6.]), np.zeros((1, 3)), ("Si",), np.ones(1), np.zeros(1), 28.)
+        g, random = powder_lines(phase, 1.54, 22, 23)
+        np.testing.assert_allclose(g, [0.25])
+        _, oriented = powder_lines(phase, 1.54, 22, 23, Texture((1, 1, 0), r))
+        self.assertAlmostEqual(oriented[0] / random[0], (r**2 * 25/41 + 16/(41*r))**-1.5)
+
+    def test_bragg_doublet_positions_and_source_ratio(self):
+        lines = (np.array([1.0]), np.ones(1))
+        waves = np.array([1.5406, 1.5444])
+        theta = np.arcsin(waves / 2)
+        centers = np.rad2deg(2 * theta) + 0.05
+        ratio = 0.43
+        split = profile(centers, lines, waves[0], 0.05, 0.02, 0, wavelength2=waves[1], ratio=ratio)
+        lp = (1 + np.cos(2 * theta)**2) / (np.sin(theta)**2 * np.cos(theta))
+        np.testing.assert_allclose(split / lp, np.array([1, ratio]) / (1 + ratio) *
+                                   np.sqrt(4 * np.log(2) / np.pi) / 0.02)
+        # Only the Kα2 line lies in this narrow window.
+        si, _ = read_cif(CIF)
+        g, _ = powder_lines(si, 1.5406, 28.49, 28.55, wavelength2=1.5444)
+        np.testing.assert_allclose(g, [np.sqrt(3) / 5.431])
 
     def test_explicit_operations_and_partial_occupation(self):
         with TemporaryDirectory() as work:
@@ -77,12 +108,64 @@ C 0.1 0.2 0.3 0.5 0.01
         self.assertAlmostEqual(result.fwhm, 0.175, delta=0.002)
         self.assertAlmostEqual(result.eta, 0.42, delta=0.02)
         self.assertLess(result.rwp, 0.06)
+        self.assertTrue(np.all(result.fraction_sigma > 0))
+        self.assertIsNone(result.doublet)
         np.testing.assert_allclose(result.calculated, result.background + result.contributions.sum(axis=1))
         np.testing.assert_allclose(result.difference, scan.intensity - result.calculated)
         with self.assertRaises(ValueError):
             refine(scan, [phases[0]] * 2, 1.5406)
         with self.assertRaises(ValueError):
             refine(scan, phases, 1.5406, limits=(24, 24.05))
+
+    def test_film_fit_and_fraction_uncertainties(self):
+        scan, phases = simulated_mixture(film=True)
+        settings = dict(cells=True, wavelength2=1.5444)
+        variable = (Texture((1, 1, 1), 0.85, True), Texture((0, 0, 1), 0.85, True))
+        result = refine(scan, phases, 1.5406, textures=variable, **settings)
+        self.assertEqual(result.doublet, CU_KA)
+        np.testing.assert_allclose(result.fractions, [0.62, 0.38], atol=0.002)
+        np.testing.assert_allclose([t.r for t in result.textures], [0.68, 0.78], atol=0.005)
+        self.assertLess(result.rwp, 0.055)
+        # The two complementary mass fractions have identical standard uncertainties.
+        self.assertAlmostEqual(*result.fraction_sigma, places=12)
+        self.assertAlmostEqual(result.fraction_sigma[0], 0.00053, delta=0.00005)
+        fixed = (Texture((1, 1, 1), 0.68), Texture((0, 0, 1), 0.78))
+        known = refine(scan, phases, 1.5406, textures=fixed, **settings)
+        self.assertEqual(known.textures, fixed)
+        self.assertGreater(result.fraction_sigma[0], known.fraction_sigma[0])
+        self.assertGreater(refine(scan, phases, 1.5406, **settings).rwp, 2 * result.rwp)
+        self.assertGreater(refine(scan, phases, 1.5406, textures=fixed, cells=True).rwp, 2 * result.rwp)
+
+    def test_weighted_uncertainties_scale_with_noise_and_report_limits(self):
+        scan, phases = simulated_mixture()
+        fit = refine(scan, phases, 1.5406, cells=True, poisson=False)
+        quiet = Scan(scan.angle, fit.calculated + fit.difference / 2)
+        result = refine(quiet, phases, 1.5406, cells=True, poisson=False)
+        np.testing.assert_allclose(result.fraction_sigma * 2, fit.fraction_sigma, rtol=0.001)
+        single = refine(scan, phases[:1], 1.5406)
+        self.assertIsNone(single.fraction_sigma)
+        self.assertTrue(single.uncertainty_note)
+        row = list(refinement_rows(single, phases[:1], 1.5406, True))[4]
+        self.assertEqual(row[-2], "")
+        # Make room for a second phase but force its NNLS scale to zero.
+        pure = Scan(scan.angle, fit.background + fit.contributions[:, 0] - 0.001 * fit.contributions[:, 1])
+        bound = refine(pure, phases, 1.5406, cells=True, poisson=False)
+        self.assertTrue(bound.boundary)
+        self.assertIsNone(bound.fraction_sigma)
+        self.assertTrue(bound.uncertainty_note)
+
+    def test_invalid_film_and_source_settings(self):
+        scan, phases = simulated_mixture()
+        for axis, r in (((0, 0, 0), 0.8), ((1.5, 1, 1), 1), ((1, 1, 0), 0), ((1, 0, 0), np.nan)):
+            with self.assertRaises(ValueError):
+                Texture(axis, r)
+        for params in (dict(wavelength2=1.54), dict(wavelength2=1.545, ratio=0),
+                       dict(wavelength2=np.nan), dict(textures=[None])):
+            with self.assertRaises(ValueError):
+                refine(scan, phases, 1.5406, **params)
+        with self.assertRaisesRegex(ValueError, "ориентации"):
+            refine(scan, phases[:1], 1.5406, limits=(24, 35), wavelength2=1.5444,
+                   textures=[Texture((1, 1, 1), 0.8, True)])
 
     def test_demo_ui_cif_graphs_export_and_reset(self):
         app = QApplication.instance() or QApplication([])
