@@ -1,5 +1,6 @@
 from dataclasses import replace
 from pathlib import Path
+from threading import Event
 import unittest
 
 import numpy as np
@@ -9,6 +10,7 @@ from studio.diffraction_io import CU_KA, Scan
 from studio.epitaxy import (Superlattice, coherent_wave, epitaxy_rows, fit_epitaxy, satellite_positions,
                             simulate_profile, simulated_superlattice)
 from studio.gixrd_optics import Layer, Stack
+from studio.epitaxy_refinement import LayerVariable, ParameterSpace, suggested_variables, update_stack
 
 
 WAVE = CU_KA.alpha1
@@ -126,3 +128,83 @@ class EpitaxyTests(unittest.TestCase):
             coherent_wave(self.stack, self.phases, Superlattice(hkl=(0, 0, 2)), x, WAVE)
         with self.assertRaises(ValueError):
             simulate_profile(x, self.stack, self.phases, Superlattice(repeats=200), WAVE, fwhm=0.05, eta=0)
+
+
+class StructureRefinementTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        scan, cls.phases, cls.truth, cls.model = simulated_superlattice()
+        cls.kwargs = dict(wavelength=WAVE, fwhm=0.045, eta=0.15, wavelength2=CU_KA.alpha2)
+        x = scan.angle[::2]
+        waves = simulate_profile(x, cls.truth, cls.phases, cls.model, **cls.kwargs)
+        cls.clean = Scan(x, 100 * sum(w.coherent for w in waves) + 35 + x, WAVE, CU_KA, cls.truth.incidence_deg)
+        cls.variables = suggested_variables(cls.truth, cls.model.repeats)
+
+    def test_joint_fit_recovers_period_interfaces_and_strain(self):
+        values = [5.16, 0.33, -0.12, 3.89, 0.44, 1.90, 0.13]
+        start = update_stack(self.truth, self.variables, values)
+        history = []
+        fit = fit_epitaxy(self.clean, self.phases, start, self.model, **self.kwargs,
+                          variables=self.variables, progress=lambda count, score: history.append((count, score)))
+        report = fit.refinement
+        self.assertGreater(report.initial_rwp, .1)
+        self.assertLess(report.final_rwp, 1e-7)
+        self.assertAlmostEqual(fit.period_nm, 9, places=6)
+        self.assertAlmostEqual(fit.scale, 100, places=5)
+        self.assertEqual(len(history), report.evaluations)
+        self.assertTrue(np.all(np.diff([rwp for n, rwp in history]) <= 0))
+        for i, e in enumerate(report.estimates):
+            self.assertAlmostEqual(e.initial, values[i])
+            self.assertAlmostEqual(e.variable.value(start), values[i])
+            self.assertAlmostEqual(e.value, e.variable.value(self.truth), places=5)
+            self.assertIsNotNone(e.stderr)
+        self.assertEqual(report.estimates[0].status, "correlated")
+        self.assertEqual(report.estimates[0].partner, self.variables[3])
+        initial = fit_epitaxy(self.clean, self.phases, start, self.model, **self.kwargs)
+        np.testing.assert_allclose(report.initial_curve, initial.calculated, rtol=1e-8)
+        self.assertIsNone(initial.refinement)
+        rows = list(epitaxy_rows(fit, self.phases, True))
+        header = next(i for i, row in enumerate(rows) if "variable" in row)
+        self.assertEqual(rows[header + 7][:2], ("substrate", "roughness_nm"))
+        point = dict(zip(rows[-len(fit.angle) - 1], rows[-1]))
+        self.assertAlmostEqual(point["initial_calculated"], report.initial_curve[-1])
+
+    def test_zero_roughness_start_nonuniform_grid_and_fixed_layers(self):
+        start = update_stack(self.truth, (self.variables[1],), (0,))
+        select = np.arange(len(self.clean.angle)) % 5 != 0
+        x = self.clean.angle[select]
+        options = dict(wavelength=WAVE, eta=0, fwhm=0.06, zero=0.02)
+        wave, = simulate_profile(x, self.truth, self.phases, self.model, **options)
+        clean = Scan(x, wave.coherent * 300 + 50, WAVE)
+        fit = fit_epitaxy(clean, self.phases, start, self.model, **options, variables=(self.variables[1],),
+                          poisson=False, limits=(52, 59))
+        self.assertAlmostEqual(fit.geometry.layers[0].roughness_nm, 0.25, delta=0.001)
+        self.assertEqual(fit.geometry.layers[1], self.truth.layers[1])
+        self.assertEqual(fit.geometry.layers[0].thickness_nm, 5)
+        self.assertEqual(fit.geometry.substrate_roughness_nm, 0.2)
+        self.assertEqual(fit.refinement.estimates[0].status, "ok")
+        self.assertIsNone(fit.emission)
+
+    def test_boundary_and_cancellation(self):
+        variable = LayerVariable(1, "strain_pct", 1.65, 1.795)
+        start = update_stack(self.truth, (variable,), (1.72,))
+        fit = fit_epitaxy(self.clean, self.phases, start, self.model, **self.kwargs, variables=(variable,))
+        e, = fit.refinement.estimates
+        self.assertEqual(e.status, "upper_bound")
+        self.assertIsNone(e.stderr)
+        self.assertAlmostEqual(e.value, variable.upper, places=5)
+        stop = Event()
+        with self.assertRaises(ValueError):
+            fit_epitaxy(self.clean, self.phases, start, self.model, **self.kwargs, variables=(variable,),
+                        progress=lambda n, score: stop.set(), cancel=stop)
+        self.assertEqual(variable.value(start), 1.72)
+
+    def test_invalid_bounds_and_period_seam(self):
+        v = self.variables[0]
+        for variables in [(), (v, v), (replace(v, lower=5.1),), (replace(v, upper=np.nan),),
+                          (replace(v, field="mass"),), (replace(v, layer=None),), (replace(v, layer=2),),
+                          (replace(v, lower=0),), (replace(self.variables[-1], upper=2.1),),
+                          (replace(self.variables[1], upper=2.1),)]:
+            with self.subTest(variables=variables), self.assertRaises(ValueError):
+                ParameterSpace(self.truth, variables, self.model.repeats)
+        ParameterSpace(self.truth, (replace(self.variables[1], upper=2.1),), 1)

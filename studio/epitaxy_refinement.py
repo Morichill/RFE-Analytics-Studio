@@ -1,0 +1,231 @@
+"""Bounded structure refinement for the coherent GIXRD model."""
+from dataclasses import dataclass, replace
+
+import numpy as np
+from scipy.optimize import least_squares
+
+
+FIELDS = ("thickness_nm", "roughness_nm", "strain_pct")
+
+
+@dataclass(frozen=True)
+class LayerVariable:
+    layer: int | None  # motif index, None for the substrate interface
+    field: str
+    lower: float
+    upper: float
+
+    def value(self, stack):
+        if self.layer is None:
+            return stack.substrate_roughness_nm
+        return getattr(stack.layers[self.layer], self.field)
+
+
+@dataclass(frozen=True)
+class Estimate:
+    variable: LayerVariable
+    initial: float
+    value: float
+    stderr: float | None
+    status: str
+    max_correlation: float | None
+    partner: LayerVariable | None
+
+
+@dataclass(frozen=True)
+class StructureReport:
+    estimates: tuple[Estimate, ...]
+    initial_rwp: float
+    final_rwp: float
+    initial_curve: np.ndarray
+    evaluations: int
+
+    @property
+    def warning(self):
+        return any(e.status != "ok" for e in self.estimates)
+
+
+def suggested_variables(stack, repeats):
+    """Build a joint box that respects both sides of each rough interface."""
+    layers = stack.layers
+    lows = []
+    for i, layer in enumerate(layers):
+        below = layers[i + 1].roughness_nm if i + 1 < len(layers) else stack.substrate_roughness_nm
+        if repeats > 1 and i == len(layers) - 1:
+            below = max(below, layers[0].roughness_nm)
+        lows.append(max(0.001, 0.85 * layer.thickness_nm, 2 * max(layer.roughness_nm, below)))
+    variables = []
+    for i, layer in enumerate(layers):
+        adjacent = min(lows[i], lows[i - 1]) if i or repeats > 1 else lows[i]
+        variables.extend((
+            LayerVariable(i, "thickness_nm", lows[i], min(1e7, 1.15 * layer.thickness_nm)),
+            LayerVariable(i, "roughness_nm", 0, min(adjacent / 2, layer.roughness_nm + 0.4)),
+            LayerVariable(i, "strain_pct", max(-20, layer.strain_pct - 0.6), min(20, layer.strain_pct + 0.6))))
+    variables.append(LayerVariable(None, "roughness_nm", 0, min(lows[-1] / 2, stack.substrate_roughness_nm + 0.4)))
+    return tuple(variables)
+
+
+def update_stack(stack, variables, values):
+    layers = list(stack.layers)
+    substrate = stack.substrate_roughness_nm
+    for variable, value in zip(variables, values, strict=True):
+        i = variable.layer
+        if i is None:
+            substrate = float(value)
+        else:
+            layers[i] = replace(layers[i], **{variable.field: float(value)})
+    return replace(stack, layers=tuple(layers), substrate_roughness_nm=substrate)
+
+
+class ParameterSpace:
+    """Independent unit intervals, with σ² coordinates for a smooth zero-roughness start."""
+
+    def __init__(self, stack, variables, repeats):
+        self.stack = stack
+        self.variables = tuple(variables)
+        keys = set()
+        for v in self.variables:
+            index_ok = (v.layer is None and v.field == "roughness_nm" or
+                        isinstance(v.layer, int) and 0 <= v.layer < len(stack.layers))
+            key = (v.layer, v.field)
+            if not index_ok or v.field not in FIELDS or key in keys:
+                raise ValueError("Проверьте номера слоёв и повторяющиеся параметры уточнения.")
+            keys.add(key)
+            if not (np.isfinite(v.lower) and np.isfinite(v.upper) and v.lower < v.upper
+                    and v.lower <= v.value(stack) <= v.upper):
+                raise ValueError("Начальное значение должно быть внутри заданных границ. Минимум меньше максимума.")
+        if not keys:
+            raise ValueError("Отметьте хотя бы один параметр для уточнения.")
+        stack.repeated(repeats)
+        self.lower = np.array([v.lower for v in self.variables], dtype=float)
+        self.upper = np.array([v.upper for v in self.variables], dtype=float)
+        self.start = np.array([v.value(stack) for v in self.variables], dtype=float)
+        self.rough = np.array([v.field == "roughness_nm" for v in self.variables])
+        # Validate all extrema, including the last-to-first interface of repeated cells.
+        update_stack(stack, self.variables, self.lower)
+        self.thickest = update_stack(stack, self.variables, self.upper)
+        try:
+            worst = update_stack(stack, self.variables, np.where(self.rough, self.upper, self.lower))
+            worst.repeated(repeats)
+        except ValueError as exc:
+            raise ValueError("Уменьшите максимум σ или увеличьте минимум толщины. Проверьте и стык периодов.") from exc
+        self.origin = self.encode(self.lower)
+        self.span = self.encode(self.upper) - self.origin
+        self.initial = (self.encode(self.start) - self.origin) / self.span
+
+    def encode(self, physical):
+        return np.where(self.rough, physical**2, physical)
+
+    def decode(self, unit):
+        values = self.origin + unit * self.span
+        values[self.rough] = np.sqrt(values[self.rough])
+        return np.clip(values, self.lower, self.upper)
+
+    def geometry(self, unit):
+        return update_stack(self.stack, self.variables, self.decode(unit))
+
+
+def _estimates(space, fit):
+    """Local covariance from the projected residual Jacobian, with 3 linear nuisance terms."""
+    values = space.decode(fit.x)
+    edge = (fit.active_mask != 0) | (fit.x <= 1e-5) | (fit.x >= 1 - 1e-5)
+    norms = np.linalg.norm(fit.jac, axis=0)
+    errors = correlations = None
+    if np.all(norms > 1e-10) and not edge.any():
+        _, singular, vt = np.linalg.svd(fit.jac / norms, full_matrices=False)
+        if singular[-1] > singular[0] * 1e-7:
+            factors = (vt.T / singular) / norms[:, None]
+            std = np.linalg.norm(factors, axis=1)
+            normalized = factors / std[:, None]
+            correlations = np.abs(normalized @ normalized.T)
+            np.fill_diagonal(correlations, 0)
+            dof = fit.fun.size - len(values) - 3
+            slope = space.span.copy()
+            slope[space.rough] /= 2 * values[space.rough]
+            errors = std * slope * np.sqrt(2 * fit.cost / dof)
+    estimates = []
+    for i, variable in enumerate(space.variables):
+        partner = corr = None
+        if correlations is not None and len(values) > 1:
+            j = int(correlations[i].argmax())
+            corr = min(1., float(correlations[i, j]))
+            if corr > 0:
+                partner = space.variables[j]
+        stderr = float(errors[i]) if errors is not None else None
+        if edge[i]:
+            status = "lower_bound" if fit.x[i] < 0.5 else "upper_bound"
+        elif stderr is None:
+            status = "constrained" if edge.any() else "singular"
+        elif (stderr >= (variable.upper - variable.lower) / 2
+              or space.rough[i] and stderr >= values[i] / 3):
+            status = "weak"
+        elif corr is not None and corr >= 0.98:
+            status = "correlated"
+        else:
+            status = "ok"
+        estimates.append(Estimate(variable, float(space.start[i]), float(values[i]), stderr, status, corr, partner))
+    return tuple(estimates)
+
+
+def optimize_stack(space, evaluate, weight, progress, cancel):
+    """Search common strain/period offsets, then minimize projected residuals with bounds."""
+    if len(weight) <= len(space.variables) + 3:
+        raise ValueError("Для выбранных параметров недостаточно точек. Расширьте диапазон 2θ.")
+    calls = 0
+    best_rwp = np.inf
+
+    def trial(unit):
+        nonlocal calls, best_rwp
+        if cancel is not None and cancel.is_set():
+            raise ValueError("Уточнение остановлено. Исходная структура сохранена.")
+        result = evaluate(space.geometry(unit))
+        calls += 1
+        best_rwp = min(best_rwp, result.rwp)
+        if progress is not None:
+            progress(calls, best_rwp)
+        return result
+
+    def residual(centered):
+        return -trial(centered + 0.5).difference * weight
+
+    seed = space.initial.copy()
+    initial = trial(seed)
+    # A shift by several fringes can put the local solver on a neighbouring satellite.
+    for field in ("strain_pct", "thickness_nm"):
+        selected = np.array([v.field == field for v in space.variables])
+        if not selected.any() or best_rwp < 0.08:
+            continue
+        base = seed.copy()
+        for shift in (-0.45, -0.3, -0.15, -0.075, 0.075, 0.15, 0.3, 0.45):
+            candidate = base.copy()
+            candidate[selected] = np.clip(base[selected] + shift, 0, 1)
+            previous = best_rwp
+            if trial(candidate).rwp < previous:
+                seed = candidate
+    if initial.scale <= 0 and best_rwp >= initial.rwp:
+        raise ValueError("Нет положительного вклада сверхрешётки. Проверьте период, hkl и положение пика.")
+
+    # Centre the box so a smooth interface at σ=0 does not start with a vanishing trust radius.
+    fit = least_squares(residual, seed - 0.5, bounds=(-0.5, 0.5), max_nfev=60, xtol=1e-7, ftol=1e-8)
+    fit.x += 0.5
+    if not fit.success:
+        raise ValueError("Нет сходимости. Сузьте границы или зафиксируйте часть параметров.")
+    final = trial(fit.x)
+    if final.rwp > initial.rwp + 1e-9:
+        raise ValueError("Уточнение ухудшило Rwp. Проверьте границы и исходные параметры.")
+    report = StructureReport(_estimates(space, fit), initial.rwp, final.rwp, initial.calculated, calls)
+    return final, report
+
+
+def refinement_rows(report):
+    yield ("initial_Rwp", report.initial_rwp, "refined_Rwp", report.final_rwp,
+           "profile_evaluations", report.evaluations)
+    yield ("layer_top_down", "variable", "initial", "lower", "upper", "refined", "local_1sigma",
+           "max_abs_correlation", "correlated_layer", "correlated_variable", "status")
+    for e in report.estimates:
+        v = e.variable
+        yield ("substrate" if v.layer is None else v.layer + 1, v.field, e.initial, v.lower, v.upper, e.value,
+               e.stderr if e.stderr is not None else "", e.max_correlation if e.max_correlation is not None else "",
+               ("substrate" if e.partner.layer is None else e.partner.layer + 1) if e.partner else "",
+               e.partner.field if e.partner else "",
+               e.status)

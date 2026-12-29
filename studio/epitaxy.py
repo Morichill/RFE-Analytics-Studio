@@ -4,7 +4,7 @@ The optical fields include the entire stack. Only the crystalline Fourier
 component near the selected hkl is retained, with a continuous lattice phase.
 Distances in the integrals are nm. User-facing reciprocal coordinates are Å⁻¹.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -12,6 +12,7 @@ from scipy.signal import fftconvolve
 
 from .crystal import read_cif, structure_amplitudes
 from .diffraction_io import CU_KA, Doublet, Scan
+from .epitaxy_refinement import ParameterSpace, StructureReport, optimize_stack, refinement_rows
 from .file_io import csv_text
 from .gixrd_optics import Layer, Stack, _fields, _index_offsets, _mean_exp
 
@@ -60,6 +61,7 @@ class EpitaxialFit:
     fwhm: float
     eta: float
     ratio: float
+    refinement: StructureReport | None = None
 
     @property
     def difference(self):
@@ -117,19 +119,16 @@ def _slab_mean(a, b, d, top, bottom):
     return mean + np.divide(correction, delta, out=np.zeros_like(delta), where=delta != 0)
 
 
-def _layer_amplitude(inc, out, j, k0, gz, layer, lower):
-    """Integral of E_inc E_exit exp(−i Gz z) for all four field products."""
+def _slab_integrals(inc, out, j, k0, gz, layer, lower, interference):
+    """Depth integrals repeat within a period. The field amplitudes do not."""
     d = layer.thickness_nm
     vi = 1j * k0 * inc.normal[j, 0] * d
     vo = 1j * k0 * out.normal[j] * d
     phase = -1j * gz * d
-    result = np.zeros_like(vo)
-    for fi, ai, bi in ((inc.forward[j, 0], vi, 0), (inc.backward[j, 0], 0, vi)):
-        if fi == 0:
-            continue
-        for fo, ao, bo in ((out.forward[j], vo, 0), (out.backward[j], 0, vo)):
-            result += fi * fo * _slab_mean(ai + ao + phase, bi + bo, d, layer.roughness_nm, lower)
-    return d * result
+    branches = [(vi + vo, 0)]
+    if interference:
+        branches += [(vi, vo), (vo, vi), (0, vi + vo)]
+    return [d * _slab_mean(a + phase, b, d, layer.roughness_nm, lower) for a, b in branches]
 
 
 def coherent_wave(stack, phases, model, angles, wavelength, primary=None):
@@ -157,10 +156,20 @@ def coherent_wave(stack, phases, model, angles, wavelength, primary=None):
         part = slice(start, start + block)
         out = _fields(stack, beta[part], offsets, k0, model.repeats)
         lattice_phase = 0.
+        integrals = {}
         for j, layer in enumerate(layers):
-            gz, f = motif[j % len(motif)]
+            index = j % len(motif)
+            gz, f = motif[index]
             lower = layers[j + 1].roughness_nm if j + 1 < len(layers) else stack.substrate_roughness_nm
-            integral = _layer_amplitude(inc, out, j, k0, gz, layer, lower)
+            key = (index, lower)
+            if key not in integrals:
+                integrals[key] = _slab_integrals(inc, out, j, k0, gz, layer, lower, stack.interference)
+            terms = integrals[key]
+            fi, bi = inc.forward[j, 0], inc.backward[j, 0]
+            fo, bo = out.forward[j], out.backward[j]
+            integral = fi * fo * terms[0]
+            if stack.interference:
+                integral += fi * bo * terms[1] + bi * fo * terms[2] + bi * bo * terms[3]
             amplitude = f * np.exp(-1j * lattice_phase) * integral
             total[part] += amplitude
             independent[part] += abs(amplitude)**2
@@ -196,12 +205,13 @@ def _resolution_grid(x, stack, model, fwhm, eta, wavelength):
     return grid, kernel / kernel.sum()
 
 
-def simulate_profile(x, stack, phases, model, wavelength, *, fwhm, eta, zero=0, wavelength2=None, ratio=0.5):
+def simulate_profile(x, stack, phases, model, wavelength, *, fwhm, eta, zero=0, wavelength2=None, ratio=0.5,
+                     resolution=None):
     angles = np.asarray(x, dtype=float) - zero
     if (angles.ndim != 1 or len(angles) < 3 or not np.all(np.diff(angles) > 0)
             or not abs(zero) <= 1 or angles[0] <= stack.incidence_deg or angles[-1] > 180):
         raise ValueError("Проверьте диапазон 2θ и сдвиг для сверхрешётки.")
-    grid, kernel = _resolution_grid(angles, stack, model, fwhm, eta, wavelength)
+    grid, kernel = resolution if resolution is not None else _resolution_grid(angles, stack, model, fwhm, eta, wavelength)
     components = [(wavelength, 1.)]
     if wavelength2 is not None:
         source = Doublet(wavelength, wavelength2, ratio)
@@ -222,33 +232,53 @@ def simulate_profile(x, stack, phases, model, wavelength, *, fwhm, eta, zero=0, 
 
 
 def fit_epitaxy(scan, phases, geometry, model, wavelength, *, fwhm, eta, zero=0,
-                wavelength2=None, ratio=0.5, poisson=True, limits=None):
-    """Fit one non-negative intensity scale and a linear background, keeping the lattice fixed."""
+                wavelength2=None, ratio=0.5, poisson=True, limits=None, variables=(), progress=None, cancel=None):
+    """Project out the scale and linear background at each trial structure."""
     x, y = scan.angle, scan.intensity
     if limits is not None:
         select = (x >= limits[0]) & (x <= limits[1])
         x, y = x[select], y[select]
     if len(x) < 40 or np.ptp(y) <= 0 or y.max() <= 0:
         raise ValueError("Для уточнения нужен непостоянный скан минимум из 40 точек.")
-    waves = simulate_profile(x, geometry, phases, model, wavelength, fwhm=fwhm, eta=eta, zero=zero,
-                             wavelength2=wavelength2, ratio=ratio)
+    weight = 1 / np.sqrt(np.maximum(y, 1)) if poisson else np.ones_like(y)
+    resolution = None
+
+    def evaluate(stack):
+        waves = simulate_profile(x, stack, phases, model, wavelength, fwhm=fwhm, eta=eta, zero=zero,
+                                 wavelength2=wavelength2, ratio=ratio, resolution=resolution)
+        return _project_profile(x, y, weight, waves, stack, model, zero, fwhm, eta, ratio)
+
+    if not variables:
+        fit = evaluate(geometry)
+    else:
+        # A grid that changes length at a finite-difference step spoils the Jacobian.
+        space = ParameterSpace(geometry, variables, model.repeats)
+        resolution = _resolution_grid(x - zero, space.thickest, model, fwhm, eta, wavelength)
+        best, report = optimize_stack(space, evaluate, weight, progress, cancel)
+        fit = replace(best, refinement=report)
+    if fit.scale <= 0:
+        raise ValueError("Нет положительного вклада сверхрешётки. Проверьте период, hkl и положение пика.")
+    return fit
+
+
+def _project_profile(x, y, weight, waves, geometry, model, zero, fwhm, eta, ratio):
     signal = sum(w.coherent for w in waves)
     peak = signal.max()
     if not np.isfinite(peak) or peak < 1e-20:
         raise ValueError("Нет сигнала сверхрешётки. Проверьте угол, hkl, σ∥ и диапазон 2θ.")
     design = np.column_stack((signal / peak, np.ones_like(x), (x - x.mean()) / np.ptp(x)))
-    weight = 1 / np.sqrt(np.maximum(y, 1)) if poisson else np.ones_like(y)
     coeff, _, rank, _ = np.linalg.lstsq(design * weight[:, None], y * weight, rcond=1e-10)
     if rank < 3 or coeff[0] <= 0:
-        raise ValueError("Нет положительного вклада сверхрешётки. Проверьте период, hkl и положение пика.")
+        coeff[0] = 0
+        coeff[1:] = np.linalg.lstsq(design[:, 1:] * weight[:, None], y * weight, rcond=None)[0]
     calc = design @ coeff
     scale = coeff[0] / peak
     background = design[:, 1:] @ coeff[1:]
     independent = sum(w.independent for w in waves) * scale
     rwp = np.linalg.norm(weight * (calc - y)) / np.linalg.norm(weight * y)
-    emission = np.array([w.coherent * scale for w in waves]) if wavelength2 is not None else None
+    emission = np.array([w.coherent * scale for w in waves]) if len(waves) == 2 else None
     return EpitaxialFit(x, y, calc, background, independent, scale, rwp, geometry, model, waves,
-                        emission, zero, fwhm, eta, ratio if wavelength2 is not None else 0)
+                        emission, zero, fwhm, eta, ratio if emission is not None else 0)
 
 
 def satellite_positions(x, order):
@@ -279,6 +309,9 @@ def epitaxy_rows(result, phases, poisson):
         yield (j, csv_text(phases[layer.phase].label), layer.thickness_nm, layer.critical_deg,
                layer.mu_cm, layer.roughness_nm, layer.strain_pct)
     yield ()
+    if result.refinement:
+        yield from refinement_rows(result.refinement)
+        yield ()
     extra = {}
     for k, wave in enumerate(result.waves, 1):
         yield ("component", k, "wavelength_A", wave.wavelength, "reflectivity", wave.reflectivity)
@@ -289,6 +322,8 @@ def epitaxy_rows(result, phases, poisson):
         extra[f"order_{k}"] = wave.order
         extra[f"signal_{k}"] = result.scale * wave.coherent
     yield ()
+    if result.refinement:
+        extra["initial_calculated"] = result.refinement.initial_curve
     yield ("two_theta_deg", "observed", "calculated", "obs_minus_calc", "background",
            "coherent", "independent_layers", "cross_term", *extra)
     signal = result.calculated - result.background
