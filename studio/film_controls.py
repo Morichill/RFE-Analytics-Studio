@@ -22,6 +22,7 @@ class FilmControls(QWidget):
         self.dialog = dialog
         self.substrate = None
         self.stack = None
+        self.epitaxial = False
         layout = QVBoxLayout(self)
         geometry = QHBoxLayout()
         self.mode = QComboBox()
@@ -77,7 +78,7 @@ class FilmControls(QWidget):
 
     def refresh(self):
         enabled = self.mode.currentIndex() != 0
-        active = enabled and self.substrate is not None
+        active = enabled and not self.epitaxial and self.substrate is not None
         wave = self.mode.currentIndex() == 3
         self.incidence.setEnabled(self.mode.currentIndex() >= 2)
         self.incidence.setSingleStep(0.005 if wave else 0.1)
@@ -93,10 +94,14 @@ class FilmControls(QWidget):
             self.stack_note.setText(note)
         for widget in (self.thickness, self.mu, self.critical, self.open):
             widget.setEnabled(enabled)
+        if self.epitaxial:
+            self.open.setEnabled(False)
         self.remove.setEnabled(active)
         self.scale.setEnabled(active)
         self.width.setEnabled(active and not isinstance(self.substrate.data, Scan))
         name = self.substrate.label if active else tr("Без пиков подложки" if wave else "Без подложки")
+        if self.epitaxial:
+            name = tr("Подложка только в оптике")
         self.name.setText(self.name.fontMetrics().elidedText(name, Qt.TextElideMode.ElideMiddle, 225))
         self.name.setToolTip(name)
         self.changed.emit()
@@ -131,7 +136,8 @@ class FilmControls(QWidget):
                 self.dialog.status.setText(str(error))
                 return
         editor = StackEditor(self, layers, self.stack, self.incidence.value(),
-                             self.dialog.phases, self.dialog.wave.value())
+                             self.dialog.phases, self.dialog.wave.value(),
+                             self.dialog.epitaxy.repeats.value() if self.epitaxial else None)
         if editor.exec():
             self.set_stack(editor.stack)
         editor.deleteLater()
@@ -192,7 +198,7 @@ class FilmControls(QWidget):
         else:
             incidence = self.incidence.value() if self.mode.currentIndex() == 2 else None
             layer = FilmGeometry(self.thickness.value(), self.mu.value(), incidence, self.critical.value())
-        ref = self.substrate
+        ref = None if self.epitaxial else self.substrate
         if ref:
             ref = replace(ref, scale=self.scale.value() or None, fwhm=self.width.value() or None)
         return layer, ref

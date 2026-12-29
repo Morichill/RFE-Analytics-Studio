@@ -41,6 +41,10 @@ class EpitaxyTests(unittest.TestCase):
         grating = (np.sin(8 * np.pi * m[-1]) / np.sin(np.pi * m[-1]))**2
         self.assertAlmostEqual(wave.coherent[-1] / single.coherent[-1], grating, places=10)
 
+    def test_orders_at_turning_point_and_scan_end(self):
+        actual = list(satellite_positions(np.arange(4.), np.array([100., 102., 102., 100.])))
+        self.assertEqual(actual, [(100, 0), (101, 0.5), (102, 2), (101, 2.5), (100, 3)])
+
     def test_roughness_suppresses_satellites_and_preserves_central_order(self):
         x = self.external_angles([-1, 0, 1, 2])
         sigma = 0.6

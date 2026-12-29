@@ -7,6 +7,7 @@ from PySide6.QtWidgets import QHeaderView, QHBoxLayout, QSplitter, QVBoxLayout, 
 
 from .diffraction_dialog import CalculationDialog, action, field, fill, table
 from .diffraction_io import CU_KA, load_scan
+from .epitaxy_controls import EpitaxyControls
 from .file_io import atomic_csv
 from .film_controls import FilmControls
 from .localization import tr
@@ -58,6 +59,8 @@ class RietveldDialog(CalculationDialog):
         self.film = FilmControls(self)
         self.settings.addTab(profile, "Излучение и профиль")
         self.settings.addTab(self.film, "Плёнка и подложка")
+        self.epitaxy = EpitaxyControls(self)
+        self.settings.addTab(self.epitaxy, "Сверхрешётка")
         layout.addWidget(self.settings)
         source = QHBoxLayout()
         self.wave = field(source, "λ1, Å", 0.00001, 10, parent.wave.value(), 6)
@@ -108,8 +111,20 @@ class RietveldDialog(CalculationDialog):
         self.summary.horizontalHeader().setStretchLastSection(False)
         self.summary.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self.summary.horizontalHeaderItem(8).setToolTip(tr("Стандартная погрешность доли в процентных пунктах."))
-        layout.addWidget(self.summary, 1)
-        orientation = QHBoxLayout()
+        tables = QHBoxLayout()
+        tables.addWidget(self.summary, 1)
+        self.satellites = table(("λ, Å", "m", "2θ, °", "Q⊥, Å⁻¹"))
+        self.satellites.setMinimumHeight(108)
+        self.satellites.horizontalHeader().setStretchLastSection(False)
+        self.satellites.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.satellites.setAccessibleName(tr("Расчётные положения сателлитов"))
+        self.satellites.cellDoubleClicked.connect(self.zoom_satellite)
+        self.satellites.setToolTip(tr("Двойной щелчок увеличивает участок вокруг выбранного порядка."))
+        tables.addWidget(self.satellites, 1)
+        layout.addLayout(tables, 1)
+        self.orientation = QWidget()
+        orientation = QHBoxLayout(self.orientation)
+        orientation.setContentsMargins(0, 0, 0, 0)
         orientation.addWidget(label("Текстура выбранной фазы"))
         self.texture_mode = QComboBox()
         self.texture_mode.addItems(("Без текстуры", "Задать r", "Уточнять r"))
@@ -121,7 +136,7 @@ class RietveldDialog(CalculationDialog):
         self.texture_r.setToolTip("Начальное или фиксированное r. При r < 1 усилены нормали вдоль оси текстуры.")
         orientation.addStretch()
         orientation.addWidget(label("Марч–Доллаз · r = 1 без текстуры", "secondary"))
-        layout.addLayout(orientation)
+        layout.addWidget(self.orientation)
         self.metrics = label("")
         self.metrics.setWordWrap(True)
         layout.addWidget(self.metrics)
@@ -212,11 +227,14 @@ class RietveldDialog(CalculationDialog):
             self.film.phase_removed(index)
             self.invalidate()
 
-    def demo(self, film=False, gixrd=False, stack=False):
+    def demo(self, film=False, gixrd=False, stack=False, epitaxy=False):
         film = film or gixrd
 
         def work():
             from .rietveld import simulated_gixrd, simulated_mixture, simulated_stack
+            if epitaxy:
+                from .epitaxy import simulated_superlattice
+                return simulated_superlattice()
             if stack:
                 return simulated_stack()
             return simulated_gixrd() if gixrd else simulated_mixture(film=film)
@@ -225,23 +243,28 @@ class RietveldDialog(CalculationDialog):
             scan, self.phases = data[:2]
             self.textures = ([TextureInput(2, (1, 1, 1)), TextureInput(2)] if film
                              else [TextureInput() for _ in self.phases])
-            self.cells.setChecked(True)
+            self.cells.setChecked(not epitaxy)
             self.poisson.setChecked(True)
-            self.width.setValue(0.15)
+            self.width.setValue(0.045 if epitaxy else 0.15)
             self.zero.setValue(0)
-            self.eta.setValue(0.5)
+            self.eta.setValue(0.15 if epitaxy else 0.5)
             name = ("Симулятор · Плёнка · Si 62 % (111), r = 0,68 · 3C-SiC 38 % (001), r = 0,78 · Cu Kα"
                     if film else "Симулятор · Si 62 % / 3C-SiC 38 %")
             if gixrd:
                 name = "Симулятор GIXRD · Si 62 % / 3C-SiC 38 % · Cu Kα · масштаб подложки 1,25"
             if stack:
                 name = "Волновой GIXRD · Si 62 % / 3C-SiC 38 % · прослойка 4 нм · Cu Kα"
+            if epitaxy:
+                name = "Симулятор · Si / SiGe · 8 периодов по 9 нм · (113) · Cu Kα"
             self.set_scan(scan, name, scan.wavelength)
-            if film or stack:
+            if film or stack or epitaxy:
                 self.set_doublet(scan.doublet)
-            if stack:
+            if stack or epitaxy:
                 self.film.set_stack(data[2])
                 self.show_layers.setChecked(True)
+            if epitaxy:
+                self.epitaxy.set_model(data[3])
+                self.settings.setCurrentWidget(self.epitaxy)
             if gixrd:
                 layer, reference = data[2:]
                 self.film.thickness.setValue(layer.thickness_nm)
@@ -272,7 +295,7 @@ class RietveldDialog(CalculationDialog):
             self.invalidate()
 
     def phase_table(self):
-        result = self.refinement
+        result = None if self.film.epitaxial else self.refinement
         rows = []
         for i, phase in enumerate(self.phases):
             dilation = result.cell_scale[i] if result else 1
@@ -296,8 +319,16 @@ class RietveldDialog(CalculationDialog):
     def invalidate(self):
         self.refinement = None
         mode = self.film.mode.currentIndex()
+        coherent = self.film.epitaxial
+        self.cells.setVisible(not coherent)
+        self.orientation.setVisible(not coherent)
+        self.calculate.setText("Рассчитать" if coherent else "Уточнить")
+        self.satellites.setVisible(coherent)
+        self.satellites.setRowCount(0)
+        for col in range(3, self.summary.columnCount()):
+            self.summary.setColumnHidden(col, coherent)
         self.show_layers.setVisible(bool(mode and self.film.substrate) or mode == 3)
-        self.show_layers.setText("Вклад слоёв" if mode == 3 else "Плёнка и подложка")
+        self.show_layers.setText("Независимые слои" if coherent else "Вклад слоёв" if mode == 3 else "Плёнка и подложка")
         if mode == 3:
             self.geometry_note.setText(f"GIXRD · α {self.film.incidence.value():g}°")
         elif mode:
@@ -320,6 +351,8 @@ class RietveldDialog(CalculationDialog):
                             if mode else "Доли нормированы по выбранным кристаллическим фазам.")
         if mode == 3:
             self.status.setText("Проверьте порядок слоёв, αкр и μ для λ₁. Доли относятся к кристаллическим фазам плёнки.")
+        if coherent:
+            self.status.setText("Задайте один период с общей решёткой в плоскости (001). Подбираются масштаб и линейный фон.")
         if self.scan is not None:
             self.curve.plot(self.scan.angle, self.scan.intensity, pen="#56e0c3", name=tr("Измерение"))
             self.curve.enableAutoRange()
@@ -338,6 +371,13 @@ class RietveldDialog(CalculationDialog):
                       eta=self.eta.value(), poisson=self.poisson.isChecked(), cells=self.cells.isChecked(),
                       limits=(self.first.value(), self.last.value()))
         scan, phases, textures = self.scan, tuple(self.phases), tuple(self.textures)
+        if self.film.epitaxial:
+            from .epitaxy import fit_epitaxy
+            model = self.epitaxy.model()
+            params.pop("cells")
+            params.pop("substrate")
+            self.start("Расчёт сверхрешётки…", lambda: fit_epitaxy(scan, phases, model=model, **params), self.present)
+            return
 
         def work():
             from .rietveld import refine
@@ -354,14 +394,16 @@ class RietveldDialog(CalculationDialog):
                         symbolPen=None, symbolBrush="#56e0c3", name=tr("Измерение"))
         self.curve.plot(result.angle, result.calculated, pen=pg.mkPen("#ffb960", width=2), name=tr("Расчёт"))
         self.curve.plot(result.angle, result.background, pen="#c1a8ff", name=tr("Фон"))
-        if result.layer_curves is not None and self.show_layers.isChecked():
+        if self.film.epitaxial:
+            self.draw_satellites(result)
+        elif result.layer_curves is not None and self.show_layers.isChecked():
             active = [j for j, layer in enumerate(result.geometry.layers) if layer.phase != -1]
             for index, j in enumerate(active):
                 color = pg.intColor(index, hues=len(active), values=1, minHue=190, maxHue=357,
                                     sat=145, maxValue=250)
                 name = tr("Слой {0}").format(j + 1) if len(active) <= 6 else None
                 self.curve.plot(result.angle, result.layer_curves[j], pen=pg.mkPen(color, width=1.5), name=name)
-        if result.substrate_curve is not None and self.show_layers.isChecked():
+        if not self.film.epitaxial and result.substrate_curve is not None and self.show_layers.isChecked():
             if result.layer_curves is None:
                 self.curve.plot(result.angle, result.contributions.sum(axis=1), pen="#81caff", name=tr("Плёнка"))
             self.curve.plot(result.angle, result.substrate_curve, pen=pg.mkPen("#ff87ad", width=1.5),
@@ -370,6 +412,39 @@ class RietveldDialog(CalculationDialog):
             for values, name, color in zip(result.emission, ("Kα1", "Kα2"), ("#a5e478", "#f7e684")):
                 self.curve.plot(result.angle, values, pen=pg.mkPen(color, width=1.5), name=name)
 
+    def draw_satellites(self, result):
+        from .epitaxy import satellite_positions
+        if self.show_layers.isChecked():
+            self.curve.plot(result.angle, result.independent, pen="#c1df7d", name=tr("Независимые слои"))
+        if self.epitaxy.markers.isChecked():
+            markers = list(satellite_positions(result.angle, result.waves[0].order))
+            for m, angle in sorted(markers, key=lambda item: abs(item[0]))[:15]:
+                position = 0.83 if m < 0 else 0.27 if m == 0 else 0.65
+                self.curve.addLine(x=angle, pen=pg.mkPen("#708aa5", style=Qt.PenStyle.DashLine),
+                                   label=f"m={m}", labelOpts={"position": position, "color": "#a7bfd9"})
+
+    def zoom_satellite(self, row, column):
+        if self.refinement is not None:
+            center = float(self.satellites.item(row, 2).text())
+            half = max(self.refinement.fwhm * 6, 0.15)
+            self.curve.setXRange(center - half, center + half, padding=0)
+
+    def present_epitaxy(self, result):
+        import numpy as np
+        from .epitaxy import satellite_positions
+        rows = []
+        for wave in result.waves:
+            for m, angle in satellite_positions(result.angle, wave.order):
+                q = np.interp(angle, result.angle, wave.q_normal)
+                rows.append((f"{wave.wavelength:g}", m, f"{angle:.5f}", f"{q:.5f}"))
+        fill(self.satellites, sorted(rows, key=lambda row: (abs(row[1]), row[1])))
+        step = 2 * np.pi / (10 * result.period_nm)
+        self.metrics.setText(f"Λ {result.period_nm:g} " + tr("нм") +
+                             f"   ·   N {result.model.repeats}   ·   ΔQ⊥ {step:.5f} Å⁻¹"
+                             f"   ·   Rwp {result.rwp:.2%}   ·   R₁ {result.waves[0].reflectivity:.4%}")
+        self.metrics.setToolTip("Метки показывают расчётные порядки λ₁. Некоторые сателлиты могут быть погашены.")
+        self.status.setText("Когерентная модель (001). Подобраны масштаб и фон. Массовые доли не определяются.")
+
     def present(self, result):
         self.refinement = result
         self.phase_table()
@@ -377,6 +452,10 @@ class RietveldDialog(CalculationDialog):
         self.residual.plot(result.angle, result.difference, pen="#89baff")
         self.residual.addLine(y=0, pen="#c3ccd5")
         self.curve.setXRange(result.angle[0], result.angle[-1], padding=0)
+        if self.film.epitaxial:
+            self.present_epitaxy(result)
+            self.export.setEnabled(True)
+            return
         metrics = (f"Rp {result.rp:.2%}   ·   Rwp {result.rwp:.2%}   ·   "
                    f"√(ΣwΔ²/ν) {result.gof:.3g}   ·   FWHM {result.fwhm:.4f}°   ·   "
                    f"η {result.eta:.3f}   ·   Δ2θ {result.zero:+.4f}°")
@@ -398,11 +477,16 @@ class RietveldDialog(CalculationDialog):
 
     def save(self):
         from .rietveld import refinement_rows
-        path, _ = QFileDialog.getSaveFileName(self, "Экспорт CSV", "rietveld.csv", "CSV (*.csv)")
+        name = "superlattice.csv" if self.film.epitaxial else "rietveld.csv"
+        path, _ = QFileDialog.getSaveFileName(self, "Экспорт CSV", name, "CSV (*.csv)")
         if path:
             try:
-                atomic_csv(Path(path), refinement_rows(self.refinement, self.phases, self.wave.value(),
-                                                       self.poisson.isChecked()))
+                if self.film.epitaxial:
+                    from .epitaxy import epitaxy_rows
+                    rows = epitaxy_rows(self.refinement, self.phases, self.poisson.isChecked())
+                else:
+                    rows = refinement_rows(self.refinement, self.phases, self.wave.value(), self.poisson.isChecked())
+                atomic_csv(Path(path), rows)
                 self.status.setText(tr("Сохранено · {0}").format(path))
             except OSError as error:
                 self.status.setText(str(error))

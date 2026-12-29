@@ -253,10 +253,16 @@ def fit_epitaxy(scan, phases, geometry, model, wavelength, *, fwhm, eta, zero=0,
 
 def satellite_positions(x, order):
     """Direct-branch predictions. A finite layer form factor can extinguish an order."""
-    for m in range(max(-100, int(np.ceil(order.min()))), min(100, int(np.floor(order.max()))) + 1):
-        for j in np.flatnonzero(((order[:-1] <= m) & (order[1:] > m))
-                                | ((order[:-1] >= m) & (order[1:] < m))):
-            yield m, x[j] + (x[j + 1] - x[j]) * (m - order[j]) / (order[j + 1] - order[j])
+    # The normal wavevector can turn over at a 90° exit. Walk crossings in detector order.
+    left, right = order[:-1], order[1:]
+    rising = right > left
+    first = np.where(rising, np.ceil(left), np.floor(left)).astype(int)
+    stop = np.where(rising, np.ceil(right), np.floor(right)).astype(int)
+    for j in np.flatnonzero(first != stop):
+        for m in range(first[j], stop[j], 1 if rising[j] else -1):
+            yield m, x[j] + (x[j + 1] - x[j]) * (m - left[j]) / (right[j] - left[j])
+    if order[-1] == round(order[-1]):
+        yield round(order[-1]), x[-1]
 
 
 def epitaxy_rows(result, phases, poisson):
