@@ -7,8 +7,8 @@ import numpy as np
 
 from studio.crystal import read_cif
 from studio.diffraction_io import CU_KA, Scan
-from studio.epitaxy import (Superlattice, coherent_wave, epitaxy_rows, fit_epitaxy, satellite_positions,
-                            simulate_profile, simulated_superlattice)
+from studio.epitaxy import (ScanInput, Superlattice, coherent_wave, epitaxy_rows, fit_epitaxy,
+                            fit_epitaxy_series, satellite_positions, simulate_profile, simulated_superlattice)
 from studio.gixrd_optics import Layer, Stack
 from studio.epitaxy_refinement import LayerVariable, ParameterSpace, suggested_variables, update_stack
 
@@ -208,3 +208,53 @@ class StructureRefinementTests(unittest.TestCase):
             with self.subTest(variables=variables), self.assertRaises(ValueError):
                 ParameterSpace(self.truth, variables, self.model.repeats)
         ParameterSpace(self.truth, (replace(self.variables[1], upper=2.1),), 1)
+
+    def test_multi_incidence_improves_noisy_estimates_on_native_grids(self):
+        primary, *_ = simulated_superlattice()
+        second, *_ = simulated_superlattice(43, incidence_deg=0.24)
+        third, *_ = simulated_superlattice(44, incidence_deg=0.38)
+        scans = tuple(ScanInput(name, Scan(s.angle[::step], s.intensity[::step], WAVE), s.incidence_deg)
+                      for name, s, step in (("primary", primary, 1), ("near", second, 3), ("above", third, 2)))
+        start = update_stack(self.truth, self.variables, [5.16, 0.33, -0.12, 3.89, 0.44, 1.90, 0.13])
+        single = fit_epitaxy(scans[0].scan, self.phases, start, self.model, **self.kwargs, variables=self.variables)
+        result = fit_epitaxy_series(scans, self.phases, start, self.model, **self.kwargs, variables=self.variables)
+        self.assertEqual(len(result.scans), 3)
+        report = result.refinement
+        self.assertLess(report.final_rwp, .035)
+        self.assertGreater(report.initial_rwp, .2)
+        self.assertAlmostEqual(result.period_nm, 9, delta=.005)
+        np.testing.assert_allclose([e.value for e in report.estimates],
+                                   [5, .25, 0, 4, .35, 1.8, .2], atol=.05)
+        self.assertLess(report.estimates[-1].stderr, single.refinement.estimates[-1].stderr * .4)
+        self.assertLess(report.estimates[0].stderr, single.refinement.estimates[0].stderr * .4)
+        numerator = denominator = 0.
+        for scan, detail in zip(scans, result.scans):
+            fit = detail.fit
+            np.testing.assert_array_equal(fit.angle, scan.scan.angle)
+            self.assertEqual(fit.geometry.layers, result.geometry.layers)
+            self.assertEqual(fit.geometry.incidence_deg, scan.incidence_deg)
+            weight = 1 / np.maximum(fit.observed, 1)
+            numerator += np.sum(fit.difference**2 * weight)
+            denominator += np.sum(fit.observed**2 * weight)
+        self.assertAlmostEqual(report.final_rwp, np.sqrt(numerator / denominator))
+        self.assertGreater(result.scans[1].fit.scale / result.scans[0].fit.scale, 2)
+        rows = list(epitaxy_rows(result, self.phases, True))
+        self.assertIn(("scan_count", 3), rows)
+        self.assertIn(("scan", "near", "incidence_deg", .24), rows)
+        self.assertEqual(sum("initial_calculated" in row for row in rows), 3)
+
+    def test_invalid_multi_scan_reports_affected_file(self):
+        base = ScanInput("base", self.clean, 2.5)
+        duplicate_angle = replace(base, name="same")
+        with self.assertRaisesRegex(ValueError, "разные углы|different incidence"):
+            fit_epitaxy_series((base, duplicate_angle), self.phases, self.truth, self.model, **self.kwargs)
+        malformed = (
+            replace(base, name="missing-angle.xy", incidence_deg=0),
+            replace(base, name="different-source.xy", incidence_deg=0.24,
+                    scan=replace(self.clean, wavelength=1.2)),
+            replace(base, name="too-few-points.xy", incidence_deg=0.24,
+                    scan=Scan(self.clean.angle[:39], self.clean.intensity[:39], WAVE)),
+        )
+        for scan in malformed:
+            with self.subTest(scan=scan.name), self.assertRaisesRegex(ValueError, scan.name):
+                fit_epitaxy_series((base, scan), self.phases, self.truth, self.model, **self.kwargs)

@@ -15,6 +15,7 @@ from .diffraction_io import CU_KA, Doublet, Scan
 from .epitaxy_refinement import ParameterSpace, StructureReport, optimize_stack, refinement_rows
 from .file_io import csv_text
 from .gixrd_optics import Layer, Stack, _fields, _index_offsets, _mean_exp
+from .localization import tr
 
 
 @dataclass(frozen=True)
@@ -62,6 +63,7 @@ class EpitaxialFit:
     eta: float
     ratio: float
     refinement: StructureReport | None = None
+    scans: tuple["ScanComparison", ...] = ()
 
     @property
     def difference(self):
@@ -70,6 +72,39 @@ class EpitaxialFit:
     @property
     def period_nm(self):
         return sum(layer.thickness_nm for layer in self.geometry.layers)
+
+
+@dataclass(frozen=True)
+class ScanInput:
+    name: str
+    scan: Scan
+    incidence_deg: float
+
+
+@dataclass(frozen=True)
+class ScanComparison:
+    name: str
+    fit: EpitaxialFit
+    initial_curve: np.ndarray
+    initial_rwp: float
+
+
+@dataclass(frozen=True)
+class _SeriesEvaluation:
+    fits: tuple[EpitaxialFit, ...]
+    rwp: float
+
+    @property
+    def calculated(self):
+        return np.concatenate([fit.calculated for fit in self.fits])
+
+    @property
+    def difference(self):
+        return np.concatenate([fit.difference for fit in self.fits])
+
+    @property
+    def has_signal(self):
+        return any(fit.scale > 0 for fit in self.fits)
 
 
 def _motif(stack, phases, hkl):
@@ -205,12 +240,17 @@ def _resolution_grid(x, stack, model, fwhm, eta, wavelength):
     return grid, kernel / kernel.sum()
 
 
-def simulate_profile(x, stack, phases, model, wavelength, *, fwhm, eta, zero=0, wavelength2=None, ratio=0.5,
-                     resolution=None):
+def _corrected_angles(x, stack, zero):
     angles = np.asarray(x, dtype=float) - zero
     if (angles.ndim != 1 or len(angles) < 3 or not np.all(np.diff(angles) > 0)
             or not abs(zero) <= 1 or angles[0] <= stack.incidence_deg or angles[-1] > 180):
         raise ValueError("Проверьте диапазон 2θ и сдвиг для сверхрешётки.")
+    return angles
+
+
+def simulate_profile(x, stack, phases, model, wavelength, *, fwhm, eta, zero=0, wavelength2=None, ratio=0.5,
+                     resolution=None):
+    angles = _corrected_angles(x, stack, zero)
     grid, kernel = resolution if resolution is not None else _resolution_grid(angles, stack, model, fwhm, eta, wavelength)
     components = [(wavelength, 1.)]
     if wavelength2 is not None:
@@ -233,32 +273,87 @@ def simulate_profile(x, stack, phases, model, wavelength, *, fwhm, eta, zero=0, 
 
 def fit_epitaxy(scan, phases, geometry, model, wavelength, *, fwhm, eta, zero=0,
                 wavelength2=None, ratio=0.5, poisson=True, limits=None, variables=(), progress=None, cancel=None):
-    """Project out the scale and linear background at each trial structure."""
-    x, y = scan.angle, scan.intensity
-    if limits is not None:
-        select = (x >= limits[0]) & (x <= limits[1])
-        x, y = x[select], y[select]
-    if len(x) < 40 or np.ptp(y) <= 0 or y.max() <= 0:
-        raise ValueError("Для уточнения нужен непостоянный скан минимум из 40 точек.")
-    weight = 1 / np.sqrt(np.maximum(y, 1)) if poisson else np.ones_like(y)
-    resolution = None
+    return fit_epitaxy_series((ScanInput("", scan, geometry.incidence_deg),), phases, geometry, model, wavelength,
+                              fwhm=fwhm, eta=eta, zero=zero, wavelength2=wavelength2, ratio=ratio, poisson=poisson,
+                              limits=limits, variables=variables, progress=progress, cancel=cancel)
+
+
+def fit_epitaxy_series(scans, phases, geometry, model, wavelength, *, fwhm, eta, zero=0,
+                       wavelength2=None, ratio=0.5, poisson=True, limits=None, variables=(), progress=None,
+                       cancel=None):
+    """Fit one structure with an independent nonnegative scale and affine background per scan."""
+    scans = tuple(scans)
+    if not scans:
+        raise ValueError("Добавьте хотя бы один GIXRD-скан.")
+    joint = len(scans) > 1
+    for entry in scans:
+        if not 0 < entry.incidence_deg < 90:
+            raise _scan_error(entry, ValueError("Проверьте угол падения в градусах."))
+    angles_deg = [s.incidence_deg for s in scans]
+    if joint and np.isclose(max(angles_deg), min(angles_deg), rtol=0, atol=0.00005):
+        raise ValueError("Для совместного уточнения нужны разные углы падения.")
+    space = ParameterSpace(geometry, variables, model.repeats) if variables else None
+    envelope = space.thickest if space else geometry
+    prepared = []
+    for entry in scans:
+        try:
+            if joint and entry.scan.wavelength is not None and not np.isclose(entry.scan.wavelength, wavelength,
+                                                                               rtol=0.001, atol=0):
+                raise ValueError("Длина волны скана отличается от заданной λ₁.")
+            stack = replace(envelope, incidence_deg=entry.incidence_deg)
+            x, y = entry.scan.angle, entry.scan.intensity
+            if limits is not None:
+                select = (x >= limits[0]) & (x <= limits[1])
+                x, y = x[select], y[select]
+            if len(x) < 40 or np.ptp(y) <= 0 or y.max() <= 0:
+                raise ValueError("Для уточнения нужен непостоянный скан минимум из 40 точек.")
+            angles = _corrected_angles(x, stack, zero)
+            # Use the same resolution grid at every step of the numerical Jacobian.
+            grid = _resolution_grid(angles, stack, model, fwhm, eta, wavelength)
+        except ValueError as exc:
+            raise _scan_error(entry, exc) from exc
+        weight = 1 / np.sqrt(np.maximum(y, 1)) if poisson else np.ones_like(y)
+        prepared.append((entry, x, y, weight, grid))
+
+    weights = np.concatenate([item[3] for item in prepared])
+    norm = np.linalg.norm(np.concatenate([y * weight for _, _, y, weight, _ in prepared]))
 
     def evaluate(stack):
-        waves = simulate_profile(x, stack, phases, model, wavelength, fwhm=fwhm, eta=eta, zero=zero,
-                                 wavelength2=wavelength2, ratio=ratio, resolution=resolution)
-        return _project_profile(x, y, weight, waves, stack, model, zero, fwhm, eta, ratio)
+        fits = []
+        for entry, x, y, weight, grid in prepared:
+            if cancel is not None and cancel.is_set():
+                raise ValueError("Уточнение остановлено. Исходная структура сохранена.")
+            optical = replace(stack, incidence_deg=entry.incidence_deg)
+            try:
+                waves = simulate_profile(x, optical, phases, model, wavelength, fwhm=fwhm, eta=eta, zero=zero,
+                                         wavelength2=wavelength2, ratio=ratio, resolution=grid)
+                fits.append(_project_profile(x, y, weight, waves, optical, model, zero, fwhm, eta, ratio))
+            except ValueError as exc:
+                raise _scan_error(entry, exc) from exc
+        combined = np.linalg.norm(np.concatenate([fit.difference for fit in fits]) * weights) / norm
+        return _SeriesEvaluation(tuple(fits), float(combined))
 
-    if not variables:
-        fit = evaluate(geometry)
+    if space:
+        final, initial, report = optimize_stack(space, evaluate, weights, progress, cancel, 3 * len(scans))
     else:
-        # A grid that changes length at a finite-difference step spoils the Jacobian.
-        space = ParameterSpace(geometry, variables, model.repeats)
-        resolution = _resolution_grid(x - zero, space.thickest, model, fwhm, eta, wavelength)
-        best, report = optimize_stack(space, evaluate, weight, progress, cancel)
-        fit = replace(best, refinement=report)
-    if fit.scale <= 0:
-        raise ValueError("Нет положительного вклада сверхрешётки. Проверьте период, hkl и положение пика.")
-    return fit
+        final = initial = evaluate(geometry)
+        report = None
+    for entry, fit in zip(scans, final.fits, strict=True):
+        if fit.scale <= 0:
+            error = ValueError("Нет положительного вклада сверхрешётки. Проверьте период, hkl и положение пика.")
+            raise _scan_error(entry, error)
+    primary = final.fits[0]
+    if not joint:
+        return replace(primary, refinement=report)
+    details = tuple(ScanComparison(entry.name, fit, start.calculated, start.rwp)
+                    for entry, fit, start in zip(scans, final.fits, initial.fits, strict=True))
+    return replace(primary, refinement=report, scans=details)
+
+
+def _scan_error(entry, error):
+    if entry.name:
+        return ValueError(f"{entry.name} · α {entry.incidence_deg:g}° · {tr(str(error))}")
+    return ValueError(str(error))
 
 
 def _project_profile(x, y, weight, waves, geometry, model, zero, fwhm, eta, ratio):
@@ -312,6 +407,23 @@ def epitaxy_rows(result, phases, poisson):
     if result.refinement:
         yield from refinement_rows(result.refinement)
         yield ()
+    if result.scans:
+        yield ("scan_count", len(result.scans))
+        yield ("scan", "incidence_deg", "points", "initial_Rwp", "refined_Rwp", "scale",
+               "background_first", "background_last")
+        for entry in result.scans:
+            fit = entry.fit
+            yield (csv_text(entry.name), fit.geometry.incidence_deg, len(fit.angle), entry.initial_rwp,
+                   fit.rwp, fit.scale, fit.background[0], fit.background[-1])
+        for entry in result.scans:
+            yield ()
+            yield ("scan", csv_text(entry.name), "incidence_deg", entry.fit.geometry.incidence_deg)
+            yield from _profile_rows(entry.fit, entry.initial_curve)
+        return
+    yield from _profile_rows(result, result.refinement.initial_curve if result.refinement else None)
+
+
+def _profile_rows(result, initial_curve):
     extra = {}
     for k, wave in enumerate(result.waves, 1):
         yield ("component", k, "wavelength_A", wave.wavelength, "reflectivity", wave.reflectivity)
@@ -322,8 +434,8 @@ def epitaxy_rows(result, phases, poisson):
         extra[f"order_{k}"] = wave.order
         extra[f"signal_{k}"] = result.scale * wave.coherent
     yield ()
-    if result.refinement:
-        extra["initial_calculated"] = result.refinement.initial_curve
+    if initial_curve is not None:
+        extra["initial_calculated"] = initial_curve
     yield ("two_theta_deg", "observed", "calculated", "obs_minus_calc", "background",
            "coherent", "independent_layers", "cross_term", *extra)
     signal = result.calculated - result.background
@@ -331,9 +443,9 @@ def epitaxy_rows(result, phases, poisson):
                    signal, result.independent, signal - result.independent, *extra.values())
 
 
-def simulated_superlattice(seed=42):
+def simulated_superlattice(seed=42, *, incidence_deg=2.5):
     phases = read_cif(Path(__file__).resolve().parents[1] / "examples/diffraction/Si-SiGe.cif")
-    stack = Stack(2.5, (Layer(5, 0.22, 150, 0, 0.25), Layer(4, 0.265, 300, 1, 0.35, 1.8)),
+    stack = Stack(incidence_deg, (Layer(5, 0.22, 150, 0, 0.25), Layer(4, 0.265, 300, 1, 0.35, 1.8)),
                   0.22, 150, substrate_roughness_nm=0.2)
     model = Superlattice()
     x = np.linspace(51, 60, 1801)

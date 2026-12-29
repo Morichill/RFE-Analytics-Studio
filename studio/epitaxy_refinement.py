@@ -125,8 +125,8 @@ class ParameterSpace:
         return update_stack(self.stack, self.variables, self.decode(unit))
 
 
-def _estimates(space, fit):
-    """Local covariance from the projected residual Jacobian, with 3 linear nuisance terms."""
+def _estimates(space, fit, linear_count):
+    """Local covariance with scale and two background terms per scan."""
     values = space.decode(fit.x)
     edge = (fit.active_mask != 0) | (fit.x <= 1e-5) | (fit.x >= 1 - 1e-5)
     norms = np.linalg.norm(fit.jac, axis=0)
@@ -139,7 +139,7 @@ def _estimates(space, fit):
             normalized = factors / std[:, None]
             correlations = np.abs(normalized @ normalized.T)
             np.fill_diagonal(correlations, 0)
-            dof = fit.fun.size - len(values) - 3
+            dof = fit.fun.size - len(values) - linear_count
             slope = space.span.copy()
             slope[space.rough] /= 2 * values[space.rough]
             errors = std * slope * np.sqrt(2 * fit.cost / dof)
@@ -167,9 +167,9 @@ def _estimates(space, fit):
     return tuple(estimates)
 
 
-def optimize_stack(space, evaluate, weight, progress, cancel):
+def optimize_stack(space, evaluate, weight, progress, cancel, linear_count=3):
     """Search common strain/period offsets, then minimize projected residuals with bounds."""
-    if len(weight) <= len(space.variables) + 3:
+    if len(weight) <= len(space.variables) + linear_count:
         raise ValueError("Для выбранных параметров недостаточно точек. Расширьте диапазон 2θ.")
     calls = 0
     best_rwp = np.inf
@@ -202,7 +202,7 @@ def optimize_stack(space, evaluate, weight, progress, cancel):
             previous = best_rwp
             if trial(candidate).rwp < previous:
                 seed = candidate
-    if initial.scale <= 0 and best_rwp >= initial.rwp:
+    if not initial.has_signal and best_rwp >= initial.rwp:
         raise ValueError("Нет положительного вклада сверхрешётки. Проверьте период, hkl и положение пика.")
 
     # Centre the box so a smooth interface at σ=0 does not start with a vanishing trust radius.
@@ -213,8 +213,8 @@ def optimize_stack(space, evaluate, weight, progress, cancel):
     final = trial(fit.x)
     if final.rwp > initial.rwp + 1e-9:
         raise ValueError("Уточнение ухудшило Rwp. Проверьте границы и исходные параметры.")
-    report = StructureReport(_estimates(space, fit), initial.rwp, final.rwp, initial.calculated, calls)
-    return final, report
+    report = StructureReport(_estimates(space, fit, linear_count), initial.rwp, final.rwp, initial.calculated, calls)
+    return final, initial, report
 
 
 def refinement_rows(report):
