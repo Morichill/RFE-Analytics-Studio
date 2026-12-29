@@ -33,6 +33,7 @@ class RietveldDialog(CalculationDialog):
         self.resize(1140, 840)
         self.scan = self.refinement = None
         self.extra_gixrd_scans = ()
+        self.xrr_scans = ()
         self.phases = []
         self.textures = []
         root = QVBoxLayout(self)
@@ -174,6 +175,7 @@ class RietveldDialog(CalculationDialog):
     def set_scan(self, scan, name, wavelength):
         self.epitaxy.example = False
         self.extra_gixrd_scans = ()
+        self.xrr_scans = ()
         self.scan = scan
         self.caption.setText(name)
         self.film.reset(scan.incidence_deg)
@@ -388,6 +390,7 @@ class RietveldDialog(CalculationDialog):
         editor = StructureFitDialog(self, params)
         if editor.exec() and editor.fit is not None:
             self.extra_gixrd_scans = tuple(editor.scans[1:])
+            self.xrr_scans = tuple(editor.xrr)
             self.film.set_stack(editor.fit.geometry)
             self.present(editor.fit)
         editor.deleteLater()
@@ -473,7 +476,10 @@ class RietveldDialog(CalculationDialog):
             self.status.setText(tr("Уточнено параметров {0} · Rwp {1} → {2}.").format(
                 len(report.estimates), f"{report.initial_rwp:.3%}", f"{report.final_rwp:.3%}") + " " +
                 tr("Проверьте предупреждения в «Уточнить слои…»." if report.warning else "Результат применён."))
-        if result.scans:
+        if result.xrr:
+            self.metrics.setText(tr("Основной скан · {0}").format(self.metrics.text()))
+            self.status.setText(f"GIXRD {len(result.scans)} + XRR {len(result.xrr)} · {self.status.text()}")
+        elif result.scans:
             self.metrics.setText(tr("Основной скан · {0}").format(self.metrics.text()))
             self.status.setText(tr("Совместное уточнение по {0} сканам · {1}").format(
                 len(result.scans), self.status.text()))

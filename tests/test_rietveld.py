@@ -477,6 +477,86 @@ C 0.1 0.2 0.3 0.5 0.01
         dialog.set_scan(dialog.scan, "replacement", dialog.wave.value())
         self.assertEqual(dialog.extra_gixrd_scans, ())
 
+    def test_joint_xrr_import_fit_export_and_reopen(self):
+        from studio.epitaxy import simulated_xrr
+        from studio.structure_fit_dialog import StructureFitDialog
+        dialog, root, wait = self.simulator_dialog("en")
+        dialog.epitaxy.demo.click()
+        wait()
+        data = simulated_xrr()
+        alpha = data.coordinates(CU_KA.alpha1)
+        qz = 4 * np.pi * np.sin(np.deg2rad(alpha)) / CU_KA.alpha1
+        path = root / "reflectivity.xrr"
+        np.savetxt(path, np.column_stack((qz, data.scan.intensity, data.sigma())))
+        stack = dialog.film.stack
+
+        def finish(editor):
+            until = monotonic() + 120
+            while editor.timer.isActive() and monotonic() < until:
+                QApplication.processEvents()
+                sleep(0.01)
+            self.assertFalse(editor.timer.isActive(), editor.status.text())
+
+        def apply(editor):
+            with patch("studio.structure_fit_dialog.QFileDialog.getOpenFileNames", return_value=([str(path)], "")):
+                editor.open_scans(xrr=True)
+            finish(editor)
+            self.assertEqual(editor.scan_picker.count(), 2)
+            self.assertIn("1σ from file", editor.scan_metrics.text())
+            self.assertFalse(editor.xrr_normalized.isEnabled())
+            self.assertTrue(editor.curve.getAxis("left").logMode)
+            editor.xrr_axis.setCurrentIndex(2)
+            editor.xrr_resolution.setValue(.012)
+            editor.xrr_footprint.setValue(.15)
+            editor.select(False)
+            _, enabled, start, *_ = editor.inputs[0]
+            enabled.setChecked(True)
+            start.setValue(4.93)
+            editor.run_button.click()
+            finish(editor)
+            self.assertTrue(editor.apply.isEnabled(), editor.status.text())
+            self.assertIs(dialog.film.stack, stack)
+            self.assertIn("GIXRD 1 + XRR 1", editor.summary.text())
+            self.assertIn("points 601", editor.scan_metrics.text())
+            self.assertEqual(len(editor.curve.listDataItems()), 3)
+            self.assertLess(editor.fit.xrr[0].fit.rwp, .007)
+            editor.scan_picker.setCurrentIndex(0)
+            self.assertFalse(editor.curve.getAxis("left").logMode)
+            editor.apply.click()
+            return editor.result()
+
+        with patch.object(StructureFitDialog, "exec", apply):
+            dialog.refine_structure()
+        result = dialog.refinement
+        self.assertIn("GIXRD 1 + XRR 1", dialog.status.text())
+        self.assertAlmostEqual(result.geometry.layers[0].thickness_nm, 5, delta=.01)
+        self.assertEqual(dialog.xrr_scans[0].axis, "qz")
+        target = root / "joint_xrr.csv"
+        with patch("studio.rietveld_dialog.QFileDialog.getSaveFileName", return_value=(str(target), "")):
+            dialog.export.click()
+        with target.open(encoding="utf-8-sig", newline="") as stream:
+            rows = list(csv.reader(stream, delimiter=";"))
+        self.assertIn(["xrr_count", "1"], rows)
+        self.assertIn(["XRR", "reflectivity.xrr"], rows)
+        self.assertEqual(rows[-602][0:2], ["alpha_deg", "qz_A-1"])
+        self.assertEqual(rows[-602][-1], "instrument_reflectivity")
+
+        def discard(editor):
+            editor.scan_picker.setCurrentIndex(1)
+            self.assertTrue(editor.fit.xrr)
+            self.assertEqual(editor.xrr_axis.currentIndex(), 2)
+            editor.remove_scan.click()
+            self.assertEqual(editor.scan_picker.count(), 1)
+            editor.reject()
+            return editor.result()
+
+        with patch.object(StructureFitDialog, "exec", discard):
+            dialog.refine_structure()
+        self.assertIs(dialog.refinement, result)
+        self.assertEqual(len(dialog.xrr_scans), 1)
+        dialog.set_scan(dialog.scan, "replacement", dialog.wave.value())
+        self.assertEqual(dialog.xrr_scans, ())
+
     def test_epitaxial_demo_controls_positions_export_and_mode_switch(self):
         from studio.stack_editor import StackEditor
         dialog, root, wait = self.simulator_dialog("en")

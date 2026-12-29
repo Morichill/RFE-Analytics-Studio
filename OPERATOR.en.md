@@ -103,6 +103,14 @@ Open one scan of the sample and set its incidence under **Period layers…**. In
 
 Wavelengths, zero shift, FWHM, η and the 2θ window are shared. Each scan keeps its original points inside the window. Thickness, roughness and normal strain are shared across scans. Each scan has its own scale and linear background. Overall Rwp uses all points with the selected weights. Select a scan to see its curves, scale and Rwp. After applying the result, the CSV includes a scan summary and individual profiles. In the noisy tutorial data, adding two angles reduced the local 1σ for substrate roughness from 0.149 to 0.020 nm.
 
+#### Joint GIXRD and XRR refinement
+
+Open **Superlattice → Refine layers… → Add XRR…**. For the Si/SiGe tutorial, choose **Simulated XRR**. Select the first-column coordinate: 2θ, α or Qz in Å⁻¹. Plain text accepts intensity in the second column and optional positive intensity 1σ in the third. For data without uncertainties, counts use Poisson weights. For reflectivity as a fraction, select **Normalized R** to use an estimated error with 3% relative and 10⁻⁶ absolute terms.
+
+Enable multiple reflections in the period settings. Enter the calibrated **FWHM α** for Gaussian broadening and **Full footprint α** for the fraction of the beam intercepted by the sample. Zero disables the corresponding correction. Monochromatic XRR uses its header wavelength or the GIXRD λ₁. Optical constants remain fixed. Reflectivity uses [Parratt recursion with Névot–Croce roughness](https://journals.iucr.org/s/issues/2006/01/00/fh5363/).
+
+Refine thicknesses, interface roughness and normal strain in the common period. Each XRR scan has its own positive scale and nonnegative constant background. The objective combines weighted residuals from both methods. Measurements with smaller errors carry more weight. Select any XRR scan to see its logarithmic profile and Rwp. After applying the result, export the two kinds of profiles, XRR uncertainties and Qz coordinates to CSV.
+
 #### Mass fraction uncertainties
 
 **1σ, pp** is a local standard uncertainty in percentage points. Studio scales the weighted least-squares covariance by the weighted residual sum of squares divided by degrees of freedom. Propagation through the normalized fractions includes the volume change and correlations between phase scales, background, shift, shape, refined cells and texture. Fixed parameters are treated as exact. For two phases the absolute uncertainties are equal because their fractions sum to one. A dash and explanation indicate a single phase, a bound, a zero scale or ill-conditioned covariance. CSV includes the source settings, texture planes, r and its refinement flag, `wt_sigma_pp`, and the two background-free emission curves when enabled. [IUCr uncertainty propagation recommendations](https://www.iucr.org/resources/commissions/crystallographic-nomenclature/statdes/recomm.html).

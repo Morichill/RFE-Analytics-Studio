@@ -11,11 +11,12 @@ from PySide6.QtWidgets import QAbstractSpinBox, QHBoxLayout, QHeaderView, QTable
 
 from .diffraction_dialog import CalculationDialog, action, field, table
 from .diffraction_io import load_scan
-from .epitaxy import ScanInput, fit_epitaxy_series, simulated_superlattice
+from .epitaxy import ScanInput, fit_epitaxy_series, simulated_superlattice, simulated_xrr
 from .epitaxy_refinement import ParameterSpace, suggested_variables, update_stack
 from .localization import tr
 from .localized_widgets import PlotWidget, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog
 from .widgets import label
+from .xrr import AXES, load_xrr
 
 
 _NAMES = {"thickness_nm": "t, нм", "roughness_nm": "σ, нм", "strain_pct": "ε⊥, %"}
@@ -51,6 +52,7 @@ class StructureFitDialog(CalculationDialog):
         self.model, self.geometry = params["model"], params["geometry"]
         self.scans = [ScanInput(parent.caption.text(), parent.scan, self.geometry.incidence_deg),
                       *parent.extra_gixrd_scans]
+        self.xrr = list(parent.xrr_scans)
         self.params = params
         self.stop_event = Event()
         self.progress = None
@@ -66,9 +68,9 @@ class StructureFitDialog(CalculationDialog):
         layout = QVBoxLayout(self.panel)
         layout.setContentsMargins(0, 0, 0, 0)
         scans = QHBoxLayout()
-        scans.addWidget(label("Сканы GIXRD"))
+        scans.addWidget(label("Сканы"))
         self.scan_picker = QComboBox()
-        self.scan_picker.setAccessibleName("Сканы GIXRD")
+        self.scan_picker.setAccessibleName("Сканы GIXRD и XRR")
         self.scan_picker.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.scan_picker.setMinimumContentsLength(18)
         scans.addWidget(self.scan_picker, 1)
@@ -76,16 +78,36 @@ class StructureFitDialog(CalculationDialog):
         self.incidence.setSpecialValueText(tr("Задайте α"))
         self.incidence.setToolTip("Угол основного скана задаётся в «Слои периода…». Угол добавленного скана можно изменить здесь.")
         action(scans, "Добавить сканы…", self.open_scans)
+        action(scans, "Добавить XRR…", lambda: self.open_scans(xrr=True))
         self.remove_scan = action(scans, "Убрать скан", self.drop_scan)
-        self.demo_scans = action(scans, "Сканы симулятора", self.load_demo_scans)
-        self.demo_scans.setVisible(parent.epitaxy.example)
         layout.addLayout(scans)
+        self.xrr_controls = QWidget()
+        settings = QHBoxLayout(self.xrr_controls)
+        settings.setContentsMargins(0, 0, 0, 0)
+        settings.addWidget(label("Координата XRR"))
+        self.xrr_axis = QComboBox()
+        self.xrr_axis.addItems(("2θ, °", "α, °", "Qz, Å⁻¹"))
+        self.xrr_axis.setAccessibleName("Координата XRR")
+        settings.addWidget(self.xrr_axis)
+        self.xrr_normalized = QCheckBox("Нормированное R")
+        self.xrr_normalized.setToolTip("Для файла без 1σ. Использовать 3 % от R и абсолютный порог 10⁻⁶.")
+        settings.addWidget(self.xrr_normalized)
+        self.xrr_resolution = field(settings, "FWHM α, °", 0, 1, 0, 4)
+        self.xrr_resolution.setToolTip("Гауссово разрешение по углу падения. Ноль отключает свёртку.")
+        self.xrr_footprint = field(settings, "α полного освещения, °", 0, 10, 0, 4)
+        self.xrr_footprint.setToolTip("Угол, начиная с которого пучок полностью попадает на образец. Ноль для скорректированных данных.")
+        settings.addStretch()
+        layout.addWidget(self.xrr_controls)
         tools = QHBoxLayout()
         tools.addWidget(label("Параметры одного периода"))
         tools.addStretch()
         self.offset = action(tools, "Сместить старт", self.offset_example)
         self.offset.setVisible(parent.epitaxy.example and len(self.geometry.layers) == 2)
         self.offset.setToolTip("Учебный пример. Меняются только начальные значения подбора.")
+        self.demo_scans = action(tools, "Сканы симулятора", self.load_demo_scans)
+        self.demo_scans.setVisible(parent.epitaxy.example)
+        self.demo_xrr = action(tools, "XRR симулятора", self.load_demo_xrr)
+        self.demo_xrr.setVisible(parent.epitaxy.example)
         action(tools, "Выбрать все", lambda: self.select(True))
         action(tools, "Снять выбор", lambda: self.select(False))
         layout.addLayout(tools)
@@ -144,6 +166,10 @@ class StructureFitDialog(CalculationDialog):
         self.timer.timeout.connect(self.show_progress)
         self.scan_picker.currentIndexChanged.connect(self.show_scan)
         self.incidence.valueChanged.connect(self.edit_incidence)
+        self.xrr_axis.currentIndexChanged.connect(self.edit_xrr)
+        self.xrr_normalized.toggled.connect(self.edit_xrr)
+        self.xrr_resolution.valueChanged.connect(self.edit_xrr)
+        self.xrr_footprint.valueChanged.connect(self.edit_xrr)
         self.refresh_scans(0)
         self.invalidate()
         if report:
@@ -162,11 +188,13 @@ class StructureFitDialog(CalculationDialog):
             for i, entry in enumerate(self.scans, 1):
                 angle = f"α {entry.incidence_deg:g}°" if entry.incidence_deg else tr("Задайте α")
                 self.scan_picker.addItem(f"{i} · {angle} · {entry.name}")
+            for entry in self.xrr:
+                self.scan_picker.addItem(f"XRR · {entry.name}")
             self.scan_picker.setCurrentIndex(index)
 
     def edit_incidence(self, value):
         index = self.scan_picker.currentIndex()
-        if index > 0:
+        if 0 < index < len(self.scans):
             self.scans[index] = replace(self.scans[index], incidence_deg=value)
             self.refresh_scans(index)
             self.invalidate()
@@ -174,12 +202,15 @@ class StructureFitDialog(CalculationDialog):
     def drop_scan(self):
         index = self.scan_picker.currentIndex()
         if index > 0:
-            self.scans.pop(index)
-            self.refresh_scans(min(index, len(self.scans) - 1))
+            if index < len(self.scans):
+                self.scans.pop(index)
+            else:
+                self.xrr.pop(index - len(self.scans))
+            self.refresh_scans(min(index, len(self.scans) + len(self.xrr) - 1))
             self.invalidate()
 
-    def open_scans(self):
-        paths, _ = QFileDialog.getOpenFileNames(self, "Добавить сканы GIXRD")
+    def open_scans(self, xrr=False):
+        paths, _ = QFileDialog.getOpenFileNames(self, "Добавить XRR…" if xrr else "Добавить сканы GIXRD")
         if not paths:
             return
 
@@ -188,13 +219,16 @@ class StructureFitDialog(CalculationDialog):
             for path in paths:
                 name = Path(path).name
                 try:
-                    scan = load_scan(path)
+                    if xrr:
+                        result.append(load_xrr(path))
+                    else:
+                        scan = load_scan(path)
+                        result.append(ScanInput(name, scan, scan.incidence_deg or 0))
                 except (ValueError, OSError) as exc:
                     raise ValueError(f"{name} · {tr(str(exc))}") from exc
-                result.append(ScanInput(name, scan, scan.incidence_deg or 0))
             return result
 
-        self.start("Чтение измерения…", work, self.append_scans)
+        self.start("Чтение измерения…", work, lambda entries: self.append_scans(entries, xrr=xrr))
 
     def load_demo_scans(self):
         def work():
@@ -206,19 +240,32 @@ class StructureFitDialog(CalculationDialog):
 
         self.start("Моделирование смеси…", work, self.append_scans)
 
-    def append_scans(self, entries):
+    def load_demo_xrr(self):
+        self.start("Чтение измерения…", simulated_xrr, lambda entry: self.append_scans((entry,), xrr=True))
+
+    def append_scans(self, entries, xrr=False):
         if self.pending_close:
             return
-        previous_count = len(self.scans)
+        scans = self.xrr if xrr else self.scans
+        previous_count = len(scans)
         for entry in entries:
             if not any(np.array_equal(entry.scan.angle, s.scan.angle) and
-                       np.array_equal(entry.scan.intensity, s.scan.intensity) for s in self.scans):
-                self.scans.append(entry)
-        if len(self.scans) == previous_count:
+                       np.array_equal(entry.scan.intensity, s.scan.intensity) for s in scans):
+                scans.append(entry)
+        if len(scans) == previous_count:
             self.status.setText("Эти сканы уже добавлены.")
             return
-        self.refresh_scans(previous_count)
+        self.refresh_scans(previous_count + (len(self.scans) if xrr else 0))
         self.invalidate()
+
+    def edit_xrr(self):
+        index = self.scan_picker.currentIndex() - len(self.scans)
+        if index >= 0:
+            self.xrr[index] = replace(self.xrr[index], axis=AXES[self.xrr_axis.currentIndex()],
+                                      normalized=self.xrr_normalized.isChecked(),
+                                      resolution_deg=self.xrr_resolution.value(),
+                                      footprint_deg=self.xrr_footprint.value())
+            self.invalidate()
 
     def select(self, checked):
         for _, selected, *_ in self.inputs:
@@ -258,12 +305,21 @@ class StructureFitDialog(CalculationDialog):
         index = self.scan_picker.currentIndex()
         if index < 0:
             return
+        self.remove_scan.setEnabled(index > 0)
+        is_xrr = index >= len(self.scans)
+        self.incidence.setEnabled(0 < index < len(self.scans))
+        self.xrr_controls.setVisible(is_xrr)
+        self.curve.clear()
+        self.curve.setLogMode(y=is_xrr)
+        self.curve.setLabel("bottom", "α, °" if is_xrr else "2θ, °")
+        self.curve.setLabel("left", "R" if is_xrr and self.xrr[index - len(self.scans)].normalized else "Интенсивность")
+        if is_xrr:
+            self.show_xrr(index - len(self.scans))
+            self.curve.enableAutoRange()
+            return
         entry = self.scans[index]
         with QSignalBlocker(self.incidence):
             self.incidence.setValue(entry.incidence_deg)
-        self.incidence.setEnabled(index > 0)
-        self.remove_scan.setEnabled(index > 0)
-        self.curve.clear()
         if self.fit is None:
             x = entry.scan.angle
             lo, hi = self.params["limits"]
@@ -275,14 +331,40 @@ class StructureFitDialog(CalculationDialog):
             fit = detail.fit if detail else self.fit
             initial = detail.initial_curve if detail else fit.refinement.initial_curve
             rwp = detail.initial_rwp if detail else fit.refinement.initial_rwp
-            self.curve.plot(fit.angle, fit.observed, symbol="o", symbolSize=3, pen=None,
-                            symbolPen=None, symbolBrush="#56e0c3", name=tr("Измерение"))
-            self.curve.plot(fit.angle, initial, pen=pg.mkPen("#ada3ff", style=Qt.PenStyle.DashLine),
-                            name=tr("До уточнения"))
-            self.curve.plot(fit.angle, fit.calculated, pen=pg.mkPen("#ffb960", width=2), name=tr("После уточнения"))
-            self.scan_metrics.setText(tr("Rwp скана {0} → {1} · масштаб {2} · точек {3}").format(
-                f"{rwp:.3%}", f"{fit.rwp:.3%}", f"{fit.scale:.6g}", len(fit.angle)))
+            self.draw_comparison(fit, initial, rwp)
         self.curve.enableAutoRange()
+
+    def show_xrr(self, index):
+        entry = self.xrr[index]
+        with QSignalBlocker(self.xrr_axis), QSignalBlocker(self.xrr_normalized), \
+                QSignalBlocker(self.xrr_resolution), QSignalBlocker(self.xrr_footprint):
+            self.xrr_axis.setCurrentIndex(AXES.index(entry.axis))
+            self.xrr_normalized.setChecked(entry.normalized)
+            self.xrr_resolution.setValue(entry.resolution_deg)
+            self.xrr_footprint.setValue(entry.footprint_deg)
+        self.xrr_normalized.setEnabled(entry.uncertainty is None)
+        if self.fit is None:
+            try:
+                alpha = entry.coordinates(entry.scan.wavelength or self.params["wavelength"])
+            except ValueError as exc:
+                self.scan_metrics.setText(str(exc))
+                return
+            self.curve.plot(alpha, entry.scan.intensity, pen="#56e0c3", name=tr("Измерение"))
+            weights = tr("1σ из файла" if entry.uncertainty is not None
+                         else "Модель погрешности R" if entry.normalized else "Пуассоновские веса")
+            self.scan_metrics.setText(f"{weights} · " + tr("Точек XRR · {0}").format(len(alpha)))
+        else:
+            detail = self.fit.xrr[index]
+            self.draw_comparison(detail.fit, detail.initial_curve, detail.initial_rwp)
+
+    def draw_comparison(self, fit, initial, rwp):
+        self.curve.plot(fit.angle, fit.observed, symbol="o", symbolSize=3, pen=None,
+                        symbolPen=None, symbolBrush="#56e0c3", name=tr("Измерение"))
+        self.curve.plot(fit.angle, initial, pen=pg.mkPen("#ada3ff", style=Qt.PenStyle.DashLine),
+                        name=tr("До уточнения"))
+        self.curve.plot(fit.angle, fit.calculated, pen=pg.mkPen("#ffb960", width=2), name=tr("После уточнения"))
+        self.scan_metrics.setText(tr("Rwp скана {0} → {1} · масштаб {2} · точек {3}").format(
+            f"{rwp:.3%}", f"{fit.rwp:.3%}", f"{fit.scale:.6g}", len(fit.angle)))
 
     def run(self):
         self.invalidate()
@@ -303,7 +385,7 @@ class StructureFitDialog(CalculationDialog):
         self.stop.show()
         self.run_button.setEnabled(False)
         params = dict(self.params, geometry=geometry, variables=tuple(variables),
-                      cancel=self.stop_event, progress=self.record_progress)
+                      cancel=self.stop_event, progress=self.record_progress, xrr=tuple(self.xrr))
         scans = tuple(self.scans)
         self.start("Уточнение структуры…", lambda: fit_epitaxy_series(scans, self.phases, **params), self.present)
 
@@ -359,7 +441,10 @@ class StructureFitDialog(CalculationDialog):
         self.summary.setText(tr("Rwp {0} → {1} · период {2} нм · расчётов профиля {3}").format(
             f"{report.initial_rwp:.3%}", f"{report.final_rwp:.3%}", f"{fit.period_nm:.5f}", report.evaluations))
         if fit.scans:
-            self.summary.setText(tr("Сканов {0} · {1}").format(len(fit.scans), self.summary.text()))
+            if fit.xrr:
+                self.summary.setText(f"GIXRD {len(fit.scans)} + XRR {len(fit.xrr)} · {self.summary.text()}")
+            else:
+                self.summary.setText(tr("Сканов {0} · {1}").format(len(fit.scans), self.summary.text()))
         self.show_scan()
         self.status.setText("Проверьте выделенные оценки. Наведите указатель на оценку, чтобы увидеть связь параметров."
                             if report.warning else "1σ — локальная оценка. Проверьте устойчивость при другом старте.")
