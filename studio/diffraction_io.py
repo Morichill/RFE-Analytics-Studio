@@ -14,10 +14,34 @@ SINGLE = "Выберите один скан 2θ. Для нескольких д
 
 
 @dataclass(frozen=True)
+class Doublet:
+    alpha1: float
+    alpha2: float
+    ratio: float  # integrated source intensity I2/I1
+
+    def __post_init__(self):
+        if not (0 < self.alpha1 < self.alpha2 <= 10 and 0 < self.ratio <= 1):
+            raise ValueError("Для дублета нужны 0 < λ1 < λ2 ≤ 10 Å и 0 < I2/I1 ≤ 1.")
+
+
+CU_KA = Doublet(1.5406, 1.5444, 0.5)
+
+
+def _doublet(first, second, ratio):
+    # Optional tube metadata can also be present after Kα2 stripping.
+    # Offer it as a preset, never silently change the radiation model.
+    try:
+        return Doublet(float(first), float(second), float(ratio))
+    except (ValueError, TypeError):
+        return None
+
+
+@dataclass(frozen=True)
 class Scan:
     angle: np.ndarray
     intensity: np.ndarray
     wavelength: float | None = None
+    doublet: Doublet | None = None
 
     def __post_init__(self):
         if (self.angle.ndim != 1 or self.angle.shape != self.intensity.shape or len(self.angle) < 3
@@ -28,12 +52,13 @@ class Scan:
             raise ValueError("Проверьте длину волны в ангстремах.")
 
 
-def _series(start, step, y, wavelength):
-    return Scan(start + step * np.arange(len(y)), np.asarray(y, dtype=float), wavelength)
+def _series(start, step, y, wavelength, doublet=None):
+    return Scan(start + step * np.arange(len(y)), np.asarray(y, dtype=float), wavelength, doublet)
 
 
 def _raw(data):
     # Independent reading of the little-endian range layouts documented in xylib.
+    doublet = None
     if data.startswith(b"RAW1.01"):
         if struct.unpack_from("<I", data, 12)[0] != 1:
             raise ValueError(SINGLE)
@@ -42,6 +67,7 @@ def _raw(data):
             raise ValueError("Неизвестный заголовок диапазона RAW.")
         step = struct.unpack_from("<d", data, 712 + 176)[0]
         wave = struct.unpack_from("<d", data, 712 + 240)[0] or struct.unpack_from("<d", data, 624)[0]
+        doublet = _doublet(*struct.unpack_from("<dd8xd", data, 624))
         offset = 712 + header + struct.unpack_from("<I", data, 712 + 256)[0]
     elif data.startswith(b"RAW4.00"):
         pos = 61
@@ -51,6 +77,8 @@ def _raw(data):
                 break
             if length < 8:
                 raise ValueError("Повреждён сегмент RAW.")
+            if kind == 30 and length >= 120:
+                doublet = _doublet(*struct.unpack_from("<dd8xd", data, pos + 80))
             pos += length
         mode = data[pos + 32:pos + 56].split(b"\0")[0].strip()
         start, step, count = struct.unpack_from("<ddI", data, pos + 72)
@@ -63,7 +91,7 @@ def _raw(data):
         raise ValueError("Поддерживаются Bruker RAW1.01 и RAW4.00. Экспортируйте другой формат в XY.")
     if offset + 4 * count != len(data):
         raise ValueError(SINGLE)
-    return _series(start, step, np.frombuffer(data, dtype="<f4", count=count, offset=offset), wave or None)
+    return _series(start, step, np.frombuffer(data, dtype="<f4", count=count, offset=offset), wave or None, doublet)
 
 
 def _xml(data):
@@ -97,8 +125,10 @@ def _xml(data):
         x = np.array(values.split(), dtype=float)
     else:
         x = np.linspace(float(axis.findtext("startPosition", "")), float(axis.findtext("endPosition", "")), len(y))
-    wave = root.findtext(".//usedWavelength/kAlpha1")
-    return Scan(x, y, float(wave) if wave else None)
+    source = {child.tag.lower(): child.text for child in root.findall(".//usedWavelength/*")}
+    wave = source.get("kalpha1")
+    doublet = _doublet(wave, source.get("kalpha2"), source.get("ratiokalpha2kalpha1"))
+    return Scan(x, y, float(wave) if wave else None, doublet)
 
 
 def _text(data, uxd):
@@ -143,12 +173,13 @@ def _text(data, uxd):
             raise ValueError(f"Проверьте столбцы данных в строке {line_no}.") from None
     wave = fields.get("_RANGE_WL") or fields.get("_WL1")
     wave = float(wave) if wave else None
+    doublet = _doublet(fields.get("_WL1"), fields.get("_WL2"), fields.get("_WLRATIO"))
     if mode == "counts" and "_START" in fields and "_STEPSIZE" in fields:
-        return _series(float(fields["_START"]), float(fields["_STEPSIZE"]), counts, wave)
+        return _series(float(fields["_START"]), float(fields["_STEPSIZE"]), counts, wave, doublet)
     if not rows:
         raise ValueError("Не найдены пары 2θ и интенсивности.")
     x, y = np.asarray(rows).T
-    return Scan(x, y, wave)
+    return Scan(x, y, wave, doublet)
 
 
 def load_scan(path):

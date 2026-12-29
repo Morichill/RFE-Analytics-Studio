@@ -19,7 +19,7 @@ from PySide6.QtWidgets import QApplication
 from studio.app import Studio
 from studio.diffraction import assignments, detect_peaks, fit_mixture, identify, lattice_fft, radial_profile, two_theta
 from studio.diffraction_dialog import DiffractionDialog
-from studio.diffraction_io import load_image, load_scan
+from studio.diffraction_io import Doublet, load_image, load_scan
 from studio.powder_catalog import PowderCatalog
 from studio.projects import prepare_project
 
@@ -126,12 +126,14 @@ class DiffractionTests(unittest.TestCase):
         struct.pack_into("<IIdd", raw, 712, 304, 3, 10, 20)
         struct.pack_into("<d", raw, 712 + 176, 0.02)
         struct.pack_into("<d", raw, 712 + 240, 1.5406)
+        struct.pack_into("<4d", raw, 624, 1.54056, 1.54439, 1.39222, 0.48)
         struct.pack_into("<I", raw, 712 + 256, 8)
         path.write_bytes(raw + struct.pack("<3f", 100, 200, 300))
         scan = load_scan(path)
         np.testing.assert_allclose(scan.angle, [20, 20.02, 20.04])
         np.testing.assert_allclose(scan.intensity, [100, 200, 300])
         self.assertAlmostEqual(scan.wavelength, 1.5406)
+        self.assertEqual(scan.doublet, Doublet(1.54056, 1.54439, 0.48))
         raw = bytearray(61 + 8 + 160)
         raw[:7] = b"RAW4.00"
         struct.pack_into("<III", raw, 61, 10, 8, 160)
@@ -140,9 +142,30 @@ class DiffractionTests(unittest.TestCase):
         struct.pack_into("<I", raw, 69 + 136, 4)
         path.write_bytes(raw + struct.pack("<3f", 2, 4, 6))
         np.testing.assert_allclose(load_scan(path).angle, [10, 11, 12])
+        segment = bytearray(120)
+        struct.pack_into("<II", segment, 0, 30, len(segment))
+        struct.pack_into("<4d", segment, 80, 1.78897, 1.79285, 1.62079, 0.45)
+        path.write_bytes(raw[:69] + segment + raw[69:] + struct.pack("<3f", 2, 4, 6))
+        self.assertEqual(load_scan(path).doublet, Doublet(1.78897, 1.79285, 0.45))
         path.write_bytes(raw)
         with self.assertRaises(ValueError):
             load_scan(path)
+
+    def test_optional_radiation_presets(self):
+        for suffix, data in (
+            ("xrdml", '<xrdMeasurements xmlns="urn:example"><usedWavelength><kAlpha1>1.54</kAlpha1>'
+                      '<kAlpha2>1.544</kAlpha2><ratioKAlpha2KAlpha1>0.49</ratioKAlpha2KAlpha1>'
+                      '</usedWavelength><dataPoints><positions axis="2Theta">'
+                      '<listPositions>10 11 12</listPositions></positions><counts>1 2 3</counts>'
+                      '</dataPoints></xrdMeasurements>'),
+            ("uxd", "_WL1=1.54\n_WL2=1.544\n_WLRATIO=0.49\n_START=10\n_STEPSIZE=1\n_COUNTS\n1 2 3"),
+        ):
+            path = self.root / f"scan.{suffix}"
+            path.write_text(data, encoding="utf-8")
+            self.assertEqual(load_scan(path).doublet, Doublet(1.54, 1.544, 0.49))
+            path.write_text(data.replace("0.49", "0"), encoding="utf-8")
+            self.assertIsNone(load_scan(path).doublet)
+            self.assertEqual(load_scan(path).wavelength, 1.54)
 
     def test_xml_and_text_scans(self):
         path = self.root / "scan.brml"
