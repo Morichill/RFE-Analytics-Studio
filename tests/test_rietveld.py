@@ -1,4 +1,5 @@
 import csv
+from dataclasses import replace
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -13,12 +14,13 @@ from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import QApplication
 
 from studio.app import Studio
-from studio.crystal import Crystal, Texture, powder_lines, read_cif
+from studio.crystal import Crystal, Reflections, Texture, powder_lines, read_cif
 from studio.diffraction_dialog import DiffractionDialog
 from studio.diffraction_io import CU_KA, Scan
+from studio.film_geometry import FilmGeometry
 from studio.localization import language, set_language
 from studio.projects import prepare_project
-from studio.rietveld import profile, refine, refinement_rows, simulated_mixture
+from studio.rietveld import Substrate, profile, refine, refinement_rows, simulated_gixrd, simulated_mixture
 from studio.rietveld_dialog import RietveldDialog
 
 
@@ -168,6 +170,104 @@ C 0.1 0.2 0.3 0.5 0.01
         with self.assertRaisesRegex(ValueError, "ориентации"):
             refine(scan, phases[:1], 1.5406, limits=(24, 35), wavelength2=1.5444,
                    textures=[Texture((1, 1, 1), 0.8, True)])
+
+    def test_layer_paths_against_depth_integral_and_limits(self):
+        from scipy.integrate import quad
+        x = np.array([4., 25., 70., 120.])
+        for incidence in (None, 1.5):
+            for mu in (0., 1e-10, 240., 5e4):
+                paths = FilmGeometry(800., mu, incidence).paths(x)
+                for j, angle in enumerate(x):
+                    alpha = incidence or angle / 2
+                    beta = angle - alpha
+                    sin_in, sin_out = np.sin(np.deg2rad([alpha, beta]))
+                    rate = mu * 1e-4 * (1/sin_in + 1/sin_out)
+                    integral = quad(lambda z: np.exp(-rate*z) / sin_in, 0, 0.8)[0]
+                    self.assertAlmostEqual(paths.film_path_um[j], integral, places=9)
+                    self.assertAlmostEqual(paths.transmission[j], np.exp(-rate*0.8))
+                    self.assertAlmostEqual(paths.bulk_factor[j], 2*sin_out / (sin_in + sin_out))
+                    self.assertAlmostEqual(paths.exit_deg[j], beta)
+        thick = FilmGeometry(100000., 10000.).paths(x)
+        np.testing.assert_allclose(thick.film_path_um, 0.5)
+        np.testing.assert_allclose(thick.transmission, 0, atol=1e-80)
+        np.testing.assert_allclose(thick.bulk_factor, 1)
+
+    def test_tilted_texture_against_independent_azimuth_integral(self):
+        from scipy.integrate import quad
+        psi = np.deg2rad([13., 44., 25.])
+        gamma = np.deg2rad([0., 38., 90.])
+        lines = Reflections(np.array([1., 2., 3.]), np.ones(3), np.arange(3), np.cos(gamma)**2)
+        for r in (0.2, 0.72, 1., 1.4, 5.):
+            _, intensity = lines.lines(r, psi)
+            for i, (tilt, pole) in enumerate(zip(psi, gamma)):
+                def density(phi):
+                    cos = np.cos(tilt)*np.cos(pole) + np.sin(tilt)*np.sin(pole)*np.cos(phi)
+                    return (r*r*cos**2 + (1 - cos**2)/r)**-1.5
+                self.assertAlmostEqual(intensity[i], quad(density, 0, np.pi)[0] / np.pi, places=7)
+            np.testing.assert_allclose(lines.lines(r, np.zeros(3))[1], lines.lines(r)[1])
+
+    def test_gixrd_with_scan_substrate_and_fixed_or_free_scale(self):
+        scan, phases, layer, ref = simulated_gixrd()
+        settings = dict(cells=True, wavelength2=1.5444, geometry=layer,
+                        textures=[Texture((1, 1, 1), 0.85, True), Texture((0, 0, 1), 0.85, True)])
+        fit = refine(scan, phases, 1.5406, substrate=ref, **settings)
+        np.testing.assert_allclose(fit.fractions, [0.62, 0.38], atol=0.002)
+        np.testing.assert_allclose([t.r for t in fit.textures], [0.68, 0.78], atol=0.006)
+        self.assertAlmostEqual(fit.substrate_scale, 1.25, delta=0.005)
+        self.assertLess(fit.rwp, 0.05)
+        self.assertEqual(fit.scale.shape, (2,))
+        self.assertTrue(np.all(fit.fraction_sigma > 0))
+        np.testing.assert_allclose(fit.emission.sum(axis=0), fit.contributions.sum(axis=1))
+        np.testing.assert_allclose(fit.calculated, fit.background + fit.emission.sum(axis=0) + fit.substrate_curve)
+        np.testing.assert_allclose(fit.substrate_curve, np.interp(fit.angle, ref.data.angle, ref.data.intensity)
+                                   * fit.paths.transmission * fit.substrate_scale)
+        fixed = refine(scan, phases, 1.5406, substrate=replace(ref, scale=1.25), **settings)
+        self.assertEqual(fixed.substrate_scale, 1.25)
+        self.assertAlmostEqual(*fixed.fraction_sigma, places=12)
+        self.assertLess(fixed.fraction_sigma[0], fit.fraction_sigma[0])
+        self.assertGreater(refine(scan, phases, 1.5406, **settings).rwp, 5 * fit.rwp)
+
+    def test_cif_substrate_in_grazing_and_symmetric_geometry(self):
+        phases = read_cif(CIF)
+        # A separate, cubic polycrystalline substrate with sharper lines than the film.
+        crystal = Crystal("Al", np.eye(3)*4.0495, np.array([[0, 0, 0], [0, .5, .5], [.5, 0, .5], [.5, .5, 0]]),
+                          ("Al",)*4, np.ones(4), np.full(4, .3), 107.926)
+        substrate = Substrate(crystal, "Al", fwhm=0.09)
+        x = np.arange(20., 95., 0.03)
+        def pattern(p, width):
+            return profile(x, powder_lines(p, 1.5406, 16, x[-1]+4), 1.5406, 0, width, 0.5)
+        mixture = sum(100 * f * pattern(p, 0.15) / (p.mass * p.volume)
+                      for f, p in zip([0.42, 0.58], phases))
+        for incidence in (None, 2.0):
+            a = x/2 if incidence is None else incidence
+            sa, sb = np.sin(np.radians(a)), np.sin(np.radians(x-a))
+            transmission = np.exp(-0.035 * (1/sa + 1/sb))
+            bulk = 2 * sb / (sa + sb)
+            support = 0.01 * pattern(crystal, 0.09) * bulk * transmission
+            film = mixture * (1-transmission)*bulk/(2 * 0.035)
+            scan = Scan(x, 100 + 0.1*x + film + support)
+            fit = refine(scan, phases, 1.5406, geometry=FilmGeometry(1000, 350, incidence), substrate=substrate)
+            np.testing.assert_allclose(fit.fractions, [0.42, 0.58], atol=1e-6)
+            np.testing.assert_allclose(fit.substrate_curve, support, rtol=1e-6)
+            self.assertAlmostEqual(fit.substrate_scale, 0.01, places=8)
+            self.assertLess(fit.rwp, 1e-7)
+
+    def test_invalid_film_geometry_and_incompatible_references(self):
+        for values in ((0, 200), (800, -1), (800, np.nan), (800, 200, 0), (800, 200, 90),
+                       (800, 200, 0.25, 0.3)):
+            with self.assertRaises(ValueError):
+                FilmGeometry(*values)
+        scan, phases, layer, ref = simulated_gixrd()
+        with self.assertRaises(ValueError):
+            layer.paths(np.array([1.55, 10]))
+        for other in (replace(ref.data, wavelength=0.71), replace(ref.data, incidence_deg=0.5),
+                      Scan(scan.angle[1:], scan.intensity[1:]), Scan(scan.angle, np.ones_like(scan.angle))):
+            with self.assertRaises(ValueError):
+                refine(scan, phases, 1.5406, geometry=layer, substrate=replace(ref, data=other))
+        with self.assertRaises(ValueError):
+            refine(scan, phases, 1.5406, substrate=ref)
+        with self.assertRaises(ValueError):
+            refine(scan, phases, 1.5406, geometry=replace(layer, mu_cm=1e6), substrate=ref)
 
     def simulator_dialog(self, locale="ru"):
         app = QApplication.instance() or QApplication([])

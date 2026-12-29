@@ -105,7 +105,7 @@ def read_cif(path):
 
 @dataclass(frozen=True)
 class Texture:
-    """March–Dollase axis normal to the specified lattice plane in a symmetric scan."""
+    """Uniaxial March–Dollase texture about the normal to a lattice plane."""
     hkl: tuple[int, int, int]
     r: float
     refine: bool = False
@@ -118,6 +118,9 @@ class Texture:
             raise ValueError("Параметр текстуры r должен быть от 0,2 до 5.")
 
 
+_AZIMUTH_COS = np.cos((np.arange(128) + 0.5) * np.pi / 128)
+
+
 @dataclass(frozen=True)
 class Reflections:
     g: np.ndarray
@@ -125,11 +128,24 @@ class Reflections:
     group: np.ndarray | None = None
     cos2: np.ndarray | None = None
 
-    def lines(self, r=1.0):
+    def lines(self, r=1.0, tilt=None):
+        """Average about the scattering vector tilted from the sample normal (radians)."""
         if self.group is None:
             return self.g, self.strength
         # Apply the orientation factor to each hkl *before* grouping degenerate lines.
-        correction = (r**2 * self.cos2 + (1 - self.cos2) / r)**-1.5
+        if tilt is None or r == 1:
+            correction = (r**2 * self.cos2 + (1 - self.cos2) / r)**-1.5
+        else:
+            # At fixed incidence each reflection samples a different pole angle.
+            # The axial distribution is even, so quadrature over half a turn suffices.
+            correction = np.empty_like(self.cos2)
+            for start in range(0, len(correction), 2048):
+                part = slice(start, start + 2048)
+                psi = tilt[self.group[part]]
+                axial = np.sqrt(self.cos2[part]) * np.cos(psi)
+                radial = np.sqrt(1 - self.cos2[part]) * np.sin(psi)
+                cos2 = np.minimum((axial[:, None] + radial[:, None] * _AZIMUTH_COS)**2, 1)
+                correction[part] = ((r**2 * cos2 + (1 - cos2) / r)**-1.5).mean(axis=1)
         return self.g, np.bincount(self.group, weights=self.strength * correction)
 
 
