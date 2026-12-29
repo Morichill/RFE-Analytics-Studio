@@ -43,7 +43,7 @@ Before restoring paths, Studio shows the current path and the path to restore fo
 
 After partial undo, Studio shows which paths were restored and why conflicting recordings were skipped. Open operation in history highlights that operation in the recording path history.
 
-After resolving a conflict, choose Retry skipped recordings. Studio rechecks the recordings skipped in that operation whose paths still need restoring and displays the result of the new attempt.
+After resolving a conflict, choose Retry skipped recordings. Review the current and restore paths of each skipped recording. Cancelling leaves the result open and the journal unchanged. Once confirmed, Studio rechecks the recordings from that operation whose paths still need restoring and displays the new result.
 
 In the path history, select a partial undo or one of its retries and choose Open undo chain. The summary shows restored paths and remaining conflicts. The attempt history shows how the results changed.
 

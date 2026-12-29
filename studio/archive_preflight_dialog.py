@@ -184,20 +184,9 @@ class RecordingPathUndoChainDialog(QDialog):
             update_selection()
 
         def confirm_retry(pointers):
-            if not pointers:
-                return
             selected = set(pointers)
-            changes = []
-            for row in outcomes:
-                pointer = row["pointer"]
-                if pointer not in selected:
-                    continue
-                try:
-                    current_path = read_pointer(Path(pointer))["target"]
-                except (OSError, ValueError):
-                    current_path = tr("Указатель недоступен")
-                changes.append((pointer, current_path, row["new_path"]))
-            if RecordingPathRetryConfirmation(changes, self).confirmed():
+            rows = (row for row in outcomes if row["pointer"] in selected)
+            if confirm_recording_retry(rows, self):
                 self.retry_pointers = pointers
                 self.accept()
 
@@ -244,7 +233,11 @@ class RecordingPathUndoResultDialog(QDialog):
         actions.addStretch()
         retry = QPushButton("Повторить для пропущенных")
         retry.setEnabled(conflicts > 0)
-        retry.clicked.connect(lambda: self.done(self.RETRY))
+        def retry_skipped():
+            if confirm_recording_retry(rows, self):
+                self.done(self.RETRY)
+
+        retry.clicked.connect(retry_skipped)
         actions.addWidget(retry)
         journal = QPushButton("Открыть операцию в журнале")
         journal.clicked.connect(self.accept)
@@ -412,6 +405,20 @@ class RecordingPathRetryConfirmation(RecordingPathRestoreConfirmation):
     title = "Подтверждение повторной проверки"
     cancel_text = "Отменить повторную проверку"
     confirm_text = "Подтвердить повторную проверку"
+
+
+def confirm_recording_retry(rows, parent):
+    changes = []
+    for row in rows:
+        if row["status"] != "conflict":
+            continue
+        pointer = row["pointer"]
+        try:
+            current = read_pointer(Path(pointer))["target"]
+        except (OSError, ValueError):
+            current = tr("Указатель недоступен")
+        changes.append((pointer, current, row["new_path"]))
+    return bool(changes) and RecordingPathRetryConfirmation(changes, parent).confirmed()
 
 
 class ArchivePreflightDialog(QDialog):

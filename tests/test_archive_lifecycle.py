@@ -618,6 +618,44 @@ class ArchiveLifecycleTests(unittest.TestCase):
             window.close()
             app.processEvents()
 
+    def test_retry_skipped_previews_live_paths_and_can_cancel(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+        from studio.archive_preflight_dialog import RecordingPathRetryConfirmation, RecordingPathUndoResultDialog
+        from studio.localized_widgets import QPushButton, QTableWidget
+
+        app = QApplication.instance() or QApplication([])
+        rows = [{"pointer": str(self.root / name / "recording-location.json"),
+                 "status": status, "new_path": str(self.root / "restore" / name)}
+                for name, status in (("saved", "saved"), ("missing", "conflict"), ("changed", "conflict"))]
+        dialog = RecordingPathUndoResultDialog({"entries": rows}, None)
+        self.addCleanup(dialog.close)
+        pointer = Path(rows[-1]["pointer"])
+        pointer.parent.mkdir()
+        current = {"schema": 1, "target": str(self.root / "current"), "manifest_sha256": "0" * 64}
+        atomic_json(pointer, current)
+        observed = []
+
+        def cancel(confirmation):
+            table = confirmation.findChild(QTableWidget)
+            observed.extend(tuple(table.item(i, j).text() for j in range(3)) for i in range(table.rowCount()))
+            buttons = {button.text(): button for button in confirmation.findChildren(QPushButton)}
+            buttons["Отменить повторную проверку"].click()
+            return confirmation.result()
+
+        dialog.show()
+        retry = next(b for b in dialog.findChildren(QPushButton) if b.text() == "Повторить для пропущенных")
+        with patch.object(RecordingPathRetryConfirmation, "exec", new=cancel):
+            retry.click()
+        self.assertEqual(observed, [("missing", "Указатель недоступен", rows[1]["new_path"]),
+                                    ("changed", current["target"], rows[2]["new_path"])])
+        self.assertTrue(dialog.isVisible())
+        self.assertEqual(json.loads(pointer.read_bytes()), current)
+        with patch.object(RecordingPathRetryConfirmation, "exec", return_value=dialog.DialogCode.Accepted):
+            retry.click()
+        self.assertEqual(dialog.result(), dialog.RETRY)
+        app.processEvents()
+
     def test_chain_retry_restores_only_selected_conflicts(self):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         from PySide6.QtCore import Qt
