@@ -84,6 +84,7 @@ jobs:
       - name: Test CIF, Rietveld refinement and semiconductor barriers on simulator
         run: |
           python -m unittest discover -s tests -p test_rietveld.py -v
+          python -m unittest discover -s tests -p test_gixrd_optics.py -v
           python -m unittest discover -s tests -p test_barriers.py -v
       - name: Test research methods and commissioning on simulator
         run: |

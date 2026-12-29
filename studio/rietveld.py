@@ -1,5 +1,6 @@
 """Constrained whole-pattern refinement of crystalline powder phases."""
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -9,6 +10,7 @@ from .crystal import Crystal, Reflections, Texture, powder_lines, read_cif, refl
 from .diffraction_io import CU_KA, Doublet, Scan
 from .file_io import csv_text
 from .film_geometry import BeamPaths, FilmGeometry
+from .gixrd_optics import Layer, Stack, WaveResponse, wave_response
 
 
 @dataclass(frozen=True)
@@ -64,11 +66,13 @@ class Refinement:
     textures: tuple[Texture | None, ...]
     fraction_sigma: np.ndarray | None
     uncertainty_note: str
-    geometry: FilmGeometry | None
+    geometry: FilmGeometry | Stack | None
     paths: BeamPaths | None
     substrate: Substrate | None
     substrate_scale: float | None
     substrate_curve: np.ndarray | None
+    waves: tuple[WaveResponse, ...] = ()
+    layer_curves: np.ndarray | None = None
 
     @property
     def difference(self):
@@ -89,10 +93,15 @@ def _components(angle, lines, wavelength, source, zero, fwhm, eta, expansion, r=
                * (source.ratio * share))
 
 
-def _component(angle, lines, wavelength, zero, fwhm, eta, expansion, r, incidence):
+def _component(angle, lines, wavelength, zero, fwhm, eta, expansion, r, incidence, tilt_grid=None):
     """Normalized pseudo-Voigt with unpolarized powder LP and axial texture."""
     if isinstance(lines, Reflections):
-        g, strength = lines.lines(r, _tilt(lines.g, wavelength, expansion, incidence))
+        if tilt_grid is None:
+            tilt = _tilt(lines.g, wavelength, expansion, incidence)
+        else:
+            centers = np.rad2deg(2 * np.arcsin(np.minimum(lines.g * wavelength / (2 * expansion), 1)))
+            tilt = np.interp(centers, angle, tilt_grid)
+        g, strength = lines.lines(r, tilt)
     else:
         g, strength = lines
     sine = g * wavelength / (2 * expansion)
@@ -119,6 +128,37 @@ def _tilt(g, wavelength, expansion, incidence):
     if incidence is None:
         return None
     return np.arcsin(np.minimum(g * wavelength / (2 * expansion), 1)) - np.deg2rad(incidence)
+
+
+def _stack_profiles(waves, shares, hosts, peaks, fwhm, eta, dilation, factors,
+                    substrate, substrate_lines, reference, film_scales=None):
+    """Mass-normalized film columns and optional diagnostics for the final fit."""
+    layer_count, points = waves[0].layer_path_um.shape
+    design = np.zeros((points, len(peaks) + int(substrate is not None)))
+    layers = emission = None
+    if film_scales is not None:
+        layers = np.zeros((layer_count, points))
+        if len(waves) == 2:
+            emission = np.zeros((2, points))
+    for k, (wave, share) in enumerate(zip(waves, shares)):
+        for i, (indices, thickness_um) in enumerate(hosts):
+            for j in indices:
+                signal = _component(wave.internal_angle[j], peaks[i], wave.wavelength, 0,
+                                    fwhm, eta, dilation[i], factors[i], None, wave.tilt[j])
+                signal *= share * wave.layer_path_um[j] / thickness_um
+                design[:, i] += signal
+                if layers is not None:
+                    layers[j] += signal * film_scales[i]
+                    if emission is not None:
+                        emission[k] += signal * film_scales[i]
+        if substrate_lines is not None:
+            bulk = _component(wave.internal_angle[-1], substrate_lines, wave.wavelength, 0,
+                              substrate.fwhm or fwhm, eta, 1, 1, None)
+            design[:, -1] += share * bulk * wave.paths.bulk_factor * wave.paths.transmission
+        elif reference is not None:
+            # The measured blank already includes refraction and any unresolved doublet.
+            design[:, -1] += share * reference * wave.paths.transmission
+    return design, layers, emission
 
 
 def _fraction_errors(profiles, params, background, contributions, scales, dilation,
@@ -203,19 +243,41 @@ def refine(scan, phases, wavelength, *, fwhm=0.15, zero=0.0, eta=0.5,
         raise ValueError("Для учёта подложки выберите геометрию плёнки.")
     incidence = geometry.incidence_deg if geometry else None
     low, high = geometry.shift_bounds(x, zero) if geometry else (-1, 1)
-    peaks = [_phase_lines(p, t, x, zero, wavelength, wavelength2, incidence) for p, t in zip(phases, textures)]
-    line_count = sum(len(p.g) for p in peaks)
+    stack = geometry if isinstance(geometry, Stack) else None
+    wavelengths = (wavelength, wavelength2) if source else (wavelength,)
+    shares = (1 / (1 + ratio), ratio / (1 + ratio)) if source else (1.,)
+    hosts = stack.hosts(len(phases)) if stack else None
+    if stack and len(x) * len(stack.layers) * len(wavelengths) > 500_000:
+        raise ValueError("Для волнового расчёта уменьшите диапазон 2θ или число слоёв.")
+
+    @lru_cache(maxsize=2)
+    def optics(offset):
+        return tuple(wave_response(stack, x - offset, wave, wavelength) for wave in wavelengths)
+
+    def phase_lines(phase, texture, index):
+        if not stack:
+            return _phase_lines(phase, texture, x, zero, wavelength, wavelength2, incidence)
+        # A peak refracted into a narrow detector window may lie outside its external limits.
+        indices = [-1] if index is None else hosts[index][0]
+        limits = np.array([response.internal_angle[j, [0, -1]] for response in optics(zero) for j in indices])
+        bounds = np.array([limits.min(), limits.max()])
+        return _phase_lines(phase, texture, bounds, 0, wavelength, wavelength2, incidence)
+
+    peaks = [phase_lines(p, t, i) for i, (p, t) in enumerate(zip(phases, textures))]
+    line_count = sum(len(p.g) * (len(hosts[i][0]) if stack else 1) for i, p in enumerate(peaks))
     reference = substrate_lines = None
     free_count = len(phases)
     if substrate:
         if substrate.scale is None:
             free_count += 1
-            if geometry.paths(x - zero).transmission.max() < 1e-12:
+            transmission = (max(w.paths.transmission.max() for w in optics(zero)) if stack
+                            else geometry.paths(x - zero).transmission.max())
+            if transmission < 1e-12:
                 raise ValueError("Сигнал подложки поглощён. Уберите подложку или задайте её масштаб.")
         if isinstance(substrate.data, Scan):
             reference = substrate.reference(x, wavelength, geometry)
         else:
-            substrate_lines = _phase_lines(substrate.data, None, x, zero, wavelength, wavelength2, incidence)
+            substrate_lines = phase_lines(substrate.data, None, None)
             line_count += len(substrate_lines.g)
     if line_count * len(x) * (2 if source else 1) > 15_000_000:
         raise ValueError("Слишком много отражений. Уменьшите диапазон 2θ.")
@@ -235,7 +297,13 @@ def refine(scan, phases, wavelength, *, fwhm=0.15, zero=0.0, eta=0.5,
         factors[varying] = params[3 + count:]
         return dilation, factors
 
+    def stacked(params, scales=None):
+        return _stack_profiles(optics(params[0]), shares, hosts, peaks, *params[1:3], *unpack(params),
+                               substrate, substrate_lines, reference, scales)
+
     def profiles(params):
+        if stack:
+            return stacked(params)[0]
         dilation, factors = unpack(params)
         columns = [sum(_components(x, p, wavelength, source, *params[:3], factor, r, incidence))
                    for p, r, factor in zip(peaks, factors, dilation)]
@@ -302,9 +370,12 @@ def refine(scan, phases, wavelength, *, fwhm=0.15, zero=0.0, eta=0.5,
                     or min(fit.x[0] - low, high - fit.x[0]) <= 1e-6)
     sigma, note = _fraction_errors(profiles, fit.x, background, contributions, scales, dilation,
                                    fractions, cells, w, gof, boundary, free_count)
-    paths = geometry.paths(x - fit.x[0]) if geometry else None
-    emission = None
-    if source:
+    waves = optics(fit.x[0]) if stack else ()
+    paths = waves[0].paths if waves else geometry.paths(x - fit.x[0]) if geometry else None
+    emission = layer_curves = None
+    if stack:
+        _, layer_curves, emission = stacked(fit.x, film_scales)
+    elif source:
         emission = np.zeros((2, len(x)))
         for p, r, factor, scale in zip(peaks, factors, dilation, film_scales):
             first, second = _components(x, p, wavelength, source, *fit.x[:3], factor, r, incidence)
@@ -315,7 +386,7 @@ def refine(scan, phases, wavelength, *, fwhm=0.15, zero=0.0, eta=0.5,
     return Refinement(x, y, calc, base, contributions[:, :len(phases)], film_scales, fractions, dilation,
                       *fit.x[:3], float(rp), float(rwp), float(gof), boundary, source, emission, fitted, sigma, note,
                       geometry, paths, substrate, float(scales[-1]) if substrate else None,
-                      contributions[:, -1] if substrate else None)
+                      contributions[:, -1] if substrate else None, waves, layer_curves)
 
 
 def refinement_rows(result, phases, wavelength, poisson):
@@ -324,10 +395,18 @@ def refinement_rows(result, phases, wavelength, poisson):
     layer = []
     if geometry:
         angle = geometry.incidence_deg
-        layer = ["geometry", "GIXRD" if angle is not None else "symmetric_film",
-                 "incidence_deg", angle if angle is not None else "theta",
-                 "thickness_nm", geometry.thickness_nm, "mu_cm-1", geometry.mu_cm,
-                 "critical_deg", geometry.critical_deg, "mass_basis", "crystalline_film"]
+        if result.waves:
+            layer = ["geometry", "GIXRD_wave", "incidence_deg", angle, "layer_count", len(geometry.layers),
+                     "interference", geometry.interference, "substrate_critical_deg", geometry.substrate_critical_deg,
+                     "substrate_mu_cm-1", geometry.substrate_mu_cm]
+            for k, response in enumerate(result.waves, 1):
+                layer.extend((f"reflectivity_{k}", response.reflectivity))
+        else:
+            layer = ["geometry", "GIXRD" if angle is not None else "symmetric_film",
+                     "incidence_deg", angle if angle is not None else "theta",
+                     "thickness_nm", geometry.thickness_nm, "mu_cm-1", geometry.mu_cm,
+                     "critical_deg", geometry.critical_deg]
+        layer.extend(("mass_basis", "crystalline_film"))
         if substrate:
             layer.extend(("substrate", csv_text(substrate.label),
                           "substrate_type", "scan" if isinstance(substrate.data, Scan) else "CIF",
@@ -350,14 +429,28 @@ def refinement_rows(result, phases, wavelength, poisson):
                result.fractions[i] * 100)
     yield ()
     extra = {}
+    if result.waves:
+        yield ("layer_top_down", "thickness_nm", "critical_deg", "mu_cm-1", "phase_index_1based")
+        for j, film in enumerate(geometry.layers, 1):
+            phase = "all" if film.phase is None else "spacer" if film.phase == -1 else film.phase + 1
+            yield (j, film.thickness_nm, film.critical_deg, film.mu_cm, phase)
+            extra[f"layer_{j}"] = result.layer_curves[j - 1]
+        yield ()
+        for k, response in enumerate(result.waves, 1):
+            extra[f"substrate_relative_{k}"] = response.paths.transmission
+            for j, path in enumerate(response.layer_path_um, 1):
+                extra[f"layer_{j}_path_{k}_um"] = path
+                extra[f"layer_{j}_shift_{k}_deg"] = result.angle - result.zero - response.internal_angle[j - 1]
+            extra[f"substrate_shift_{k}_deg"] = result.angle - result.zero - response.internal_angle[-1]
     if source:
         extra.update(Kalpha1=result.emission[0], Kalpha2=result.emission[1])
     if geometry:
         extra["film"] = result.contributions.sum(axis=1)
         if substrate:
             extra["substrate"] = result.substrate_curve
-        extra.update(alpha_deg=result.paths.incident_deg, beta_deg=result.paths.exit_deg,
-                     effective_film_path_um=result.paths.film_path_um, transmission=result.paths.transmission)
+        extra.update(alpha_deg=result.paths.incident_deg, beta_deg=result.paths.exit_deg)
+        if not result.waves:
+            extra.update(effective_film_path_um=result.paths.film_path_um, transmission=result.paths.transmission)
     yield ("two_theta_deg", "observed", "calculated", "obs_minus_calc", "background",
            *(csv_text(phase.label) for phase in phases), *extra)
     yield from zip(result.angle, result.observed, result.calculated, result.difference,
@@ -402,3 +495,22 @@ def simulated_gixrd(seed=42):
         intensity += scale * paths.film_path_um * sum(lines)
     noisy = np.random.default_rng(seed).poisson(intensity).astype(float)
     return Scan(x, noisy, wave, CU_KA, layer.incidence_deg), phases, layer, Substrate(reference, "simulated.xy")
+
+
+def simulated_stack(seed=42):
+    """Two distinct crystalline layers separated by an optically active spacer."""
+    phases = read_cif(Path(__file__).resolve().parents[1] / "examples/diffraction/Si-SiC.cif")
+    stack = Stack(0.255, (Layer(24, 0.22, 150, 0), Layer(4, 0.17, 100, -1),
+                          Layer(11, 0.25, 230, 1)), 0.32, 500)
+    x = np.arange(20., 95., 0.025)
+    y = 40 + 0.5 * x
+    primary = CU_KA.alpha1
+    for wavelength, power in ((primary, 1.), (CU_KA.alpha2, CU_KA.ratio)):
+        response = wave_response(stack, x - 0.03, wavelength, primary)
+        for j, phase, fraction, dilation in zip((0, 2), phases, (0.62, 0.38), (1.0003, 0.9996), strict=True):
+            lines = powder_lines(phase, primary, 16, 99, wavelength2=CU_KA.alpha2)
+            peaks = profile(response.internal_angle[j], lines, wavelength, 0, 0.175, 0.42, dilation)
+            scale = fraction / (phase.volume * phase.mass * dilation**3)
+            y += power * scale * peaks * response.layer_path_um[j] * 1000 / stack.layers[j].thickness_nm
+    noisy = np.random.default_rng(seed).poisson(y).astype(float)
+    return Scan(x, noisy, primary, CU_KA, stack.incidence_deg), phases, stack

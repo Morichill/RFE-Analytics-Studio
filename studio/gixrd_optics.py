@@ -1,0 +1,212 @@
+"""Scalar Fresnel fields and refraction in a coplanar GIXRD scan.
+
+The films are optically coherent. Powder crystallites scatter independently.
+Lengths in the field solver are nm. Normal wave numbers have Im(kz) >= 0.
+"""
+from dataclasses import dataclass
+
+import numpy as np
+
+from .film_geometry import BeamPaths, FilmGeometry
+
+
+MAX_LAYERS = 24
+_NODES, _WEIGHTS = np.polynomial.legendre.leggauss(12)
+_DEPTHS = (_NODES[:, None] + 1) / 2
+
+
+def _check_medium(critical_deg, mu_cm):
+    if not (0 <= critical_deg <= 5 and 0 <= mu_cm <= 1e7):
+        raise ValueError("Для каждого материала задайте αкр от 0 до 5° и μ от 0 до 10⁷ см⁻¹.")
+
+
+@dataclass(frozen=True)
+class Layer:
+    thickness_nm: float
+    critical_deg: float
+    mu_cm: float
+    phase: int | None = None  # None: all phases, -1: optical spacer, otherwise zero-based CIF index
+
+    def __post_init__(self):
+        _check_medium(self.critical_deg, self.mu_cm)
+        if not 0 < self.thickness_nm <= 1e7:
+            raise ValueError("Толщина каждого слоя должна быть больше 0 и не более 10⁷ нм.")
+        if self.phase is not None and (not isinstance(self.phase, int) or self.phase < -1):
+            raise ValueError("Проверьте назначение фаз по слоям.")
+
+
+@dataclass(frozen=True)
+class Stack:
+    incidence_deg: float
+    layers: tuple[Layer, ...]  # ordered from air towards the substrate
+    substrate_critical_deg: float
+    substrate_mu_cm: float
+    interference: bool = True
+
+    def __post_init__(self):
+        if not 0 < self.incidence_deg < 90:
+            raise ValueError("Для волнового расчёта задайте угол падения между 0 и 90°.")
+        if not 1 <= len(self.layers) <= MAX_LAYERS:
+            raise ValueError("Задайте от 1 до 24 слоёв от поверхности к подложке.")
+        _check_medium(self.substrate_critical_deg, self.substrate_mu_cm)
+
+    def shift_bounds(self, angles, initial):
+        # Only the external incidence and exit must be positive. Evanescent waves are allowed.
+        return FilmGeometry(1, 0, self.incidence_deg).shift_bounds(angles, initial)
+
+    def hosts(self, phase_count):
+        """One unit of each phase is uniformly distributed over its assigned thickness."""
+        if any(layer.phase is not None and layer.phase >= phase_count for layer in self.layers):
+            raise ValueError("Проверьте назначение фаз по слоям.")
+        result = []
+        for phase in range(phase_count):
+            indices = [j for j, layer in enumerate(self.layers) if layer.phase in (None, phase)]
+            if not indices:
+                raise ValueError("Назначьте каждой фазе CIF хотя бы один слой.")
+            result.append((indices, sum(self.layers[j].thickness_nm for j in indices) / 1000))
+        return result
+
+
+@dataclass(frozen=True)
+class Field:
+    normal: np.ndarray       # kz/k0 in each layer and in the substrate
+    forward: np.ndarray      # downward field at the top
+    backward: np.ndarray     # upward field at the bottom, excluding substrate
+    reflection: np.ndarray  # amplitude in air
+    bare: np.ndarray        # amplitude transmitted into the uncovered substrate
+
+
+@dataclass(frozen=True)
+class WaveResponse:
+    wavelength: float
+    paths: BeamPaths
+    reflectivity: float
+    layer_path_um: np.ndarray
+    internal_angle: np.ndarray   # equivalent 2θ from |Q|, includes half-space as last row
+    tilt: np.ndarray             # angle of Q from surface normal, radians
+
+
+def _index_offsets(stack, wavelength, primary):
+    if not (0 < wavelength <= 10 and 0 < primary <= 10):
+        raise ValueError("Проверьте длину волны в ангстремах.")
+    critical = [layer.critical_deg for layer in stack.layers] + [stack.substrate_critical_deg]
+    mu = [layer.mu_cm for layer in stack.layers] + [stack.substrate_mu_cm]
+    # n = 1 - δ + iβ. Enter αc at λ1. Away from edges δ scales as λ².
+    delta = 2 * np.sin(np.deg2rad(critical) / 2)**2 * (wavelength / primary)**2
+    if np.any(delta >= 1):
+        raise ValueError("Проверьте длины волн и критические углы слоёв.")
+    return -delta + 1j * np.asarray(mu) * wavelength * 1e-8 / (4 * np.pi)
+
+
+def _fields(stack, angles_deg, offsets, k0):
+    """Parratt recursion followed by continuous field propagation from the air side."""
+    sine = np.sin(np.deg2rad(np.atleast_1d(angles_deg)))
+    chi = offsets * (2 + offsets)
+    square = sine**2 + chi[:, None]
+    # Limiting absorption at exact lossless critical incidence avoids a 0/0 interface.
+    normal = np.sqrt(np.where(abs(square) < 1e-14, 1e-14j, square))
+    upper = np.vstack((sine, normal[:-1]))
+    fresnel = (upper - normal) / (upper + normal)
+    thickness = np.array([layer.thickness_nm for layer in stack.layers])
+    phase = np.exp(1j * k0 * normal[:-1] * thickness[:, None])
+    reflection = fresnel.copy()
+    transmission = 1 + fresnel
+    if stack.interference:
+        for j in reversed(range(len(phase))):
+            returned = phase[j]**2 * reflection[j + 1]
+            denominator = 1 + fresnel[j] * returned
+            reflection[j] = (fresnel[j] + returned) / denominator
+            transmission[j] /= denominator
+    forward = transmission.copy()
+    for j in range(len(phase)):
+        forward[j + 1] *= forward[j] * phase[j]
+    backward = forward[:-1] * phase * reflection[1:] if stack.interference else np.zeros_like(phase)
+    bare = 2 * sine / (sine + normal[-1])
+    return Field(normal, forward, backward, reflection[0], bare)
+
+
+def reflectivity(stack, angles_deg, wavelength):
+    """Specular reflectivity versus incidence for preview, separate from the powder scan."""
+    angles = np.asarray(angles_deg, dtype=float)
+    if angles.ndim != 1 or not np.all((angles > 0) & (angles < 90)):
+        raise ValueError("Для отражения нужны углы между 0 и 90°.")
+    offsets = _index_offsets(stack, wavelength, wavelength)
+    return abs(_fields(stack, angles, offsets, 20 * np.pi / wavelength).reflection)**2
+
+
+def _mean_exp(a, b):
+    """Integral of exp(a*u + b*(1-u)) on [0,1], anchored at the less attenuated end."""
+    left = a.real >= b.real
+    top = np.where(left, a, b)
+    diff = np.where(left, b - a, a - b)
+    return np.exp(top) * np.divide(np.expm1(diff), diff, out=np.ones_like(diff), where=diff != 0)
+
+
+def _intensity_terms(field, j, kd):
+    # Three independent terms of |A exp(i kz z) + B exp(i kz (d-z))|².
+    # The fourth term is the conjugate of the cross term.
+    a, b = field.forward[j], field.backward[j]
+    v = 1j * kd * field.normal[j]
+    return ((abs(a)**2, 2 * v.real, 0.), (abs(b)**2, 0., 2 * v.real),
+            (a * b.conj(), v, v.conj()))
+
+
+def _average_product(incident, outgoing, j, kd):
+    """Depth average of |E_in E_exit|² with all standing-wave cross terms."""
+    inc = _intensity_terms(incident, j, kd)
+    out = _intensity_terms(outgoing, j, kd)
+    total = np.zeros_like(out[0][0])
+    for i, (f, a, b) in enumerate(inc):
+        for k, (g, c, d) in enumerate(out):
+            cross = (i == 2 or k == 2)
+            total += (2 if cross else 1) * (f * g * _mean_exp(a + c, b + d)).real
+            if i == k == 2:
+                total += 2 * (f * g.conj() * _mean_exp(a + c.conj(), b + d.conj())).real
+    # At a lossless critical angle the forward/backward amplitudes separately diverge.
+    # Combine the fields before squaring when both vary slowly across the layer.
+    if abs(kd * incident.normal[j, 0]) < 2:
+        slow = np.flatnonzero(abs(kd * outgoing.normal[j]) < 2)
+
+        def intensity(field, indices):
+            v = 1j * kd * field.normal[j, indices]
+            e = (field.forward[j, indices] * np.exp(v * _DEPTHS)
+                 + field.backward[j, indices] * np.exp(v * (1 - _DEPTHS)))
+            return abs(e)**2
+
+        if slow.size:
+            entrance = intensity(incident, 0)
+            for start in range(0, len(slow), 4096):
+                part = slow[start:start + 4096]
+                total[part] = (_WEIGHTS / 2) @ (entrance * intensity(outgoing, part))
+    return np.maximum(total, 0)
+
+
+def wave_response(stack, two_theta, wavelength, primary=None):
+    """Direct Bragg branch with reciprocal entrance/exit standing-wave weighting."""
+    angles = np.asarray(two_theta, dtype=float)
+    alpha = stack.incidence_deg
+    beta = angles - alpha
+    if angles.ndim != 1 or not np.all((beta > 0) & (angles <= 180)):
+        raise ValueError("Для GIXRD нужен положительный угол выхода во всём интервале.")
+    offsets = _index_offsets(stack, wavelength, wavelength if primary is None else primary)
+    k0 = 20 * np.pi / wavelength
+    inc = _fields(stack, alpha, offsets, k0)
+    out = _fields(stack, beta, offsets, k0)
+    sin_in = np.sin(np.deg2rad(alpha))
+    weights = np.array([_average_product(inc, out, j, k0 * layer.thickness_nm)
+                        * layer.thickness_nm / (1000 * sin_in) for j, layer in enumerate(stack.layers)])
+
+    # The tangential wavevector is continuous across the interfaces.
+    parallel = np.cos(np.deg2rad(alpha)) - np.cos(np.deg2rad(beta))
+    perpendicular = inc.normal.real + out.normal.real
+    internal = np.rad2deg(2 * np.arcsin(np.minimum(np.hypot(parallel, perpendicular) / 2, 1)))
+    tilt = np.arctan2(parallel, perpendicular)
+    # A measured bare reference already includes the two air/substrate transmissions.
+    relative = abs((inc.forward[-1] / inc.bare) * (out.forward[-1] / out.bare))**2
+    zi, zo = inc.normal[-1].real, out.normal[-1].real
+    # Relative semi-infinite depth integral; stable even for vanishing absorption.
+    bulk = np.divide(2 * zi * zo, (zi + zo) * sin_in * (1 + offsets[-1].real),
+                     out=np.zeros_like(zo), where=(zi + zo) > 0)
+    bulk *= abs(inc.bare * out.bare)**2
+    paths = BeamPaths(np.full_like(beta, alpha), beta, weights.sum(axis=0), relative, bulk)
+    return WaveResponse(wavelength, paths, float(abs(inc.reflection[0])**2), weights, internal, tilt)
