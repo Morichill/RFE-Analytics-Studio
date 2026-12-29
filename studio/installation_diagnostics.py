@@ -91,7 +91,8 @@ def diagnose_installation(*, data=None, archive=None, root=ROOT):
         check("archive_write", lambda: storage(archive))
     parquet = "duckdb" if platform_tag == "win-arm64" else "pyarrow.parquet"
     for module in ("PySide6.QtWidgets", "pyqtgraph", "numpy", "serial", "pyvisa", "pyvisa_py",
-                   "psutil", "zeroconf", "openpyxl", parquet):
+                   "psutil", "zeroconf", "openpyxl", parquet, "ase.io.cif", "periodictable.cromermann",
+                   "scipy.optimize", "scipy.linalg"):
         check(module, lambda name=module: import_module(name).__name__)
     check("simulator", simulator)
     return {"schema": 1, "version": VERSION, "layout": layout, "platform": platform_tag,
