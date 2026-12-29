@@ -209,13 +209,16 @@ class RietveldDialog(CalculationDialog):
         if index >= 0:
             self.phases.pop(index)
             self.textures.pop(index)
+            self.film.phase_removed(index)
             self.invalidate()
 
-    def demo(self, film=False, gixrd=False):
+    def demo(self, film=False, gixrd=False, stack=False):
         film = film or gixrd
 
         def work():
-            from .rietveld import simulated_gixrd, simulated_mixture
+            from .rietveld import simulated_gixrd, simulated_mixture, simulated_stack
+            if stack:
+                return simulated_stack()
             return simulated_gixrd() if gixrd else simulated_mixture(film=film)
 
         def ready(data):
@@ -231,9 +234,14 @@ class RietveldDialog(CalculationDialog):
                     if film else "Симулятор · Si 62 % / 3C-SiC 38 %")
             if gixrd:
                 name = "Симулятор GIXRD · Si 62 % / 3C-SiC 38 % · Cu Kα · масштаб подложки 1,25"
+            if stack:
+                name = "Волновой GIXRD · Si 62 % / 3C-SiC 38 % · прослойка 4 нм · Cu Kα"
             self.set_scan(scan, name, scan.wavelength)
-            if film:
+            if film or stack:
                 self.set_doublet(scan.doublet)
+            if stack:
+                self.film.set_stack(data[2])
+                self.show_layers.setChecked(True)
             if gixrd:
                 layer, reference = data[2:]
                 self.film.thickness.setValue(layer.thickness_nm)
@@ -288,8 +296,11 @@ class RietveldDialog(CalculationDialog):
     def invalidate(self):
         self.refinement = None
         mode = self.film.mode.currentIndex()
-        self.show_layers.setVisible(bool(mode and self.film.substrate))
-        if mode:
+        self.show_layers.setVisible(bool(mode and self.film.substrate) or mode == 3)
+        self.show_layers.setText("Вклад слоёв" if mode == 3 else "Плёнка и подложка")
+        if mode == 3:
+            self.geometry_note.setText(f"GIXRD · α {self.film.incidence.value():g}°")
+        elif mode:
             title = "GIXRD" if mode == 2 else "θ/2θ"
             if mode == 2:
                 title += f" · α {self.film.incidence.value():g}°"
@@ -307,6 +318,8 @@ class RietveldDialog(CalculationDialog):
         self.phase_table()
         self.status.setText("Доли относятся к плёнке. Проверьте μ и углы падения и выхода."
                             if mode else "Доли нормированы по выбранным кристаллическим фазам.")
+        if mode == 3:
+            self.status.setText("Проверьте порядок слоёв, αкр и μ для λ₁. Доли относятся к кристаллическим фазам плёнки.")
         if self.scan is not None:
             self.curve.plot(self.scan.angle, self.scan.intensity, pen="#56e0c3", name=tr("Измерение"))
             self.curve.enableAutoRange()
@@ -341,8 +354,16 @@ class RietveldDialog(CalculationDialog):
                         symbolPen=None, symbolBrush="#56e0c3", name=tr("Измерение"))
         self.curve.plot(result.angle, result.calculated, pen=pg.mkPen("#ffb960", width=2), name=tr("Расчёт"))
         self.curve.plot(result.angle, result.background, pen="#c1a8ff", name=tr("Фон"))
+        if result.layer_curves is not None and self.show_layers.isChecked():
+            active = [j for j, layer in enumerate(result.geometry.layers) if layer.phase != -1]
+            for index, j in enumerate(active):
+                color = pg.intColor(index, hues=len(active), values=1, minHue=190, maxHue=357,
+                                    sat=145, maxValue=250)
+                name = tr("Слой {0}").format(j + 1) if len(active) <= 6 else None
+                self.curve.plot(result.angle, result.layer_curves[j], pen=pg.mkPen(color, width=1.5), name=name)
         if result.substrate_curve is not None and self.show_layers.isChecked():
-            self.curve.plot(result.angle, result.contributions.sum(axis=1), pen="#81caff", name=tr("Плёнка"))
+            if result.layer_curves is None:
+                self.curve.plot(result.angle, result.contributions.sum(axis=1), pen="#81caff", name=tr("Плёнка"))
             self.curve.plot(result.angle, result.substrate_curve, pen=pg.mkPen("#ff87ad", width=1.5),
                             name=tr("Подложка"))
         if result.emission is not None and self.show_emission.isChecked():
@@ -359,7 +380,9 @@ class RietveldDialog(CalculationDialog):
         metrics = (f"Rp {result.rp:.2%}   ·   Rwp {result.rwp:.2%}   ·   "
                    f"√(ΣwΔ²/ν) {result.gof:.3g}   ·   FWHM {result.fwhm:.4f}°   ·   "
                    f"η {result.eta:.3f}   ·   Δ2θ {result.zero:+.4f}°")
-        if result.paths:
+        if result.waves:
+            metrics += f"   ·   R₁ {result.waves[0].reflectivity:.3%}"
+        elif result.paths:
             transmission = result.paths.transmission
             metrics += f"   ·   T {transmission.min():.2%}–{transmission.max():.2%}"
         if result.substrate:
@@ -367,6 +390,8 @@ class RietveldDialog(CalculationDialog):
         self.metrics.setText(metrics)
         self.metrics.setToolTip("T показывает долю сигнала подложки, прошедшую через плёнку."
                                 if result.paths else "")
+        if result.waves:
+            self.metrics.setToolTip("R₁ — зеркальное отражение при заданном угле падения для λ₁.")
         self.status.setText(result.uncertainty_note or
                             "1σ учитывает статистику и корреляции параметров. Систематические ошибки не включены.")
         self.export.setEnabled(True)

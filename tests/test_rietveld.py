@@ -316,6 +316,95 @@ C 0.1 0.2 0.3 0.5 0.01
         self.assertFalse(dialog.export.isEnabled())
         self.assertFalse(dialog.residual.listDataItems())
 
+    def test_wave_gixrd_editor_preview_fit_export_and_reset(self):
+        from studio.stack_editor import StackEditor
+        dialog, root, wait = self.simulator_dialog("en")
+        controls = dialog.film
+        controls.stack_demo.click()
+        wait()
+        self.assertEqual(controls.mode.currentText(), "Wave GIXRD", dialog.status.text())
+        self.assertTrue(controls.edit.isVisible())
+        self.assertFalse(controls.thickness.isVisible())
+        self.assertEqual(controls.incidence.value(), 0.255)
+        stack = controls.stack
+        dialog.calculate.click()
+        wait()
+        self.assertTrue(dialog.export.isEnabled(), dialog.status.text())
+        self.assertIn("R₁", dialog.metrics.text())
+        self.assertEqual([item.name() for item in dialog.curve.listDataItems()][-2:], ["Layer 1", "Layer 3"])
+        dialog.show_layers.click()
+        self.assertEqual(len(dialog.curve.listDataItems()), 3)
+        out = root / "layers.csv"
+        with patch("studio.rietveld_dialog.QFileDialog.getSaveFileName", return_value=(str(out), "")):
+            dialog.export.click()
+        with out.open(encoding="utf-8-sig", newline="") as stream:
+            rows = list(csv.reader(stream, delimiter=";"))
+        settings = dict(zip(rows[0][::2], rows[0][1::2]))
+        self.assertEqual(settings["geometry"], "GIXRD_wave")
+        self.assertEqual(settings["layer_count"], "3")
+        self.assertEqual(settings["interference"], "True")
+        self.assertAlmostEqual(float(settings["reflectivity_1"]), 0.69653, places=4)
+        self.assertEqual([row[-1] for row in rows[8:11]], ["1", "spacer", "2"])
+        point = dict(zip(rows[-len(dialog.scan.angle) - 1], map(float, rows[-1])))
+        self.assertAlmostEqual(point["layer_1"] + point["layer_3"], point["film"])
+        self.assertEqual(point["layer_2"], 0)
+        self.assertGreater(point["layer_1_shift_1_deg"], 0.1)
+        self.assertGreater(point["layer_3_path_2_um"], 0)
+
+        def cancel(editor):
+            self.assertEqual(len(editor.preview.listDataItems()), 2)
+            self.assertEqual(editor.grid.rowCount(), 3)
+            editor.depth.setValue(95)
+            editor.add.click()
+            self.assertEqual(editor.grid.rowCount(), 4)
+            editor.down.click()
+            self.assertEqual(editor.layers[1].phase, -1)
+            editor.up.click()
+            editor.remove.click()
+            editor.reject()
+            return editor.result()
+
+        with patch.object(StackEditor, "exec", cancel):
+            controls.edit_stack()
+        self.assertIs(controls.stack, stack)
+        self.assertTrue(dialog.export.isEnabled())
+
+        def apply(editor):
+            editor.phase.setCurrentIndex(1)
+            self.assertFalse(editor.apply.isEnabled())
+            self.assertIn("CIF", editor.status.text())
+            editor.phase.setCurrentIndex(2)
+            editor.angle.setValue(0.20)
+            editor.interference.click()
+            self.assertEqual(len(editor.preview.listDataItems()), 1)
+            editor.critical_sub.setValue(0.28)
+            editor.apply.click()
+            return editor.result()
+
+        with patch.object(StackEditor, "exec", apply):
+            controls.edit_stack()
+        self.assertFalse(dialog.export.isEnabled())
+        self.assertFalse(controls.stack.interference)
+        self.assertEqual(controls.stack.substrate_critical_deg, 0.28)
+        self.assertEqual(controls.inputs()[0].incidence_deg, 0.20)
+        dialog.summary.setCurrentCell(0, 0)
+        dialog.remove_phase()
+        self.assertEqual([layer.phase for layer in controls.stack.layers], [-1, -1, 0])
+        dialog.set_scan(dialog.scan, "scan", CU_KA.alpha1)
+        self.assertIsNone(controls.stack)
+        controls.mode.setCurrentIndex(3)
+        dialog.calculate.click()
+        self.assertIn("Layers", dialog.status.text())
+
+        def accept_defaults(editor):
+            editor.apply.click()
+            return editor.result()
+
+        with patch.object(StackEditor, "exec", accept_defaults):
+            controls.edit_stack()
+        self.assertEqual(len(controls.stack.layers), 1)
+        self.assertIsNone(controls.stack.layers[0].phase)
+
     def test_gixrd_dialog_and_export(self):
         dialog, root, wait = self.simulator_dialog("en")
         layer = dialog.film
