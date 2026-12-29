@@ -159,7 +159,7 @@ def _xml(data):
     return Scan(x, y, float(wave) if wave else None, doublet, incidence)
 
 
-def _text(data, uxd):
+def _text(data, uxd, *, xrr=False):
     text = data.decode("utf-8-sig", errors="replace")
     if "\0" in text:
         raise ValueError("Ожидается текстовый экспорт 2θ и интенсивности.")
@@ -194,7 +194,7 @@ def _text(data, uxd):
             if mode == "counts":
                 counts.extend(values)
             elif len(values) in (2, 3):
-                rows.append(values[:2])
+                rows.append(values if xrr else values[:2])
             else:
                 raise ValueError
         except ValueError:
@@ -204,11 +204,15 @@ def _text(data, uxd):
     doublet = _doublet(fields.get("_WL1"), fields.get("_WL2"), fields.get("_WLRATIO"))
     incidence = _fixed_angle(fields.get("_THETA")) if fields.get("_DRIVE") in ("2THETA", "DETECTOR") else None
     if mode == "counts" and "_START" in fields and "_STEPSIZE" in fields:
-        return _series(float(fields["_START"]), float(fields["_STEPSIZE"]), counts, wave, doublet, incidence)
+        scan = _series(float(fields["_START"]), float(fields["_STEPSIZE"]), counts, wave, doublet, incidence)
+        return (scan, None) if xrr else scan
     if not rows:
         raise ValueError("Не найдены пары 2θ и интенсивности.")
-    x, y = np.asarray(rows).T
-    return Scan(x, y, wave, doublet, incidence)
+    if xrr and any(len(row) != len(rows[0]) for row in rows):
+        raise ValueError("Для XRR используйте одинаковое число столбцов во всех строках.")
+    x, y, *extra = np.asarray(rows).T
+    scan = Scan(x, y, wave, doublet, incidence)
+    return (scan, extra[0] if extra else None) if xrr else scan
 
 
 def load_scan(path):

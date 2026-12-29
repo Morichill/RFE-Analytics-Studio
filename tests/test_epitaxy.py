@@ -1,5 +1,6 @@
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event
 import unittest
 
@@ -8,9 +9,11 @@ import numpy as np
 from studio.crystal import read_cif
 from studio.diffraction_io import CU_KA, Scan
 from studio.epitaxy import (ScanInput, Superlattice, coherent_wave, epitaxy_rows, fit_epitaxy,
-                            fit_epitaxy_series, satellite_positions, simulate_profile, simulated_superlattice)
-from studio.gixrd_optics import Layer, Stack
+                            fit_epitaxy_series, satellite_positions, simulate_profile, simulated_superlattice,
+                            simulated_xrr)
+from studio.gixrd_optics import Layer, Stack, reflectivity
 from studio.epitaxy_refinement import LayerVariable, ParameterSpace, suggested_variables, update_stack
+from studio.xrr import XrrInput, XrrProfile, load_xrr
 
 
 WAVE = CU_KA.alpha1
@@ -258,3 +261,61 @@ class StructureRefinementTests(unittest.TestCase):
         for scan in malformed:
             with self.subTest(scan=scan.name), self.assertRaisesRegex(ValueError, scan.name):
                 fit_epitaxy_series((base, scan), self.phases, self.truth, self.model, **self.kwargs)
+
+    def test_xrr_reduces_joint_parameter_uncertainties(self):
+        scan, *_ = simulated_superlattice()
+        start = update_stack(self.truth, self.variables, [5.16, 0.33, -0.12, 3.89, 0.44, 1.90, 0.13])
+        single = fit_epitaxy(scan, self.phases, start, self.model, **self.kwargs, variables=self.variables)
+        data = simulated_xrr()
+        result = fit_epitaxy_series((ScanInput("GIXRD", scan, 2.5),), self.phases, start, self.model,
+                                    **self.kwargs, variables=self.variables, xrr=(data,))
+        self.assertEqual(len(result.scans), 1)
+        xrr, = result.xrr
+        report = result.refinement
+        self.assertLess(report.final_rwp, .013)
+        self.assertLess(xrr.fit.rwp, .008)
+        self.assertAlmostEqual(result.period_nm, 9, delta=.005)
+        self.assertAlmostEqual(result.geometry.substrate_roughness_nm, .2, delta=.035)
+        self.assertAlmostEqual(result.geometry.layers[1].strain_pct, 1.8, delta=.02)
+        self.assertLess(report.estimates[-1].stderr, single.refinement.estimates[-1].stderr / 3)
+        self.assertLess(report.estimates[0].stderr, single.refinement.estimates[0].stderr / 3)
+        self.assertAlmostEqual(xrr.fit.scale, 1.2e6, delta=15000)
+        weighted_error = np.sum(result.difference**2 / np.maximum(scan.intensity, 1))
+        weighted_error += np.sum((xrr.fit.difference / xrr.sigma)**2)
+        weighted_data = np.sum(scan.intensity**2 / np.maximum(scan.intensity, 1))
+        weighted_data += np.sum((xrr.fit.observed / xrr.sigma)**2)
+        self.assertAlmostEqual(report.final_rwp, np.sqrt(weighted_error / weighted_data))
+        rows = list(epitaxy_rows(result, self.phases, True))
+        self.assertIn(("xrr_count", 1), rows)
+        self.assertIn(("XRR", data.name), rows)
+        self.assertAlmostEqual(rows[-1][-2], xrr.fit.difference[-1])
+
+    def test_xrr_axes_footprint_and_uncertainty_import(self):
+        alpha = np.linspace(.11, 2.4, 201)
+        qz = 4 * np.pi * np.sin(np.deg2rad(alpha)) / WAVE
+        signal = reflectivity(self.truth, alpha, WAVE, self.model.repeats)
+        footprint = np.minimum(1, np.sin(np.deg2rad(alpha)) / np.sin(np.deg2rad(.17)))
+        y = 0.9 * signal * footprint + 3e-7
+        sigma = np.hypot(.04 * y, 1e-7)
+        with TemporaryDirectory() as work:
+            path = Path(work) / "sample.xrr"
+            np.savetxt(path, np.column_stack((qz, y, sigma)), header="Qz R sigma")
+            data = replace(load_xrr(path), axis="qz", footprint_deg=.17)
+            path.write_text("0.1 1 0.1\n0.2 0.9\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_xrr(path)
+        np.testing.assert_allclose(data.uncertainty, sigma)
+        for horizontal, axis in ((qz, "qz"), (alpha, "theta"), (2 * alpha, "two_theta")):
+            profile = XrrProfile(replace(data, scan=Scan(horizontal, y), axis=axis), WAVE)
+            np.testing.assert_allclose(profile.alpha, alpha)
+            fit = profile.fit(self.truth, self.model.repeats)
+            self.assertAlmostEqual(fit.scale, .9, places=10)
+            self.assertAlmostEqual(fit.background, 3e-7, places=12)
+        blurred = XrrProfile(replace(data, resolution_deg=.025), WAVE)
+        self.assertGreater(np.max(abs(blurred.reflectivity(self.truth, self.model.repeats) - signal * footprint)), .01)
+        normalized = replace(data, uncertainty=None, normalized=True)
+        np.testing.assert_allclose(normalized.sigma(), np.hypot(.03 * y, 1e-6))
+        with self.assertRaises(ValueError):
+            replace(data, uncertainty=np.zeros_like(sigma)).sigma()
+        with self.assertRaises(ValueError):
+            blurred.fit(replace(self.truth, interference=False), self.model.repeats)

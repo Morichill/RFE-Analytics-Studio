@@ -16,6 +16,7 @@ from .epitaxy_refinement import ParameterSpace, StructureReport, optimize_stack,
 from .file_io import csv_text
 from .gixrd_optics import Layer, Stack, _fields, _index_offsets, _mean_exp
 from .localization import tr
+from .xrr import XrrComparison, XrrFit, XrrInput, XrrProfile
 
 
 @dataclass(frozen=True)
@@ -64,6 +65,7 @@ class EpitaxialFit:
     ratio: float
     refinement: StructureReport | None = None
     scans: tuple["ScanComparison", ...] = ()
+    xrr: tuple[XrrComparison, ...] = ()
 
     @property
     def difference(self):
@@ -91,7 +93,7 @@ class ScanComparison:
 
 @dataclass(frozen=True)
 class _SeriesEvaluation:
-    fits: tuple[EpitaxialFit, ...]
+    fits: tuple[EpitaxialFit | XrrFit, ...]
     rwp: float
 
     @property
@@ -280,17 +282,18 @@ def fit_epitaxy(scan, phases, geometry, model, wavelength, *, fwhm, eta, zero=0,
 
 def fit_epitaxy_series(scans, phases, geometry, model, wavelength, *, fwhm, eta, zero=0,
                        wavelength2=None, ratio=0.5, poisson=True, limits=None, variables=(), progress=None,
-                       cancel=None):
-    """Fit one structure with an independent nonnegative scale and affine background per scan."""
+                       cancel=None, xrr=()):
+    """Fit shared geometry with independent scales and backgrounds for GIXRD and specular XRR."""
     scans = tuple(scans)
+    xrr = tuple(xrr)
     if not scans:
         raise ValueError("Добавьте хотя бы один GIXRD-скан.")
-    joint = len(scans) > 1
+    joint = len(scans) > 1 or bool(xrr)
     for entry in scans:
         if not 0 < entry.incidence_deg < 90:
             raise _scan_error(entry, ValueError("Проверьте угол падения в градусах."))
     angles_deg = [s.incidence_deg for s in scans]
-    if joint and np.isclose(max(angles_deg), min(angles_deg), rtol=0, atol=0.00005):
+    if len(scans) > 1 and not xrr and np.isclose(max(angles_deg), min(angles_deg), rtol=0, atol=0.00005):
         raise ValueError("Для совместного уточнения нужны разные углы падения.")
     space = ParameterSpace(geometry, variables, model.repeats) if variables else None
     envelope = space.thickest if space else geometry
@@ -315,14 +318,26 @@ def fit_epitaxy_series(scans, phases, geometry, model, wavelength, *, fwhm, eta,
         weight = 1 / np.sqrt(np.maximum(y, 1)) if poisson else np.ones_like(y)
         prepared.append((entry, x, y, weight, grid))
 
-    weights = np.concatenate([item[3] for item in prepared])
-    norm = np.linalg.norm(np.concatenate([y * weight for _, _, y, weight, _ in prepared]))
+    xrr_profiles = []
+    max_depth = model.repeats * sum(layer.thickness_nm for layer in envelope.layers)
+    for data in xrr:
+        try:
+            xrr_profiles.append(XrrProfile(data, wavelength, max_depth))
+        except ValueError as exc:
+            raise ValueError(f"{data.name} · XRR · {tr(str(exc))}") from exc
+
+    weights = np.concatenate([item[3] for item in prepared] + [p.weight for p in xrr_profiles])
+    observations = np.concatenate([item[2] for item in prepared] + [p.data.scan.intensity for p in xrr_profiles])
+    norm = np.linalg.norm(observations * weights)
+
+    def check_cancelled():
+        if cancel is not None and cancel.is_set():
+            raise ValueError("Уточнение остановлено. Исходная структура сохранена.")
 
     def evaluate(stack):
         fits = []
         for entry, x, y, weight, grid in prepared:
-            if cancel is not None and cancel.is_set():
-                raise ValueError("Уточнение остановлено. Исходная структура сохранена.")
+            check_cancelled()
             optical = replace(stack, incidence_deg=entry.incidence_deg)
             try:
                 waves = simulate_profile(x, optical, phases, model, wavelength, fwhm=fwhm, eta=eta, zero=zero,
@@ -330,15 +345,23 @@ def fit_epitaxy_series(scans, phases, geometry, model, wavelength, *, fwhm, eta,
                 fits.append(_project_profile(x, y, weight, waves, optical, model, zero, fwhm, eta, ratio))
             except ValueError as exc:
                 raise _scan_error(entry, exc) from exc
+        for profile in xrr_profiles:
+            check_cancelled()
+            try:
+                fits.append(profile.fit(stack, model.repeats))
+            except ValueError as exc:
+                raise ValueError(f"{profile.data.name} · XRR · {tr(str(exc))}") from exc
         combined = np.linalg.norm(np.concatenate([fit.difference for fit in fits]) * weights) / norm
         return _SeriesEvaluation(tuple(fits), float(combined))
 
     if space:
-        final, initial, report = optimize_stack(space, evaluate, weights, progress, cancel, 3 * len(scans))
+        linear_count = 3 * len(scans) + 2 * len(xrr)
+        final, initial, report = optimize_stack(space, evaluate, weights, progress, cancel, linear_count)
     else:
         final = initial = evaluate(geometry)
         report = None
-    for entry, fit in zip(scans, final.fits, strict=True):
+    n = len(scans)
+    for entry, fit in zip(scans, final.fits[:n], strict=True):
         if fit.scale <= 0:
             error = ValueError("Нет положительного вклада сверхрешётки. Проверьте период, hkl и положение пика.")
             raise _scan_error(entry, error)
@@ -346,8 +369,14 @@ def fit_epitaxy_series(scans, phases, geometry, model, wavelength, *, fwhm, eta,
     if not joint:
         return replace(primary, refinement=report)
     details = tuple(ScanComparison(entry.name, fit, start.calculated, start.rwp)
-                    for entry, fit, start in zip(scans, final.fits, initial.fits, strict=True))
-    return replace(primary, refinement=report, scans=details)
+                    for entry, fit, start in zip(scans, final.fits[:n], initial.fits[:n], strict=True))
+    reflections = []
+    for profile, fit, start in zip(xrr_profiles, final.fits[n:], initial.fits[n:], strict=True):
+        if fit.scale <= 0:
+            raise ValueError(tr("В скане XRR {0} не найден положительный вклад отражения.").format(profile.data.name))
+        reflections.append(XrrComparison(profile.data, fit, profile.wavelength, profile.sigma,
+                                         start.calculated, start.rwp))
+    return replace(primary, refinement=report, scans=details, xrr=tuple(reflections))
 
 
 def _scan_error(entry, error):
@@ -419,8 +448,27 @@ def epitaxy_rows(result, phases, poisson):
             yield ()
             yield ("scan", csv_text(entry.name), "incidence_deg", entry.fit.geometry.incidence_deg)
             yield from _profile_rows(entry.fit, entry.initial_curve)
-        return
-    yield from _profile_rows(result, result.refinement.initial_curve if result.refinement else None)
+    else:
+        yield from _profile_rows(result, result.refinement.initial_curve if result.refinement else None)
+    if result.xrr:
+        yield ()
+        yield ("xrr_count", len(result.xrr))
+        yield ("XRR", "wavelength_A", "input_axis", "error_model", "FWHM_alpha_deg", "footprint_alpha_deg",
+               "points", "initial_Rwp", "refined_Rwp", "scale", "background")
+        for entry in result.xrr:
+            data, fit = entry.data, entry.fit
+            errors = "supplied_1sigma" if data.uncertainty is not None else "relative_floor" if data.normalized else "counting"
+            yield (csv_text(data.name), entry.wavelength, data.axis, errors, data.resolution_deg, data.footprint_deg,
+                   len(fit.angle), entry.initial_rwp, fit.rwp, fit.scale, fit.background)
+        for entry in result.xrr:
+            fit = entry.fit
+            yield ()
+            yield ("XRR", csv_text(entry.data.name))
+            yield ("alpha_deg", "qz_A-1", "observed", "sigma", "calculated", "initial_calculated", "obs_minus_calc",
+                   "instrument_reflectivity")
+            qz = 4 * np.pi * np.sin(np.deg2rad(fit.angle)) / entry.wavelength
+            yield from zip(fit.angle, qz, fit.observed, entry.sigma, fit.calculated, entry.initial_curve, fit.difference,
+                           fit.reflectivity)
 
 
 def _profile_rows(result, initial_curve):
@@ -455,3 +503,14 @@ def simulated_superlattice(seed=42, *, incidence_deg=2.5):
     y = 35 + (x - 51) * 2 + 30000 * signal / signal.max()
     counts = np.random.default_rng(seed).poisson(y).astype(float)
     return Scan(x, counts, CU_KA.alpha1, CU_KA, stack.incidence_deg), phases, stack, model
+
+
+def simulated_xrr(seed=45):
+    _, _, stack, model = simulated_superlattice()
+    alpha = np.linspace(0.10, 4.2, 601)
+    data = XrrInput("Si-SiGe-XRR", Scan(2 * alpha, np.linspace(1., 0., len(alpha)), CU_KA.alpha1),
+                    resolution_deg=0.012, footprint_deg=0.15)
+    # Use the same angle resolution as the fit, on the true stack.
+    signal = XrrProfile(data, CU_KA.alpha1).reflectivity(stack, model.repeats)
+    counts = np.random.default_rng(seed).poisson(1.2e6 * signal + 9).astype(float)
+    return replace(data, scan=replace(data.scan, intensity=counts))

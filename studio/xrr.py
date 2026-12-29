@@ -1,0 +1,153 @@
+"""Specular XRR profiles and the per-scan scale/background projection."""
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+from scipy.optimize import nnls
+from scipy.signal import fftconvolve
+
+from .diffraction_io import MAX_BYTES, Scan, _text, load_scan
+from .gixrd_optics import _fields, _index_offsets
+
+
+AXES = ("two_theta", "theta", "qz")
+
+
+@dataclass(frozen=True)
+class XrrInput:
+    name: str
+    scan: Scan
+    uncertainty: np.ndarray | None = None
+    axis: str = "two_theta"
+    normalized: bool = False
+    resolution_deg: float = 0.0  # FWHM in incidence angle
+    footprint_deg: float = 0.0   # incidence angle where the beam first fits on the sample
+
+    def coordinates(self, wavelength):
+        x = self.scan.angle
+        if self.axis == "theta":
+            alpha = x
+        elif self.axis == "two_theta":
+            alpha = x / 2
+        elif self.axis == "qz" and np.all(x < 4 * np.pi / wavelength):
+            alpha = np.rad2deg(np.arcsin(x * wavelength / (4 * np.pi)))
+        else:
+            raise ValueError("Проверьте координату XRR и длину волны.")
+        if not np.all((alpha > 0) & (alpha < 90)):
+            raise ValueError("Проверьте диапазон XRR. Нужен угол падения между 0 и 90°.")
+        return alpha
+
+    def sigma(self):
+        y = self.scan.intensity
+        if len(y) < 20 or np.ptp(y) <= 0 or y.min() < 0:
+            raise ValueError("Для XRR нужно не менее 20 точек с неотрицательным переменным сигналом.")
+        if self.uncertainty is not None:
+            sigma = np.asarray(self.uncertainty, dtype=float)
+            if sigma.shape != y.shape or not np.all(np.isfinite(sigma) & (sigma > 0)):
+                raise ValueError("В третьем столбце XRR нужны положительные конечные 1σ.")
+            return sigma
+        if self.normalized:
+            # Approximate reflectivity error for a two-column export without error bars.
+            return np.hypot(0.03 * y, 1e-6)
+        return np.sqrt(np.maximum(y, 1))
+
+
+@dataclass(frozen=True)
+class XrrFit:
+    angle: np.ndarray
+    observed: np.ndarray
+    calculated: np.ndarray
+    reflectivity: np.ndarray
+    scale: float
+    background: float
+    rwp: float
+
+    @property
+    def difference(self):
+        return self.observed - self.calculated
+
+
+@dataclass(frozen=True)
+class XrrComparison:
+    data: XrrInput
+    fit: XrrFit
+    wavelength: float
+    sigma: np.ndarray
+    initial_curve: np.ndarray
+    initial_rwp: float
+
+
+def load_xrr(path):
+    path = Path(path)
+    if path.suffix.lower() in (".xml", ".xrdml", ".brml", ".raw", ".uxd"):
+        return XrrInput(path.name, load_scan(path))
+    if path.stat().st_size > MAX_BYTES:
+        raise ValueError("Скан превышает 64 МиБ.")
+    scan, sigma = _text(path.read_bytes(), False, xrr=True)
+    return XrrInput(path.name, scan, sigma)
+
+
+class XrrProfile:
+    def __init__(self, data, primary, max_depth_nm=None):
+        self.data = data
+        self.primary = primary
+        self.wavelength = data.scan.wavelength or primary
+        self.alpha = data.coordinates(self.wavelength)
+        self.sigma = data.sigma()
+        self.weight = 1 / self.sigma
+        if not (0 <= data.resolution_deg <= 1 and 0 <= data.footprint_deg <= 10):
+            raise ValueError("Проверьте ширину разрешения и угол полного освещения в XRR.")
+        self.resolution = self._grid(max_depth_nm) if data.resolution_deg and max_depth_nm is not None else None
+
+    def _grid(self, depth_nm):
+        sigma = self.data.resolution_deg / np.sqrt(8 * np.log(2))
+        fringe_step = np.rad2deg(self.wavelength / (20 * depth_nm)) / 10
+        step = min(fringe_step, sigma / 4)
+        first = max(1e-7, self.alpha[0] - 5 * sigma)
+        last = min(90 - 1e-7, self.alpha[-1] + 5 * sigma)
+        if not step > (last - first) / 200_000:
+            raise ValueError("Слишком плотная сетка XRR. Сократите диапазон или задайте измеренное разрешение.")
+        angles = np.linspace(first, last, int(np.ceil((last - first) / step)) + 1)
+        dx = angles[1] - angles[0]
+        half = min(int(np.ceil(5 * sigma / dx)), len(angles))
+        kernel = np.exp(-0.5 * (np.arange(-half, half + 1) * dx / sigma)**2)
+        kernel /= kernel.sum()
+        # Near zero incidence, normalize by the part of the resolution function in range.
+        return angles, kernel, fftconvolve(np.ones_like(angles), kernel, mode="same")
+
+    def reflectivity(self, stack, repeats):
+        if not stack.interference:
+            raise ValueError("Для XRR включите многократные отражения в настройках слоёв.")
+        layers = stack.repeated(repeats)
+        resolution = self.resolution
+        if resolution is None and self.data.resolution_deg:
+            resolution = self._grid(sum(layer.thickness_nm for layer in layers))
+        angles = resolution[0] if resolution else self.alpha
+        offsets = _index_offsets(stack, self.wavelength, self.primary)
+        k0 = 20 * np.pi / self.wavelength
+        block = 200_000 // len(layers)
+        signal = np.empty_like(angles)
+        for start in range(0, len(signal), block):
+            part = slice(start, start + block)
+            fields = _fields(stack, angles[part], offsets, k0, repeats)
+            signal[part] = abs(fields.reflection)**2
+        if self.data.footprint_deg:
+            signal *= np.minimum(1, np.sin(np.deg2rad(angles)) /
+                                 np.sin(np.deg2rad(self.data.footprint_deg)))
+        if resolution:
+            _, kernel, norm = resolution
+            blurred = np.maximum(0, fftconvolve(signal, kernel, mode="same") / norm)
+            return np.interp(self.alpha, angles, blurred)
+        return signal
+
+    def fit(self, stack, repeats):
+        reflectivity = self.reflectivity(stack, repeats)
+        y = self.data.scan.intensity
+        peak = reflectivity.max()
+        if not np.isfinite(peak) or peak <= 1e-20:
+            raise ValueError("Нет сигнала XRR. Проверьте оптические параметры и диапазон углов.")
+        design = np.column_stack((reflectivity / peak, np.ones_like(y)))
+        scale, background = nnls(design * self.weight[:, None], y * self.weight)[0]
+        calc = design @ [scale, background]
+        rwp = np.linalg.norm((calc - y) * self.weight) / np.linalg.norm(y * self.weight)
+        return XrrFit(self.alpha, y, calc, reflectivity, float(scale / peak), float(background), float(rwp))
