@@ -310,7 +310,10 @@ class StructureFitDialog(CalculationDialog):
         self.incidence.setEnabled(0 < index < len(self.scans))
         self.xrr_controls.setVisible(is_xrr)
         self.curve.clear()
-        self.curve.setLogMode(y=is_xrr)
+        if self.curve.getAxis("left").logMode != is_xrr:
+            # The linear range can contain counts too large to interpret as log coordinates.
+            self.curve.setYRange(0, 1, padding=0)
+            self.curve.setLogMode(y=is_xrr)
         self.curve.setLabel("bottom", "α, °" if is_xrr else "2θ, °")
         self.curve.setLabel("left", "R" if is_xrr and self.xrr[index - len(self.scans)].normalized else "Интенсивность")
         if is_xrr:
