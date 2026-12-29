@@ -9,6 +9,18 @@ Version 1.11.0. Each live or demo bench keeps its own connections, plans and mea
 3. Open Results, select the completed run and open a series. The project folder holds the data and run log.
 4. Choose Help → Start a guided session and follow First run. Press F1 for help with the current screen.
 
+## Diffraction
+
+Open **Analysis → Diffraction · XRD and SAED**. No live instruments are required. Select the local folder containing `PDF2.DAT` or the root containing `Pcpdfwin/PDF2`. Studio remembers this location, reads active cards in the 80-byte PDF‑2 1999 format and builds an in-memory reflection index on first comparison. Search by card number, formula or name. Reference rings use reciprocal angstroms unless a camera constant is available.
+
+- **Open XRD** reads one increasing 2θ scan in degrees up to 64 MiB from Bruker RAW1.01, coupled RAW4.00, UXD, single-scan BRML with five-field Datum records, XRDML, XY, XYE, CSV, TXT or DAT. Supply angle and intensity in the first two text columns. Export individual ranges as XY. Check λ in Å, especially when Studio defaults to 1.5406 Å. First-order d = λ / (2 sin θ).
+- **SAED image** reads PNG, TIFF, JPEG or BMP up to 64 MP. Click the beam centre, mask its radius and enter K in Å·px, or calibrate by clicking a known ring and entering d in Å. In the small-angle approximation d = K / R. Choose Measure spot to inspect individual reflections.
+- **Micrograph FFT** takes the HRTEM pixel pitch in Å/px. Studio applies a Hann window to a central square of side N up to 4096 pixels and uses K = N × pitch. Use square pixels. Image analysis averages complete circles and matches ring positions. It does not determine the zone axis or composition from electron intensities.
+
+Set the peak threshold and relative d tolerance, then calculate. Up to 100 strong peaks are used. Select candidates to compare the teal measurement with orange reference lines and review d errors and possible hkl assignments. At least two peak matches are required. Residual candidates use peaks unexplained by the leading XRD match. Compare scores within each group only.
+
+Check two to six XRD phases and estimate their proportions. Nonnegative least squares fits the matched peak heights. Signal fractions are normalized fit coefficients. Mass fractions are estimated among the selected crystalline phases only when all cards have RIR values, by dividing coefficients by RIR and normalizing again. Check the relative residual, missing strong lines, preferred orientation, peak overlap and calibration. This preliminary estimate excludes amorphous content and does not perform Rietveld refinement. Export CSV to record settings, peak matches and mixture results.
+
 ## Workbench
 
 Select the operating mode and scan for instruments. Wait for protocol verification. Use the snapshot to check readings from the detected instruments.
