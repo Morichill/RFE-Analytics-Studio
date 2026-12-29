@@ -13,6 +13,37 @@ WAVE = CU_KA.alpha1
 
 
 class OpticsTests(unittest.TestCase):
+    def test_rough_surface_and_buried_interface_match_nevot_croce(self):
+        angles = np.array([0.32, 0.53, 0.7, 1.2])
+        sine = np.sin(np.deg2rad(angles))
+        normal = np.sqrt(sine**2 - np.sin(np.deg2rad(0.22))**2)
+        sigma = 0.65
+        k = 20 * np.pi / WAVE
+        smooth = ((sine - normal) / (sine + normal))**2
+        expected = smooth * np.exp(-4 * k**2 * sine * normal * sigma**2)
+        top = Stack(0.32, (Layer(20, 0.22, 0, roughness_nm=sigma),), 0.22, 0)
+        buried = Stack(0.32, (Layer(10, 0, 0),), 0.22, 0, substrate_roughness_nm=sigma)
+        for model in (top, buried):
+            np.testing.assert_allclose(reflectivity(model, angles, WAVE), expected, rtol=1e-10)
+        flat = replace(buried, substrate_roughness_nm=0)
+        np.testing.assert_allclose(reflectivity(flat, angles, WAVE), smooth, rtol=1e-10)
+        self.assertFalse(np.allclose(wave_response(flat, [30, 45], WAVE).layer_path_um,
+                                     wave_response(buried, [30, 45], WAVE).layer_path_um))
+        for bad in (-1, 5.2, np.nan, np.inf):
+            with self.assertRaises(ValueError):
+                replace(flat, substrate_roughness_nm=bad)
+        with self.assertRaises(ValueError):
+            replace(flat, layers=(Layer(1, 0, 0), Layer(2, 0.2, 0, roughness_nm=0.6)))
+
+    def test_repeated_rough_stack_is_explicit_stack(self):
+        cell = (Layer(3, 0.19, 50, 0, 0.2), Layer(6, 0.24, 150, 1, 0.4))
+        stack = Stack(0.24, cell, 0.26, 180, substrate_roughness_nm=0.3)
+        alpha = np.linspace(0.1, 1.5, 600)
+        np.testing.assert_allclose(reflectivity(stack, alpha, WAVE, 8),
+                                   reflectivity(replace(stack, layers=cell * 8), alpha, WAVE))
+        with self.assertRaises(ValueError):
+            reflectivity(stack, alpha, WAVE, 129)
+
     def test_uniform_medium_fresnel_and_subcritical_decay(self):
         # A fictitious boundary inside a half-space cannot change its reflectivity.
         stack = Stack(0.15, (Layer(20, 0.22, 0),), 0.22, 0)

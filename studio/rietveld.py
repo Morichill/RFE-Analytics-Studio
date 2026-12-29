@@ -398,7 +398,8 @@ def refinement_rows(result, phases, wavelength, poisson):
         if result.waves:
             layer = ["geometry", "GIXRD_wave", "incidence_deg", angle, "layer_count", len(geometry.layers),
                      "interference", geometry.interference, "substrate_critical_deg", geometry.substrate_critical_deg,
-                     "substrate_mu_cm-1", geometry.substrate_mu_cm]
+                     "substrate_mu_cm-1", geometry.substrate_mu_cm,
+                     "substrate_roughness_nm", geometry.substrate_roughness_nm]
             for k, response in enumerate(result.waves, 1):
                 layer.extend((f"reflectivity_{k}", response.reflectivity))
         else:
@@ -430,10 +431,10 @@ def refinement_rows(result, phases, wavelength, poisson):
     yield ()
     extra = {}
     if result.waves:
-        yield ("layer_top_down", "thickness_nm", "critical_deg", "mu_cm-1", "phase_index_1based")
+        yield ("layer_top_down", "thickness_nm", "critical_deg", "mu_cm-1", "top_roughness_nm", "phase_index_1based")
         for j, film in enumerate(geometry.layers, 1):
             phase = "all" if film.phase is None else "spacer" if film.phase == -1 else film.phase + 1
-            yield (j, film.thickness_nm, film.critical_deg, film.mu_cm, phase)
+            yield (j, film.thickness_nm, film.critical_deg, film.mu_cm, film.roughness_nm, phase)
             extra[f"layer_{j}"] = result.layer_curves[j - 1]
         yield ()
         for k, response in enumerate(result.waves, 1):

@@ -11,6 +11,7 @@ from .film_geometry import BeamPaths, FilmGeometry
 
 
 MAX_LAYERS = 24
+MAX_STACK_LAYERS = 256
 _NODES, _WEIGHTS = np.polynomial.legendre.leggauss(12)
 _DEPTHS = (_NODES[:, None] + 1) / 2
 
@@ -26,6 +27,8 @@ class Layer:
     critical_deg: float
     mu_cm: float
     phase: int | None = None  # None: all phases, -1: optical spacer, otherwise zero-based CIF index
+    roughness_nm: float = 0.0  # RMS height of the interface ABOVE this layer
+    strain_pct: float = 0.0    # normal strain relative to the CIF, epitaxy only
 
     def __post_init__(self):
         _check_medium(self.critical_deg, self.mu_cm)
@@ -33,6 +36,10 @@ class Layer:
             raise ValueError("Толщина каждого слоя должна быть больше 0 и не более 10⁷ нм.")
         if self.phase is not None and (not isinstance(self.phase, int) or self.phase < -1):
             raise ValueError("Проверьте назначение фаз по слоям.")
+        if not 0 <= self.roughness_nm < np.inf:
+            raise ValueError("Задайте σ от нуля до половины толщины прилегающего слоя.")
+        if not -20 <= self.strain_pct <= 20:
+            raise ValueError("Задайте нормальную деформацию от −20 до 20 %.")
 
 
 @dataclass(frozen=True)
@@ -42,6 +49,7 @@ class Stack:
     substrate_critical_deg: float
     substrate_mu_cm: float
     interference: bool = True
+    substrate_roughness_nm: float = 0.0
 
     def __post_init__(self):
         if not 0 < self.incidence_deg < 90:
@@ -49,6 +57,17 @@ class Stack:
         if not 1 <= len(self.layers) <= MAX_LAYERS:
             raise ValueError("Задайте от 1 до 24 слоёв от поверхности к подложке.")
         _check_medium(self.substrate_critical_deg, self.substrate_mu_cm)
+        lower = [layer.roughness_nm for layer in self.layers[1:]] + [self.substrate_roughness_nm]
+        if any(not 0 <= sigma <= layer.thickness_nm / 2 or layer.roughness_nm > layer.thickness_nm / 2
+               for layer, sigma in zip(self.layers, lower)):
+            raise ValueError("Задайте σ от нуля до половины толщины прилегающего слоя.")
+
+    def repeated(self, repeats):
+        if not isinstance(repeats, int) or not 1 <= repeats <= MAX_STACK_LAYERS // len(self.layers):
+            raise ValueError("С учётом повторов нужно от 1 до 256 слоёв.")
+        if repeats > 1 and self.layers[0].roughness_nm > self.layers[-1].thickness_nm / 2:
+            raise ValueError("Задайте σ от нуля до половины толщины прилегающего слоя.")
+        return self.layers * repeats
 
     def shift_bounds(self, angles, initial):
         # Only the external incidence and exit must be positive. Evanescent waves are allowed.
@@ -98,8 +117,11 @@ def _index_offsets(stack, wavelength, primary):
     return -delta + 1j * np.asarray(mu) * wavelength * 1e-8 / (4 * np.pi)
 
 
-def _fields(stack, angles_deg, offsets, k0):
+def _fields(stack, angles_deg, offsets, k0, repeats=1):
     """Parratt recursion followed by continuous field propagation from the air side."""
+    layers = stack.repeated(repeats)
+    if repeats > 1:
+        offsets = np.r_[np.tile(offsets[:-1], repeats), offsets[-1]]
     sine = np.sin(np.deg2rad(np.atleast_1d(angles_deg)))
     chi = offsets * (2 + offsets)
     square = sine**2 + chi[:, None]
@@ -107,7 +129,15 @@ def _fields(stack, angles_deg, offsets, k0):
     normal = np.sqrt(np.where(abs(square) < 1e-14, 1e-14j, square))
     upper = np.vstack((sine, normal[:-1]))
     fresnel = (upper - normal) / (upper + normal)
-    thickness = np.array([layer.thickness_nm for layer in stack.layers])
+    sigma = np.array([layer.roughness_nm for layer in layers] + [stack.substrate_roughness_nm])
+    if sigma.any():
+        # Névot–Croce acts on the complex reflection amplitude, not its square.
+        exponent = -2 * (k0 * sigma[:, None])**2 * upper * normal
+        # Two evanescent waves can give exponential growth outside the small-roughness regime.
+        if np.any((exponent.real > 1) & (fresnel != 0)):
+            raise ValueError("Слишком большая σ для волновой модели. Проверьте шероховатость и αкр.")
+        fresnel *= np.exp(np.where(fresnel != 0, exponent, 0))
+    thickness = np.array([layer.thickness_nm for layer in layers])
     phase = np.exp(1j * k0 * normal[:-1] * thickness[:, None])
     reflection = fresnel.copy()
     transmission = 1 + fresnel
@@ -125,13 +155,13 @@ def _fields(stack, angles_deg, offsets, k0):
     return Field(normal, forward, backward, reflection[0], bare)
 
 
-def reflectivity(stack, angles_deg, wavelength):
+def reflectivity(stack, angles_deg, wavelength, repeats=1):
     """Specular reflectivity versus incidence for preview, separate from the powder scan."""
     angles = np.asarray(angles_deg, dtype=float)
     if angles.ndim != 1 or not np.all((angles > 0) & (angles < 90)):
         raise ValueError("Для отражения нужны углы между 0 и 90°.")
     offsets = _index_offsets(stack, wavelength, wavelength)
-    return abs(_fields(stack, angles, offsets, 20 * np.pi / wavelength).reflection)**2
+    return abs(_fields(stack, angles, offsets, 20 * np.pi / wavelength, repeats).reflection)**2
 
 
 def _mean_exp(a, b):

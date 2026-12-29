@@ -14,11 +14,12 @@ from .widgets import label
 
 
 class StackEditor(QDialog):
-    def __init__(self, parent, layers, stack, incidence, phases, wavelength):
+    def __init__(self, parent, layers, stack, incidence, phases, wavelength, repeats=None):
         super().__init__(parent)
         self.setWindowTitle("Волновая оптика GIXRD")
         self.resize(860, 680)
         self.wavelength = wavelength
+        self.repeats = repeats
         self.layers = list(layers)
         self.stack = None
         self.phase_count = len(phases)
@@ -43,7 +44,8 @@ class StackEditor(QDialog):
         self.down = action(tools, "Вниз", lambda: self.move_layer(1))
         self.remove = action(tools, "Удалить слой", self.delete)
         root.addLayout(tools)
-        self.grid = table(("№", "t, нм", "αкр, °", "μ, см⁻¹", "Дифракция"))
+        self.grid = table(("№", "t, нм", "αкр, °", "μ, см⁻¹", "σ, нм", "ε⊥, %", "Дифракция"))
+        self.grid.setColumnHidden(5, repeats is None)
         self.grid.setColumnWidth(0, 52)
         self.grid.setMinimumHeight(126)
         self.grid.setAccessibleName(tr("Слои от воздуха к подложке"))
@@ -54,6 +56,17 @@ class StackEditor(QDialog):
         self.critical = field(edit, "αкр, °", 0, 5, 0, 4)
         self.critical.setSingleStep(0.005)
         self.mu = field(edit, "μ, см⁻¹", 0, 1e7, 0, 3)
+        self.rough = field(edit, "σ, нм", 0, 1e6, 0, 4)
+        self.rough.setSingleStep(0.01)
+        self.rough.setToolTip("Среднеквадратичная шероховатость верхней границы выбранного слоя.")
+        if repeats is not None:
+            root.addLayout(edit)
+            edit = QHBoxLayout()
+            edit.addWidget(label(tr("Периодов {0} · поверхность (001)").format(repeats)))
+            self.strain = field(edit, "ε⊥, %", -20, 20, 0, 4)
+            self.strain.setSingleStep(0.01)
+            self.strain.setToolTip("Изменение расстояний вдоль нормали к поверхности относительно CIF.")
+            self.strain.valueChanged.connect(self.edit_row)
         self.phase = QComboBox()
         self.phase.setAccessibleName("Дифракция")
         self.phase.addItem("Все фазы CIF", None)
@@ -70,6 +83,9 @@ class StackEditor(QDialog):
         self.critical_sub = field(support, "αкр, °", 0, 5, stack.substrate_critical_deg if stack else 0, 4)
         self.critical_sub.setSingleStep(0.005)
         self.mu_sub = field(support, "μ, см⁻¹", 0, 1e7, stack.substrate_mu_cm if stack else 0, 3)
+        self.rough_sub = field(support, "σ, нм", 0, 1e6, stack.substrate_roughness_nm if stack else 0, 4)
+        self.rough_sub.setSingleStep(0.01)
+        self.rough_sub.setToolTip("Среднеквадратичная шероховатость границы с подложкой.")
         support.addStretch()
         support.addWidget(label("Задайте αкр для λ₁", "secondary"))
         root.addLayout(support)
@@ -89,10 +105,10 @@ class StackEditor(QDialog):
         action(footer, "Отмена", self.reject)
         self.apply = action(footer, "Применить", self.commit, "primary")
         root.addLayout(footer)
-        for spin in (self.depth, self.critical, self.mu):
+        for spin in (self.depth, self.critical, self.mu, self.rough):
             spin.valueChanged.connect(self.edit_row)
         self.phase.currentIndexChanged.connect(self.edit_row)
-        for spin in (self.angle, self.critical_sub, self.mu_sub):
+        for spin in (self.angle, self.critical_sub, self.mu_sub, self.rough_sub):
             spin.valueChanged.connect(self.plot)
         self.interference.toggled.connect(self.plot)
         self.refresh(0)
@@ -102,7 +118,7 @@ class StackEditor(QDialog):
         for j, layer in enumerate(self.layers):
             name = self.phase.itemText(0 if layer.phase is None else layer.phase + 2)
             rows.append((j + 1, f"{layer.thickness_nm:.3f}", f"{layer.critical_deg:.4f}",
-                         f"{layer.mu_cm:.3f}", name))
+                         f"{layer.mu_cm:.3f}", f"{layer.roughness_nm:.4f}", f"{layer.strain_pct:+.4f}", name))
         with QSignalBlocker(self.grid):
             fill(self.grid, rows)
             self.grid.setCurrentCell(index, 0)
@@ -115,9 +131,12 @@ class StackEditor(QDialog):
             return
         layer = self.layers[index]
         for spin, value in ((self.depth, layer.thickness_nm), (self.critical, layer.critical_deg),
-                            (self.mu, layer.mu_cm)):
+                            (self.mu, layer.mu_cm), (self.rough, layer.roughness_nm)):
             with QSignalBlocker(spin):
                 spin.setValue(value)
+        if self.repeats is not None:
+            with QSignalBlocker(self.strain):
+                self.strain.setValue(layer.strain_pct)
         with QSignalBlocker(self.phase):
             self.phase.setCurrentIndex(0 if layer.phase is None else layer.phase + 2)
         self.add.setEnabled(len(self.layers) < MAX_LAYERS)
@@ -127,7 +146,9 @@ class StackEditor(QDialog):
 
     def edit_row(self):
         index = self.grid.currentRow()
-        self.layers[index] = Layer(self.depth.value(), self.critical.value(), self.mu.value(), self.phase.currentData())
+        strain = self.strain.value() if self.repeats is not None else self.layers[index].strain_pct
+        self.layers[index] = Layer(self.depth.value(), self.critical.value(), self.mu.value(),
+                                   self.phase.currentData(), self.rough.value(), strain)
         self.refresh(index)
 
     def duplicate(self):
@@ -151,7 +172,8 @@ class StackEditor(QDialog):
         self.apply.setEnabled(False)
         try:
             stack = Stack(self.angle.value(), tuple(self.layers), self.critical_sub.value(),
-                          self.mu_sub.value(), self.interference.isChecked())
+                          self.mu_sub.value(), self.interference.isChecked(), self.rough_sub.value())
+            n = self.repeats or 1
             maximum = max(stack.substrate_critical_deg, *(layer.critical_deg for layer in self.layers))
             end = min(89.99999, max(0.5, maximum * 2.5, stack.incidence_deg * 1.2))
             angles = np.linspace(0.0001, end, 1600)
@@ -159,19 +181,26 @@ class StackEditor(QDialog):
                 single = reflectivity(replace(stack, interference=False), angles, self.wavelength)
                 self.preview.plot(angles, single.clip(min=1e-12), name=tr("Первая граница"),
                                   pen=pg.mkPen("#afbdd7", style=Qt.PenStyle.DashLine))
-            curve = reflectivity(stack, angles, self.wavelength)
+            curve = reflectivity(stack, angles, self.wavelength, n)
+            if stack.substrate_roughness_nm or any(layer.roughness_nm for layer in stack.layers):
+                smooth = replace(stack, layers=tuple(replace(layer, roughness_nm=0) for layer in stack.layers),
+                                 substrate_roughness_nm=0)
+                self.preview.plot(angles, reflectivity(smooth, angles, self.wavelength, n).clip(min=1e-12),
+                                  name=tr("Гладкие границы"), pen=pg.mkPen("#c1a8ff", style=Qt.PenStyle.DotLine))
             self.preview.plot(angles, curve.clip(min=1e-12), pen=pg.mkPen("#56e0c3", width=2),
                               name=tr("Все границы" if stack.interference else "Первая граница"))
             self.preview.addLine(x=stack.incidence_deg, pen=pg.mkPen("#ffb960", width=2))
             self.preview.enableAutoRange()
-            value = reflectivity(stack, [stack.incidence_deg], self.wavelength)[0]
+            value = reflectivity(stack, [stack.incidence_deg], self.wavelength, n)[0]
+            if self.repeats is not None and any(layer.phase in (None, -1) for layer in stack.layers):
+                raise ValueError("Для сверхрешётки назначьте каждому слою одну фазу CIF.")
             stack.hosts(self.phase_count)
         except ValueError as exc:
             self.status.setText(str(exc))
             return
         self.stack = stack
         self.apply.setEnabled(True)
-        depth = sum(layer.thickness_nm for layer in stack.layers)
+        depth = n * sum(layer.thickness_nm for layer in stack.layers)
         self.status.setText(tr("Толщина {0} нм · R при α = {1}° составляет {2}").format(
             f"{depth:g}", f"{stack.incidence_deg:g}", f"{value:.4%}"))
 
