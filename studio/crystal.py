@@ -149,6 +149,23 @@ class Reflections:
         return self.g, np.bincount(self.group, weights=self.strength * correction)
 
 
+def structure_amplitudes(crystal, hkl, g, group):
+    """Complex unit-cell amplitudes at spacings g (Å⁻¹), before powder averaging."""
+    species = np.array(crystal.symbols)
+    f = np.zeros(len(hkl), dtype=complex)
+    for symbol in np.unique(species):
+        mask = species == symbol
+        f0 = fxrayatq(str(symbol), 2 * np.pi * g)
+        positions = crystal.positions[mask].T
+        for start_row in range(0, len(hkl), 1024):
+            part = slice(start_row, start_row + 1024)
+            indices = group[part]
+            phase = 2j * np.pi * (hkl[part] @ positions)
+            phase -= (g[indices, None] / 2)**2 * crystal.b_iso[mask]
+            f[part] += f0[indices] * np.sum(np.exp(phase) * crystal.occupancy[mask], axis=1)
+    return f
+
+
 def reflections(crystal, wavelength, start, stop, texture=None, wavelength2=None):
     """Cache reciprocal-sphere intensities and angles for repeated profile evaluation."""
     qmax = 2 * np.sin(np.deg2rad(stop / 2)) / wavelength
@@ -166,18 +183,7 @@ def reflections(crystal, wavelength, start, stop, texture=None, wavelength2=None
     if len(hkl) * len(crystal.positions) > 100_000_000:
         raise ValueError("Слишком много отражений. Уменьшите диапазон 2θ.")
     # Evaluate f0 once per species and spacing. Isotropic exp(-B sin²θ/λ²).
-    species = np.array(crystal.symbols)
-    f = np.zeros(len(hkl), dtype=complex)
-    for symbol in np.unique(species):
-        mask = species == symbol
-        f0 = fxrayatq(str(symbol), 2 * np.pi * g)
-        positions = crystal.positions[mask].T
-        for start_row in range(0, len(hkl), 1024):
-            part = slice(start_row, start_row + 1024)
-            indices = group[part]
-            phase = 2j * np.pi * (hkl[part] @ positions)
-            phase -= (g[indices, None] / 2)**2 * crystal.b_iso[mask]
-            f[part] += f0[indices] * np.sum(np.exp(phase) * crystal.occupancy[mask], axis=1)
+    f = structure_amplitudes(crystal, hkl, g, group)
     intensity = np.abs(f)**2
     strength = np.bincount(group, weights=intensity, minlength=len(g))
     visible = strength > strength.max(initial=0) * 1e-12

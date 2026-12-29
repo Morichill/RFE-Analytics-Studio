@@ -1,0 +1,304 @@
+"""Single-reflection kinematical diffraction from a coherent (001) superlattice.
+
+The optical fields include the entire stack. Only the crystalline Fourier
+component near the selected hkl is retained, with a continuous lattice phase.
+Distances in the integrals are nm. User-facing reciprocal coordinates are Å⁻¹.
+"""
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+from scipy.signal import fftconvolve
+
+from .crystal import read_cif, structure_amplitudes
+from .diffraction_io import CU_KA, Doublet, Scan
+from .file_io import csv_text
+from .gixrd_optics import Layer, Stack, _fields, _index_offsets, _mean_exp
+
+
+@dataclass(frozen=True)
+class Superlattice:
+    hkl: tuple[int, int, int] = (1, 1, 3)
+    repeats: int = 8
+    sigma_parallel: float = 0.12  # Gaussian intensity acceptance in Å⁻¹
+
+    def __post_init__(self):
+        if (len(self.hkl) != 3 or not all(isinstance(v, int) for v in self.hkl)
+                or self.hkl[2] <= 0):
+            raise ValueError("Для роста по (001) задайте целые h, k и положительный l.")
+        if not isinstance(self.repeats, int) or not 1 <= self.repeats <= 256:
+            raise ValueError("С учётом повторов нужно от 1 до 256 слоёв.")
+        if not 0 < self.sigma_parallel <= 10:
+            raise ValueError("Задайте ширину σ∥ от 0 до 10 Å⁻¹, исключая ноль.")
+
+
+@dataclass(frozen=True)
+class EpitaxialWave:
+    wavelength: float
+    reflectivity: float
+    q_parallel: np.ndarray
+    q_normal: np.ndarray
+    order: np.ndarray
+    coherent: np.ndarray
+    independent: np.ndarray
+
+
+@dataclass(frozen=True)
+class EpitaxialFit:
+    angle: np.ndarray
+    observed: np.ndarray
+    calculated: np.ndarray
+    background: np.ndarray
+    independent: np.ndarray
+    scale: float
+    rwp: float
+    geometry: Stack
+    model: Superlattice
+    waves: tuple[EpitaxialWave, ...]
+    emission: np.ndarray | None
+    zero: float
+    fwhm: float
+    eta: float
+    ratio: float
+
+    @property
+    def difference(self):
+        return self.observed - self.calculated
+
+    @property
+    def period_nm(self):
+        return sum(layer.thickness_nm for layer in self.geometry.layers)
+
+
+def _motif(stack, phases, hkl):
+    """Common in-plane cell metric and strained reciprocal vector for each CIF."""
+    if any(layer.phase in (None, -1) for layer in stack.layers):
+        raise ValueError("Для сверхрешётки назначьте каждому слою одну фазу CIF.")
+    stack.hosts(len(phases))
+    result = []
+    first = phases[stack.layers[0].phase].cell[:2]
+    for layer in stack.layers:
+        phase = phases[layer.phase]
+        plane = phase.cell[:2]
+        if not np.allclose(plane @ plane.T, first @ first.T, rtol=1e-4, atol=1e-6):
+            raise ValueError("Для когерентной эпитаксии нужны согласованные векторы a и b в CIF.")
+        reciprocal = 2 * np.pi * np.linalg.inv(phase.cell).T
+        axis = reciprocal[2] / np.linalg.norm(reciprocal[2])
+        vector = np.array(hkl) @ reciprocal
+        normal = vector @ axis
+        parallel = np.linalg.norm(vector - normal * axis)
+        stretch = 1 + layer.strain_pct / 100
+        gz = normal / stretch
+        g = np.hypot(parallel, gz) / (2 * np.pi)
+        amplitude = structure_amplitudes(phase, np.array([hkl]), np.array([g]), np.array([0]))[0]
+        if gz <= 0 or not np.isfinite(amplitude):
+            raise ValueError("Проверьте ориентацию (001), индексы и параметры ячейки CIF.")
+        result.append((gz * 10, amplitude / (phase.volume * stretch)))
+    if max(abs(f) for _, f in result) < 1e-12:
+        raise ValueError("Выбранное отражение погашено во всех слоях. Измените hkl.")
+    return parallel, result
+
+
+def _slab_mean(a, b, d, top, bottom):
+    """Integral on the unit interval with Gaussian smoothing of the two ends.
+
+    a and b include propagation phases and attenuation at the bottom and top.
+    Smooth only the oscillating part, assuming constant fields over each width.
+    """
+    mean = _mean_exp(a, b)
+    if not top and not bottom:
+        return mean
+    delta = a - b
+    mismatch = delta.imag / d
+    if top == bottom:
+        return mean * np.exp(-0.5 * (mismatch * top)**2)
+    correction = (np.exp(a) * np.expm1(-0.5 * (mismatch * bottom)**2)
+                  - np.exp(b) * np.expm1(-0.5 * (mismatch * top)**2))
+    return mean + np.divide(correction, delta, out=np.zeros_like(delta), where=delta != 0)
+
+
+def _layer_amplitude(inc, out, j, k0, gz, layer, lower):
+    """Integral of E_inc E_exit exp(−i Gz z) for all four field products."""
+    d = layer.thickness_nm
+    vi = 1j * k0 * inc.normal[j, 0] * d
+    vo = 1j * k0 * out.normal[j] * d
+    phase = -1j * gz * d
+    result = np.zeros_like(vo)
+    for fi, ai, bi in ((inc.forward[j, 0], vi, 0), (inc.backward[j, 0], 0, vi)):
+        if fi == 0:
+            continue
+        for fo, ao, bo in ((out.forward[j], vo, 0), (out.backward[j], 0, vo)):
+            result += fi * fo * _slab_mean(ai + ao + phase, bi + bo, d, layer.roughness_nm, lower)
+    return d * result
+
+
+def coherent_wave(stack, phases, model, angles, wavelength, primary=None):
+    """One wavelength, before resolution convolution and instrument zero shift."""
+    x = np.asarray(angles, dtype=float)
+    alpha = stack.incidence_deg
+    beta = x - alpha
+    if x.ndim != 1 or not x.size or not np.all((beta > 0) & (x <= 180)):
+        raise ValueError("Для GIXRD нужен положительный угол выхода во всём интервале.")
+    layers = stack.repeated(model.repeats)
+    target, motif = _motif(stack, phases, model.hkl)
+    offsets = _index_offsets(stack, wavelength, wavelength if primary is None else primary)
+    k0 = 20 * np.pi / wavelength
+    inc = _fields(stack, alpha, offsets, k0, model.repeats)
+    q_parallel = k0 * (np.cos(np.deg2rad(alpha)) - np.cos(np.deg2rad(beta))) / 10
+    q_normal = k0 * (np.sin(np.deg2rad(alpha)) + np.sin(np.deg2rad(beta))) / 10
+    envelope = np.exp(-0.5 * ((q_parallel - target) / model.sigma_parallel)**2)
+    envelope *= 0.5 * (1 + np.cos(np.deg2rad(x))**2)
+    order = np.zeros_like(x)
+    total = np.zeros_like(x, dtype=complex)
+    independent = np.zeros_like(x)
+    # Bound temporary matrix size, including for large repeat counts.
+    block = min(8192, 200_000 // len(layers))
+    for start in range(0, len(x), block):
+        part = slice(start, start + block)
+        out = _fields(stack, beta[part], offsets, k0, model.repeats)
+        lattice_phase = 0.
+        for j, layer in enumerate(layers):
+            gz, f = motif[j % len(motif)]
+            lower = layers[j + 1].roughness_nm if j + 1 < len(layers) else stack.substrate_roughness_nm
+            integral = _layer_amplitude(inc, out, j, k0, gz, layer, lower)
+            amplitude = f * np.exp(-1j * lattice_phase) * integral
+            total[part] += amplitude
+            independent[part] += abs(amplitude)**2
+            lattice_phase += gz * layer.thickness_nm
+            if j < len(motif):
+                internal = k0 * (inc.normal[j, 0].real + out.normal[j].real)
+                order[part] += (internal - gz) * layer.thickness_nm / (2 * np.pi)
+    return EpitaxialWave(wavelength, float(abs(inc.reflection[0])**2), q_parallel, q_normal, order,
+                         envelope * abs(total)**2, envelope * independent)
+
+
+def _resolution_grid(x, stack, model, fwhm, eta, wavelength):
+    if not 0.01 <= fwhm <= 3 or not 0 <= eta <= 1:
+        raise ValueError("Проверьте начальные параметры профиля.")
+    depth = sum(layer.thickness_nm for layer in stack.layers) * model.repeats
+    if not 0 < wavelength <= 10:
+        raise ValueError("Проверьте длину волны в ангстремах.")
+    step = min(np.median(np.diff(x)), fwhm / 5, np.rad2deg(wavelength / (10 * depth)) / 6)
+    margin = (12 if eta else 3) * fwhm
+    first = max(stack.incidence_deg + 1e-9, x[0] - margin)
+    last = min(180, x[-1] + margin)
+    if not step > (last - first) / 200_000:
+        raise ValueError("Сузьте интервал 2θ или уменьшите число периодов для расчёта сверхрешётки.")
+    count = int(np.ceil((last - first) / step)) + 1
+    if count > 200_000 or count * len(stack.repeated(model.repeats)) > 6_000_000:
+        raise ValueError("Сузьте интервал 2θ или уменьшите число периодов для расчёта сверхрешётки.")
+    grid = np.linspace(first, last, count)
+    step = grid[1] - grid[0]
+    half = min(int(np.ceil(margin / step)), count)
+    u = np.arange(-half, half + 1) * step / fwhm
+    gaussian = np.sqrt(4 * np.log(2) / np.pi) * np.exp(-4 * np.log(2) * u**2)
+    kernel = (1 - eta) * gaussian + eta * 2 / (np.pi * (1 + 4 * u**2))
+    return grid, kernel / kernel.sum()
+
+
+def simulate_profile(x, stack, phases, model, wavelength, *, fwhm, eta, zero=0, wavelength2=None, ratio=0.5):
+    angles = np.asarray(x, dtype=float) - zero
+    if (angles.ndim != 1 or len(angles) < 3 or not np.all(np.diff(angles) > 0)
+            or not abs(zero) <= 1 or angles[0] <= stack.incidence_deg or angles[-1] > 180):
+        raise ValueError("Проверьте диапазон 2θ и сдвиг для сверхрешётки.")
+    grid, kernel = _resolution_grid(angles, stack, model, fwhm, eta, wavelength)
+    components = [(wavelength, 1.)]
+    if wavelength2 is not None:
+        source = Doublet(wavelength, wavelength2, ratio)
+        components = [(wavelength, 1 / (1 + ratio)), (source.alpha2, ratio / (1 + ratio))]
+
+    def project(values):
+        return np.interp(angles, grid, values)
+
+    def broaden(values, share):
+        return share * np.maximum(0, project(fftconvolve(values, kernel, mode="same")))
+
+    waves = []
+    for wave, share in components:
+        raw = coherent_wave(stack, phases, model, grid, wave, wavelength)
+        waves.append(EpitaxialWave(wave, raw.reflectivity, project(raw.q_parallel), project(raw.q_normal),
+                                   project(raw.order), broaden(raw.coherent, share), broaden(raw.independent, share)))
+    return tuple(waves)
+
+
+def fit_epitaxy(scan, phases, geometry, model, wavelength, *, fwhm, eta, zero=0,
+                wavelength2=None, ratio=0.5, poisson=True, limits=None):
+    """Fit one non-negative intensity scale and a linear background, keeping the lattice fixed."""
+    x, y = scan.angle, scan.intensity
+    if limits is not None:
+        select = (x >= limits[0]) & (x <= limits[1])
+        x, y = x[select], y[select]
+    if len(x) < 40 or np.ptp(y) <= 0 or y.max() <= 0:
+        raise ValueError("Для уточнения нужен непостоянный скан минимум из 40 точек.")
+    waves = simulate_profile(x, geometry, phases, model, wavelength, fwhm=fwhm, eta=eta, zero=zero,
+                             wavelength2=wavelength2, ratio=ratio)
+    signal = sum(w.coherent for w in waves)
+    peak = signal.max()
+    if not np.isfinite(peak) or peak < 1e-20:
+        raise ValueError("Нет сигнала сверхрешётки. Проверьте угол, hkl, σ∥ и диапазон 2θ.")
+    design = np.column_stack((signal / peak, np.ones_like(x), (x - x.mean()) / np.ptp(x)))
+    weight = 1 / np.sqrt(np.maximum(y, 1)) if poisson else np.ones_like(y)
+    coeff, _, rank, _ = np.linalg.lstsq(design * weight[:, None], y * weight, rcond=1e-10)
+    if rank < 3 or coeff[0] <= 0:
+        raise ValueError("Нет положительного вклада сверхрешётки. Проверьте период, hkl и положение пика.")
+    calc = design @ coeff
+    scale = coeff[0] / peak
+    background = design[:, 1:] @ coeff[1:]
+    independent = sum(w.independent for w in waves) * scale
+    rwp = np.linalg.norm(weight * (calc - y)) / np.linalg.norm(weight * y)
+    emission = np.array([w.coherent * scale for w in waves]) if wavelength2 is not None else None
+    return EpitaxialFit(x, y, calc, background, independent, scale, rwp, geometry, model, waves,
+                        emission, zero, fwhm, eta, ratio if wavelength2 is not None else 0)
+
+
+def satellite_positions(x, order):
+    """Direct-branch predictions. A finite layer form factor can extinguish an order."""
+    for m in range(max(-100, int(np.ceil(order.min()))), min(100, int(np.floor(order.max()))) + 1):
+        for j in np.flatnonzero(((order[:-1] <= m) & (order[1:] > m))
+                                | ((order[:-1] >= m) & (order[1:] < m))):
+            yield m, x[j] + (x[j + 1] - x[j]) * (m - order[j]) / (order[j + 1] - order[j])
+
+
+def epitaxy_rows(result, phases, poisson):
+    stack, model = result.geometry, result.model
+    yield ("geometry", "GIXRD_epitaxy_001", "incidence_deg", stack.incidence_deg,
+           "period_nm", result.period_nm, "repeats", model.repeats, "h", model.hkl[0], "k", model.hkl[1],
+           "l", model.hkl[2], "sigma_parallel_A-1", model.sigma_parallel, "interference", stack.interference,
+           "substrate_critical_deg", stack.substrate_critical_deg, "substrate_mu_cm-1", stack.substrate_mu_cm,
+           "substrate_roughness_nm", stack.substrate_roughness_nm)
+    yield ("zero_deg", result.zero, "FWHM_deg", result.fwhm, "eta", result.eta, "scale", result.scale,
+           "Rwp", result.rwp, "weights", "1/max(I,1)" if poisson else "uniform", "I2/I1", result.ratio)
+    yield ("layer_top_down", "phase", "thickness_nm", "critical_deg", "mu_cm-1", "top_roughness_nm", "strain_pct")
+    for j, layer in enumerate(stack.layers, 1):
+        yield (j, csv_text(phases[layer.phase].label), layer.thickness_nm, layer.critical_deg,
+               layer.mu_cm, layer.roughness_nm, layer.strain_pct)
+    yield ()
+    extra = {}
+    for k, wave in enumerate(result.waves, 1):
+        yield ("component", k, "wavelength_A", wave.wavelength, "reflectivity", wave.reflectivity)
+        yield ("order", "predicted_two_theta_deg")
+        yield from satellite_positions(result.angle, wave.order)
+        extra[f"q_parallel_{k}_A-1"] = wave.q_parallel
+        extra[f"q_normal_{k}_A-1"] = wave.q_normal
+        extra[f"order_{k}"] = wave.order
+        extra[f"signal_{k}"] = result.scale * wave.coherent
+    yield ()
+    yield ("two_theta_deg", "observed", "calculated", "obs_minus_calc", "background",
+           "coherent", "independent_layers", "cross_term", *extra)
+    signal = result.calculated - result.background
+    yield from zip(result.angle, result.observed, result.calculated, result.difference, result.background,
+                   signal, result.independent, signal - result.independent, *extra.values())
+
+
+def simulated_superlattice(seed=42):
+    phases = read_cif(Path(__file__).resolve().parents[1] / "examples/diffraction/Si-SiGe.cif")
+    stack = Stack(2.5, (Layer(5, 0.22, 150, 0, 0.25), Layer(4, 0.265, 300, 1, 0.35, 1.8)),
+                  0.22, 150, substrate_roughness_nm=0.2)
+    model = Superlattice()
+    x = np.linspace(51, 60, 1801)
+    waves = simulate_profile(x, stack, phases, model, CU_KA.alpha1, fwhm=0.045, eta=0.15,
+                             wavelength2=CU_KA.alpha2, ratio=CU_KA.ratio)
+    signal = sum(w.coherent for w in waves)
+    y = 35 + (x - 51) * 2 + 30000 * signal / signal.max()
+    counts = np.random.default_rng(seed).poisson(y).astype(float)
+    return Scan(x, counts, CU_KA.alpha1, CU_KA, stack.incidence_deg), phases, stack, model
