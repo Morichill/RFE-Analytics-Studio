@@ -63,15 +63,39 @@ def field(layout, title, low, high, value, decimals=2):
     return widget
 
 
-class DiffractionDialog(QDialog):
+class CalculationDialog(QDialog):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.pool = parent.pool
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.complete)
+
+    def start(self, message, work, callback):
+        self.panel.setEnabled(False)
+        self.status.setText(message)
+        self.callback = callback
+        self.future = self.pool.submit(work)
+        self.timer.start(40)
+
+    def complete(self):
+        if not self.future.done():
+            return
+        self.timer.stop()
+        self.panel.setEnabled(True)
+        try:
+            self.callback(self.future.result())
+        except Exception as error:
+            self.status.setText(str(error))
+        finally:
+            self.future = self.callback = None
+
+
+class DiffractionDialog(CalculationDialog):
     def __init__(self, parent):
         super().__init__(parent)
         self.setWindowTitle("Дифракция · XRD и SAED")
         self.resize(1250, 800)
         self.settings = parent.settings
-        self.pool = parent.pool
-        self.timer = QTimer(self)
-        self.timer.timeout.connect(self.complete)
         self.catalog = self.card = self.scan = self.image = self.peaks = self.profile = None
         self.source = None
         self.pitch = None
@@ -108,6 +132,7 @@ class DiffractionDialog(QDialog):
         options.addStretch()
         self.calculate = action(options, "Рассчитать и найти фазы", self.analyze, "primary")
         self.calculate.setEnabled(False)
+        action(options, "Ритвельд · CIF…", self.open_refinement)
         body.addLayout(options)
 
         self.image_controls = QWidget()
@@ -187,24 +212,12 @@ class DiffractionDialog(QDialog):
         if path:
             self.open_catalog(path)
 
-    def start(self, message, work, callback):
-        self.panel.setEnabled(False)
-        self.status.setText(message)
-        self.callback = callback
-        self.future = self.pool.submit(work)
-        self.timer.start(40)
+    def open_refinement(self):
+        from .rietveld_dialog import RietveldDialog
 
-    def complete(self):
-        if not self.future.done():
-            return
-        self.timer.stop()
-        self.panel.setEnabled(True)
-        try:
-            self.callback(self.future.result())
-        except Exception as error:
-            self.status.setText(str(error))
-        finally:
-            self.future = self.callback = None
+        dialog = RietveldDialog(self)
+        dialog.exec()
+        dialog.deleteLater()
 
     def choose_catalog(self):
         directory = QFileDialog.getExistingDirectory(self, "Папка с PDF2.DAT")

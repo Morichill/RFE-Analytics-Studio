@@ -1,0 +1,35 @@
+# Ideal cubic models for simulations only. Coordinates use ASE setting 1.
+data_Si
+_cell_length_a 5.431
+_cell_length_b 5.431
+_cell_length_c 5.431
+_cell_angle_alpha 90
+_cell_angle_beta 90
+_cell_angle_gamma 90
+_space_group_IT_number 227
+loop_
+_atom_site_label
+_atom_site_fract_x
+_atom_site_fract_y
+_atom_site_fract_z
+_atom_site_symmetry_multiplicity
+_atom_site_B_iso_or_equiv
+Si1 0 0 0 8 0.45
+
+data_3C-SiC
+_cell_length_a 4.36
+_cell_length_b 4.36
+_cell_length_c 4.36
+_cell_angle_alpha 90
+_cell_angle_beta 90
+_cell_angle_gamma 90
+_space_group_IT_number 216
+loop_
+_atom_site_type_symbol
+_atom_site_fract_x
+_atom_site_fract_y
+_atom_site_fract_z
+_atom_site_symmetry_multiplicity
+_atom_site_B_iso_or_equiv
+Si 0 0 0 4 0.4
+C 0.25 0.25 0.25 4 0.35

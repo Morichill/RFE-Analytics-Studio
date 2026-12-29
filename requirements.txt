@@ -1,6 +1,9 @@
 PySide6-Essentials~=6.8.3; sys_platform != "win32" or platform_machine != "ARM64"
 PySide6-Essentials~=6.10.3; sys_platform == "win32" and platform_machine == "ARM64"
 pyqtgraph>=0.13.7,<1
+ase>=3.25,<4
+periodictable>=2,<3
+scipy>=1.16,<2
 pyserial>=3.5,<4
 PyVISA>=1.14,<2
 PyVISA-py>=0.7,<1
