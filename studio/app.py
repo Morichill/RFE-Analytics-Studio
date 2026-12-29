@@ -861,6 +861,7 @@ class Studio(QMainWindow):
         analysis = self.menuBar().addMenu("Анализ")
         analysis.addAction("Вычислительная лаборатория…").triggered.connect(self.open_lab)
         analysis.addAction("Дифракция · XRD и SAED…").triggered.connect(self.open_diffraction)
+        analysis.addAction("Барьеры и гетероструктуры…").triggered.connect(self.open_barriers)
         analysis.addAction("Многоканальный анализ…").triggered.connect(self.open_lab_channels)
         analysis.addAction("Пакетный анализ…").triggered.connect(self.open_lab_batch)
         analysis.addAction("Применить шаблон пакетного анализа…").triggered.connect(self.open_lab_template)
@@ -3230,6 +3231,15 @@ class Studio(QMainWindow):
         if not self.busy:
             self.start_job("archive_analysis", lambda: (prepare_analysis(run, series, cycle, comparison), series),
                            "Подготовка ряда для анализа…")
+
+    def open_barriers(self):
+        if self.busy:
+            return
+        from .barrier_dialog import BarrierDialog
+
+        dialog = BarrierDialog(self)
+        dialog.exec()
+        dialog.deleteLater()
 
     def open_diffraction(self):
         if self.busy:
