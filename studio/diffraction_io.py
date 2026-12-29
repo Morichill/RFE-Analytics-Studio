@@ -42,6 +42,7 @@ class Scan:
     intensity: np.ndarray
     wavelength: float | None = None
     doublet: Doublet | None = None
+    incidence_deg: float | None = None
 
     def __post_init__(self):
         if (self.angle.ndim != 1 or self.angle.shape != self.intensity.shape or len(self.angle) < 3
@@ -50,15 +51,26 @@ class Scan:
             raise ValueError("Нужны возрастающие углы 2θ от 0 до 180° и конечные интенсивности.")
         if self.wavelength is not None and not 0 < self.wavelength <= 10:
             raise ValueError("Проверьте длину волны в ангстремах.")
+        if self.incidence_deg is not None and not 0 < self.incidence_deg < 90:
+            raise ValueError("Проверьте угол падения в градусах.")
 
 
-def _series(start, step, y, wavelength, doublet=None):
-    return Scan(start + step * np.arange(len(y)), np.asarray(y, dtype=float), wavelength, doublet)
+def _fixed_angle(value):
+    try:
+        angle = float(value)
+    except (ValueError, TypeError):
+        return None
+    return angle if 0 < angle < 90 else None
+
+
+def _series(start, step, y, wavelength, doublet=None, incidence=None):
+    return Scan(start + step * np.arange(len(y)), np.asarray(y, dtype=float), wavelength, doublet, incidence)
 
 
 def _raw(data):
     # Independent reading of the little-endian range layouts documented in xylib.
     doublet = None
+    incidence = None
     if data.startswith(b"RAW1.01"):
         if struct.unpack_from("<I", data, 12)[0] != 1:
             raise ValueError(SINGLE)
@@ -84,14 +96,27 @@ def _raw(data):
         start, step, count = struct.unpack_from("<ddI", data, pos + 72)
         wave = struct.unpack_from("<d", data, pos + 112)[0]
         width, extra = struct.unpack_from("<II", data, pos + 136)
-        if width != 4 or mode not in (b"Locked Coupled", b"Unlocked Coupled"):
+        detector = mode in (b"Detector Scan", b"Detector", b"2Theta")
+        if width != 4 or not (detector or mode in (b"Locked Coupled", b"Unlocked Coupled")):
             raise ValueError(SINGLE)
         offset = pos + 160 + extra
+        if detector:
+            pos += 160
+            while pos < offset:
+                kind, length = struct.unpack_from("<II", data, pos)
+                if length < 8 or pos + length > offset:
+                    raise ValueError("Повреждён сегмент RAW.")
+                if kind == 50 and length >= 64:
+                    drive = data[pos + 12:pos + 36].split(b"\0")[0].strip()
+                    if drive in (b"Theta", b"Omega"):
+                        incidence = _fixed_angle(struct.unpack_from("<d", data, pos + 56)[0])
+                pos += length
     else:
         raise ValueError("Поддерживаются Bruker RAW1.01 и RAW4.00. Экспортируйте другой формат в XY.")
     if offset + 4 * count != len(data):
         raise ValueError(SINGLE)
-    return _series(start, step, np.frombuffer(data, dtype="<f4", count=count, offset=offset), wave or None, doublet)
+    return _series(start, step, np.frombuffer(data, dtype="<f4", count=count, offset=offset),
+                   wave or None, doublet, incidence)
 
 
 def _xml(data):
@@ -128,7 +153,10 @@ def _xml(data):
     source = {child.tag.lower(): child.text for child in root.findall(".//usedWavelength/*")}
     wave = source.get("kalpha1")
     doublet = _doublet(wave, source.get("kalpha2"), source.get("ratiokalpha2kalpha1"))
-    return Scan(x, y, float(wave) if wave else None, doublet)
+    omega = points.find("positions[@axis='Omega']")
+    incidence = (_fixed_angle(omega.findtext("commonPosition"))
+                 if omega is not None and omega.get("unit", "deg") == "deg" else None)
+    return Scan(x, y, float(wave) if wave else None, doublet, incidence)
 
 
 def _text(data, uxd):
@@ -174,12 +202,13 @@ def _text(data, uxd):
     wave = fields.get("_RANGE_WL") or fields.get("_WL1")
     wave = float(wave) if wave else None
     doublet = _doublet(fields.get("_WL1"), fields.get("_WL2"), fields.get("_WLRATIO"))
+    incidence = _fixed_angle(fields.get("_THETA")) if fields.get("_DRIVE") in ("2THETA", "DETECTOR") else None
     if mode == "counts" and "_START" in fields and "_STEPSIZE" in fields:
-        return _series(float(fields["_START"]), float(fields["_STEPSIZE"]), counts, wave, doublet)
+        return _series(float(fields["_START"]), float(fields["_STEPSIZE"]), counts, wave, doublet, incidence)
     if not rows:
         raise ValueError("Не найдены пары 2θ и интенсивности.")
     x, y = np.asarray(rows).T
-    return Scan(x, y, wave, doublet)
+    return Scan(x, y, wave, doublet, incidence)
 
 
 def load_scan(path):

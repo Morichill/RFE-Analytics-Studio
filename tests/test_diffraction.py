@@ -167,6 +167,38 @@ class DiffractionTests(unittest.TestCase):
             self.assertIsNone(load_scan(path).doublet)
             self.assertEqual(load_scan(path).wavelength, 1.54)
 
+    def test_fixed_incidence_only_for_detector_scans(self):
+        path = self.root / "film.uxd"
+        uxd = "_DRIVE='2THETA'\n_THETA=1.25\n_START=10\n_STEPSIZE=1\n_COUNTS\n1 2 3"
+        path.write_text(uxd)
+        self.assertEqual(load_scan(path).incidence_deg, 1.25)
+        path.write_text(uxd.replace("2THETA", "COUPLED"))
+        self.assertIsNone(load_scan(path).incidence_deg)
+        path = self.root / "film.xrdml"
+        path.write_text('<xrdMeasurements><dataPoints><positions axis="Omega" unit="deg">'
+                        '<commonPosition>1.8</commonPosition></positions><positions axis="2Theta">'
+                        '<listPositions>10 11 12</listPositions></positions><counts>1 2 3</counts>'
+                        '</dataPoints></xrdMeasurements>')
+        self.assertEqual(load_scan(path).incidence_deg, 1.8)
+        path = self.root / "film.raw"
+        raw = bytearray(61 + 160 + 64)
+        raw[:7] = b"RAW4.00"
+        struct.pack_into("<I", raw, 61, 160)
+        raw[93:106] = b"Detector Scan"
+        struct.pack_into("<ddI", raw, 61 + 72, 10, 1, 3)
+        struct.pack_into("<II", raw, 61 + 136, 4, 64)
+        struct.pack_into("<II", raw, 221, 50, 64)
+        raw[233:238] = b"Theta"
+        struct.pack_into("<d", raw, 221 + 56, 1.75)
+        path.write_bytes(raw + struct.pack("<3f", 100, 200, 300))
+        scan = load_scan(path)
+        self.assertEqual(scan.incidence_deg, 1.75)
+        np.testing.assert_allclose(scan.angle, [10, 11, 12])
+        struct.pack_into("<I", raw, 225, 0)
+        path.write_bytes(raw + struct.pack("<3f", 100, 200, 300))
+        with self.assertRaises(ValueError):
+            load_scan(path)
+
     def test_xml_and_text_scans(self):
         path = self.root / "scan.brml"
         xml = ("<RawData><DataRoutes><DataRoute><Datum>1,0,10,5,1</Datum>"
