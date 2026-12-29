@@ -1,24 +1,37 @@
 from pathlib import Path
+from typing import NamedTuple
 
 import pyqtgraph as pg
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QHBoxLayout, QSplitter, QVBoxLayout, QWidget
+from PySide6.QtCore import QSignalBlocker, Qt
+from PySide6.QtWidgets import QHeaderView, QHBoxLayout, QSplitter, QVBoxLayout, QWidget
 
 from .diffraction_dialog import CalculationDialog, action, field, fill, table
-from .diffraction_io import load_scan
+from .diffraction_io import CU_KA, load_scan
 from .file_io import atomic_csv
 from .localization import tr
-from .localized_widgets import PlotWidget, QCheckBox, QFileDialog
+from .localized_widgets import PlotWidget, QCheckBox, QComboBox, QFileDialog
 from .widgets import label
+
+
+class TextureInput(NamedTuple):
+    """Keep edits, including an incomplete hkl, when the selected phase changes."""
+    mode: int = 0
+    hkl: tuple[int, int, int] = (0, 0, 1)
+    r: float = 0.85
+
+    def model(self):
+        from .crystal import Texture
+        return Texture(self.hkl, self.r, self.mode == 2) if self.mode else None
 
 
 class RietveldDialog(CalculationDialog):
     def __init__(self, parent):
         super().__init__(parent)
         self.setWindowTitle("Уточнение по Ритвельду")
-        self.resize(1140, 810)
+        self.resize(1140, 840)
         self.scan = self.refinement = None
         self.phases = []
+        self.textures = []
         root = QVBoxLayout(self)
         self.panel = QWidget()
         root.addWidget(self.panel)
@@ -29,19 +42,38 @@ class RietveldDialog(CalculationDialog):
         action(files, "Добавить CIF…", self.open_phases)
         action(files, "Убрать фазу", self.remove_phase)
         action(files, "Пример Si / SiC", self.demo)
+        self.film_demo = action(files, "Пример плёнки", lambda: self.demo(film=True))
         files.addStretch()
         self.calculate = action(files, "Уточнить", self.run, "primary")
         self.export = action(files, "Экспорт CSV…", self.save)
         layout.addLayout(files)
-        self.caption = label("Откройте порошковый скан и добавьте CIF или запустите пример.")
+        self.caption = label("Откройте скан 2θ и добавьте CIF или запустите пример.")
+        self.caption.setWordWrap(True)
         layout.addWidget(self.caption)
+        source = QHBoxLayout()
+        self.wave = field(source, "λ1, Å", 0.00001, 10, parent.wave.value(), 6)
+        self.doublet = QCheckBox("Дублет Kα1/Kα2")
+        self.doublet.setToolTip("Отключите для монохроматического скана и после удаления Kα2.")
+        source.addWidget(self.doublet)
+        self.wave2 = field(source, "λ2, Å", 0, 10, CU_KA.alpha2, 6)
+        self.wave2.setSpecialValueText(tr("Задайте λ2"))
+        self.ratio = field(source, "I2/I1", 0.0001, 1, CU_KA.ratio, 4)
+        self.ratio.setToolTip("Отношение интегральных интенсивностей Kα2 и Kα1 источника.")
+        for wave in (self.wave, self.wave2):
+            wave.setSingleStep(0.0001)
+        self.ratio.setSingleStep(0.01)
+        self.copper = action(source, "Cu Kα", lambda: self.set_doublet(CU_KA))
+        self.from_file = action(source, "Дублет из файла", lambda: self.set_doublet(self.scan.doublet))
+        self.from_file.setEnabled(False)
+        source.addStretch()
+        layout.addLayout(source)
         params = QHBoxLayout()
-        self.wave = field(params, "λ, Å", 0.00001, 10, parent.wave.value(), 6)
         self.first = field(params, "2θ min, °", 0, 180, 0, 4)
         self.last = field(params, "2θ max, °", 0, 180, 180, 4)
         self.width = field(params, "FWHM, °", 0.01, 3, 0.15, 4)
         self.zero = field(params, "Δ2θ, °", -1, 1, 0, 4)
         self.eta = field(params, "η", 0, 1, 0.5, 3)
+        params.addStretch()
         layout.addLayout(params)
         options = QHBoxLayout()
         self.cells = QCheckBox("Уточнять размеры ячеек (±0,5 %)")
@@ -49,16 +81,39 @@ class RietveldDialog(CalculationDialog):
         self.poisson.setChecked(True)
         options.addWidget(self.cells)
         options.addWidget(self.poisson)
+        self.show_emission = QCheckBox("Показать Kα1 и Kα2")
+        self.show_emission.setToolTip("Вклад каждой компоненты дублета без фона по всем фазам.")
+        self.show_emission.toggled.connect(self.draw_profile)
+        options.addWidget(self.show_emission)
         options.addStretch()
-        options.addWidget(label("Порошок · Брэгг–Брентано · одна длина волны", "secondary"))
+        options.addWidget(label("Брэгг–Брентано · симметричный скан", "secondary"))
         layout.addLayout(options)
-        self.summary = table(("CIF", "ZM, u", "V, Å³", "Δa/a, %", "Масштаб", "Масса, %"))
-        self.summary.setMinimumHeight(98)
+        self.summary = table(("CIF", "ZM, u", "V, Å³", "Δa/a, %", "Текстура (h k l)", "r",
+                              "Масштаб", "Масса, %", "1σ, п. п."))
+        self.summary.setMinimumHeight(108)
+        self.summary.horizontalHeader().setStretchLastSection(False)
+        self.summary.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.summary.horizontalHeaderItem(8).setToolTip(tr("Стандартная погрешность доли в процентных пунктах."))
         layout.addWidget(self.summary, 1)
+        orientation = QHBoxLayout()
+        orientation.addWidget(label("Текстура выбранной фазы"))
+        self.texture_mode = QComboBox()
+        self.texture_mode.addItems(("Без текстуры", "Задать r", "Уточнять r"))
+        self.texture_mode.setAccessibleName("Текстура выбранной фазы")
+        orientation.addWidget(self.texture_mode)
+        self.axis = [field(orientation, name, -99, 99, int(name == "l"), 0) for name in "hkl"]
+        self.texture_r = field(orientation, "r₀", 0.2, 5, 0.85, 4)
+        self.texture_r.setSingleStep(0.05)
+        self.texture_r.setToolTip("Начальное или фиксированное r. При r < 1 усилены нормали вдоль оси текстуры.")
+        orientation.addStretch()
+        orientation.addWidget(label("Марч–Доллаз · r = 1 без текстуры", "secondary"))
+        layout.addLayout(orientation)
         self.metrics = label("")
         layout.addWidget(self.metrics)
         plots = QSplitter(Qt.Orientation.Vertical)
         self.curve, self.residual = PlotWidget(background="#101d2b"), PlotWidget(background="#101d2b")
+        self.curve.setMinimumHeight(140)
+        self.residual.setMinimumHeight(100)
         self.curve.setLabel("left", "Интенсивность")
         self.residual.setLabel("left", "Iobs − Icalc")
         self.residual.setLabel("bottom", "2θ, °")
@@ -71,9 +126,13 @@ class RietveldDialog(CalculationDialog):
         self.status = label("Доли нормированы по выбранным кристаллическим фазам.", "secondary")
         self.status.setWordWrap(True)
         root.addWidget(self.status)
-        for spin in (self.wave, self.first, self.last, self.width, self.eta, self.zero):
+        self.summary.currentCellChanged.connect(self.load_texture)
+        self.texture_mode.currentIndexChanged.connect(self.edit_texture)
+        for spin in (*self.axis, self.texture_r):
+            spin.valueChanged.connect(self.edit_texture)
+        for spin in (self.wave, self.wave2, self.ratio, self.first, self.last, self.width, self.eta, self.zero):
             spin.valueChanged.connect(self.invalidate)
-        for check in (self.poisson, self.cells):
+        for check in (self.poisson, self.cells, self.doublet):
             check.toggled.connect(self.invalidate)
         if parent.scan is not None:
             self.set_scan(parent.scan, parent.source.name, parent.wave.value())
@@ -83,11 +142,23 @@ class RietveldDialog(CalculationDialog):
     def set_scan(self, scan, name, wavelength):
         self.scan = scan
         self.caption.setText(name)
-        self.wave.setValue(wavelength or 1.5406)
+        self.wave.setValue(wavelength or CU_KA.alpha1)
+        self.doublet.setChecked(False)
+        self.from_file.setEnabled(scan.doublet is not None)
+        preset = scan.doublet or (CU_KA if abs(self.wave.value() - CU_KA.alpha1) < 0.0005 else None)
+        self.wave2.setValue(preset.alpha2 if preset else 0)
+        self.ratio.setValue(scan.doublet.ratio if scan.doublet else CU_KA.ratio)
         self.first.setValue(float(scan.angle[0]))
         self.last.setValue(float(scan.angle[-1]))
         self.invalidate()
-        self.status.setText("Проверьте длину волны и стартовые параметры профиля.")
+        self.status.setText("В файле есть параметры дублета. Нажмите «Дублет из файла», если Kα2 сохранена."
+                            if scan.doublet else "Проверьте длину волны и стартовые параметры профиля.")
+
+    def set_doublet(self, source):
+        self.wave.setValue(source.alpha1)
+        self.wave2.setValue(source.alpha2)
+        self.ratio.setValue(source.ratio)
+        self.doublet.setChecked(True)
 
     def open_scan(self):
         path, _ = QFileDialog.getOpenFileName(self, "Открыть XRD…")
@@ -110,43 +181,84 @@ class RietveldDialog(CalculationDialog):
         if len(self.phases) + len(phases) > 8:
             raise ValueError(tr("Можно выбрать до восьми фаз."))
         self.phases.extend(phases)
+        self.textures.extend(TextureInput() for _ in phases)
         self.invalidate()
 
     def remove_phase(self):
         index = self.summary.currentRow()
         if index >= 0:
             self.phases.pop(index)
+            self.textures.pop(index)
             self.invalidate()
 
-    def demo(self):
+    def demo(self, film=False):
         def work():
             from .rietveld import simulated_mixture
-            return simulated_mixture()
+            return simulated_mixture(film=film)
 
         def ready(data):
             scan, self.phases = data
+            self.textures = ([TextureInput(2, (1, 1, 1)), TextureInput(2)] if film
+                             else [TextureInput() for _ in self.phases])
             self.cells.setChecked(True)
             self.poisson.setChecked(True)
             self.width.setValue(0.15)
             self.zero.setValue(0)
             self.eta.setValue(0.5)
-            self.set_scan(scan, tr("Симулятор · Si 62 % / 3C-SiC 38 %"), scan.wavelength)
+            name = ("Симулятор · Плёнка · Si 62 % (111), r = 0,68 · 3C-SiC 38 % (001), r = 0,78 · Cu Kα"
+                    if film else "Симулятор · Si 62 % / 3C-SiC 38 %")
+            self.set_scan(scan, name, scan.wavelength)
+            if film:
+                self.set_doublet(scan.doublet)
+            self.summary.setCurrentCell(0, 0)
 
         self.start("Моделирование смеси…", work, ready)
+
+    def load_texture(self):
+        index = self.summary.currentRow()
+        self.texture_mode.setEnabled(index >= 0)
+        entry = self.textures[index] if index >= 0 else TextureInput()
+        with QSignalBlocker(self.texture_mode):
+            self.texture_mode.setCurrentIndex(entry.mode)
+        for spin, value in zip((*self.axis, self.texture_r), (*entry.hkl, entry.r)):
+            with QSignalBlocker(spin):
+                spin.setValue(value)
+            spin.setEnabled(bool(entry.mode))
+
+    def edit_texture(self):
+        index = self.summary.currentRow()
+        if index >= 0:
+            self.textures[index] = TextureInput(self.texture_mode.currentIndex(),
+                                                tuple(spin.value() for spin in self.axis), self.texture_r.value())
+            self.invalidate()
 
     def phase_table(self):
         result = self.refinement
         rows = []
         for i, phase in enumerate(self.phases):
             dilation = result.cell_scale[i] if result else 1
+            entry = self.textures[i]
+            r = result.textures[i].r if result and entry.mode else entry.r
+            sigma = result.fraction_sigma if result else None
             rows.append((phase.label, f"{phase.mass:.4f}", f"{phase.volume * dilation**3:.4f}",
                          f"{100 * (dilation - 1):+.4f}" if result else "—",
+                         "({} {} {})".format(*entry.hkl) if entry.mode else "—",
+                         f"{r:.4f}" if entry.mode else "—",
                          f"{result.scale[i]:.6g}" if result else "—",
-                         f"{100 * result.fractions[i]:.3f}" if result else "—"))
-        fill(self.summary, rows)
+                         f"{100 * result.fractions[i]:.3f}" if result else "—",
+                         f"{100 * sigma[i]:.3g}" if sigma is not None else "—"))
+        index = max(0, min(self.summary.currentRow(), len(rows) - 1))
+        with QSignalBlocker(self.summary):
+            fill(self.summary, rows)
+            if rows:
+                self.summary.setCurrentCell(index, 0)
+        self.load_texture()
 
     def invalidate(self):
         self.refinement = None
+        self.wave2.setEnabled(self.doublet.isChecked())
+        self.ratio.setEnabled(self.doublet.isChecked())
+        self.show_emission.setEnabled(self.doublet.isChecked())
         self.export.setEnabled(False)
         self.calculate.setEnabled(self.scan is not None and bool(self.phases))
         self.metrics.clear()
@@ -161,32 +273,42 @@ class RietveldDialog(CalculationDialog):
     def run(self):
         self.invalidate()
         params = dict(wavelength=self.wave.value(), fwhm=self.width.value(), zero=self.zero.value(),
+                      wavelength2=self.wave2.value() if self.doublet.isChecked() else None, ratio=self.ratio.value(),
                       eta=self.eta.value(), poisson=self.poisson.isChecked(), cells=self.cells.isChecked(),
                       limits=(self.first.value(), self.last.value()))
-        scan, phases = self.scan, tuple(self.phases)
+        scan, phases, textures = self.scan, tuple(self.phases), tuple(self.textures)
 
         def work():
             from .rietveld import refine
-            return refine(scan, phases, **params)
+            return refine(scan, phases, textures=[entry.model() for entry in textures], **params)
 
         self.start("Уточнение профиля…", work, self.present)
 
-    def present(self, result):
-        self.refinement = result
-        self.phase_table()
+    def draw_profile(self):
+        result = self.refinement
+        if result is None:
+            return
         self.curve.clear()
         self.curve.plot(result.angle, result.observed, symbol="o", symbolSize=4, pen=None,
                         symbolPen=None, symbolBrush="#56e0c3", name=tr("Измерение"))
         self.curve.plot(result.angle, result.calculated, pen=pg.mkPen("#ffb960", width=2), name=tr("Расчёт"))
         self.curve.plot(result.angle, result.background, pen="#c1a8ff", name=tr("Фон"))
+        if result.emission is not None and self.show_emission.isChecked():
+            for values, name, color in zip(result.emission, ("Kα1", "Kα2"), ("#78baff", "#ff8db3")):
+                self.curve.plot(result.angle, values, pen=pg.mkPen(color, width=1.5), name=name)
+
+    def present(self, result):
+        self.refinement = result
+        self.phase_table()
+        self.draw_profile()
         self.residual.plot(result.angle, result.difference, pen="#89baff")
         self.residual.addLine(y=0, pen="#c3ccd5")
         self.curve.setXRange(result.angle[0], result.angle[-1], padding=0)
         self.metrics.setText(f"Rp {result.rp:.2%}   ·   Rwp {result.rwp:.2%}   ·   "
                              f"√(ΣwΔ²/ν) {result.gof:.3g}   ·   FWHM {result.fwhm:.4f}°   ·   "
                              f"η {result.eta:.3f}   ·   Δ2θ {result.zero:+.4f}°")
-        self.status.setText("Параметр на границе диапазона. Проверьте модель и невязку." if result.boundary
-                            else "Доли нормированы по выбранным кристаллическим фазам.")
+        self.status.setText(result.uncertainty_note or
+                            "1σ учитывает статистику и корреляции параметров. Систематические ошибки не включены.")
         self.export.setEnabled(True)
 
     def save(self):

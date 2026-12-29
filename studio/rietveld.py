@@ -28,6 +28,7 @@ class Refinement:
     gof: float
     boundary: bool
     doublet: Doublet | None
+    emission: np.ndarray | None  # Kα1, Kα2 summed over phases, without background
     textures: tuple[Texture | None, ...]
     fraction_sigma: np.ndarray | None
     uncertainty_note: str
@@ -39,12 +40,17 @@ class Refinement:
 
 def profile(angle, lines, wavelength, zero, fwhm, eta, expansion=1.0, *, wavelength2=None, ratio=0.5):
     """Share the scale, shape and structure factors across the two radiation components."""
-    first = _component(angle, lines, wavelength, zero, fwhm, eta, expansion)
     if wavelength2 is None:
-        return first
+        return _component(angle, lines, wavelength, zero, fwhm, eta, expansion)
     source = Doublet(wavelength, wavelength2, ratio)
-    second = _component(angle, lines, source.alpha2, zero, fwhm, eta, expansion)
-    return (first + source.ratio * second) / (1 + source.ratio)
+    first, second = _doublet_profiles(angle, lines, source, zero, fwhm, eta, expansion)
+    return first + second
+
+
+def _doublet_profiles(angle, lines, source, zero, fwhm, eta, expansion):
+    share = 1 / (1 + source.ratio)
+    return (_component(angle, lines, source.alpha1, zero, fwhm, eta, expansion) * share,
+            _component(angle, lines, source.alpha2, zero, fwhm, eta, expansion) * (source.ratio * share))
 
 
 def _component(angle, lines, wavelength, zero, fwhm, eta, expansion):
@@ -206,8 +212,15 @@ def refine(scan, phases, wavelength, *, fwhm=0.15, zero=0.0, eta=0.5,
     boundary = bool(fit.active_mask.any() or (scales == 0).any())
     sigma, note = _fraction_errors(profiles, fit.x, background, contributions, scales, dilation,
                                    fractions, cells, w, gof, boundary)
+    emission = None
+    if source:
+        emission = np.zeros((2, len(x)))
+        for p, r, factor, scale in zip(peaks, factors, dilation, scales):
+            first, second = _doublet_profiles(x, p.lines(r), source, *fit.x[:3], factor)
+            emission[0] += scale * first
+            emission[1] += scale * second
     return Refinement(x, y, calc, base, contributions, scales, fractions, dilation,
-                      *fit.x[:3], float(rp), float(rwp), float(gof), boundary, source, fitted, sigma, note)
+                      *fit.x[:3], float(rp), float(rwp), float(gof), boundary, source, emission, fitted, sigma, note)
 
 
 def refinement_rows(result, phases, wavelength, poisson):
@@ -229,9 +242,9 @@ def refinement_rows(result, phases, wavelength, poisson):
                result.fractions[i] * 100)
     yield ()
     yield ("two_theta_deg", "observed", "calculated", "obs_minus_calc", "background",
-           *(csv_text(phase.label) for phase in phases))
+           *(csv_text(phase.label) for phase in phases), *(("Kalpha1", "Kalpha2") if source else ()))
     yield from zip(result.angle, result.observed, result.calculated, result.difference,
-                   result.background, *result.contributions.T)
+                   result.background, *result.contributions.T, *(result.emission if source else ()))
 
 
 def simulated_mixture(*, film=False, seed=42):
