@@ -616,6 +616,13 @@ class ArchiveLifecycleTests(unittest.TestCase):
             app.processEvents()
 
     def test_chain_retry_restores_only_selected_conflicts(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QApplication
+
+        from studio.archive_preflight_dialog import RecordingPathUndoChainDialog
+        from studio.localized_widgets import QCheckBox, QLabel, QPushButton, QTableWidget
+
         medium = self.root / "External storage"
         medium.mkdir()
         recordings = [self.recording(), self.recording()]
@@ -635,7 +642,32 @@ class ArchiveLifecycleTests(unittest.TestCase):
             operation = history.undo(batch, list(map(str, pointers)))
             for pointer, updated in zip(pointers, saved):
                 atomic_json(pointer, updated)
-            history.retry_undo_chain(operation, [str(pointers[0])])
+            attempts, outcomes = undo_chain(history.report()["operations"], operation)
+            app = QApplication.instance() or QApplication([])
+            dialog = RecordingPathUndoChainDialog(attempts, outcomes, None, can_retry=True)
+            self.addCleanup(dialog.close)
+            buttons = {button.text(): button for button in dialog.findChildren(QPushButton)}
+            select_all = buttons["Выбрать все оставшиеся конфликты"]
+            clear = buttons["Снять весь выбор"]
+            retry = buttons["Повторить для выбранных"]
+            count = next(label for label in dialog.findChildren(QLabel) if label.text() == "Выбрано записей · 0")
+            self.assertFalse(clear.isEnabled())
+            self.assertFalse(retry.isEnabled())
+            dialog.findChild(QCheckBox).setChecked(True)
+            select_all.click()
+            self.assertEqual(count.text(), "Выбрано записей · 2")
+            self.assertTrue(retry.isEnabled())
+            clear.click()
+            self.assertEqual(count.text(), "Выбрано записей · 0")
+            self.assertFalse(retry.isEnabled())
+            select_all.click()
+            summary = dialog.findChild(QTableWidget)
+            summary.item(1, 0).setCheckState(Qt.CheckState.Unchecked)
+            self.assertEqual(count.text(), "Выбрано записей · 1")
+            retry.click()
+            self.assertEqual(dialog.retry_pointers, (str(pointers[0]),))
+            history.retry_undo_chain(operation, dialog.retry_pointers)
+            app.processEvents()
             report = history.report()
             _, outcomes = undo_chain(report["operations"], operation)
         self.assertEqual([row["status"] for row in outcomes], ["saved", "conflict"])

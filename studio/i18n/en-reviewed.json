@@ -1157,6 +1157,7 @@
   "Открыть цепочку отмены": "Open undo chain",
   "Повторить для оставшихся конфликтов": "Retry remaining conflicts",
   "Только оставшиеся конфликты": "Remaining conflicts only",
+  "Выбрать все оставшиеся конфликты": "Select all remaining conflicts",
   "Повторить для выбранных": "Retry selected recordings",
   "Выберите конфликтные записи этой цепочки.": "Select conflicting recordings from this chain.",
   "В этой цепочке нет оставшихся конфликтов.": "There are no remaining conflicts in this chain.",

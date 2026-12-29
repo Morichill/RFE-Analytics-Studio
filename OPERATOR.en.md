@@ -51,6 +51,8 @@ Retry remaining conflicts rechecks unresolved recordings in the open chain that 
 
 Remaining conflicts only filters the chain summary. To recheck a subset, select its recordings in the summary and choose Retry selected recordings.
 
+The counter shows the number of selected recordings. Select all remaining conflicts and Clear all selections apply to the entire chain summary.
+
 Selected only shows checked recordings and combines with Conflicts only. The counter and Clear all selections include checked recordings in hidden rows.
 
 ## Connections

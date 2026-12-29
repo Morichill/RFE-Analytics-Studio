@@ -114,8 +114,17 @@ class RecordingPathUndoChainDialog(QDialog):
         restored = sum(row["status"] == "saved" for row in outcomes)
         conflicts = sum(row["status"] == "conflict" for row in outcomes)
         layout.addWidget(QLabel(tr("Восстановлено · {0}   Оставшиеся конфликты · {1}").format(restored, conflicts)))
+        selection_tools = QHBoxLayout()
         conflicts_only = QCheckBox("Только оставшиеся конфликты")
-        layout.addWidget(conflicts_only)
+        selection_tools.addWidget(conflicts_only)
+        count = QLabel("")
+        selection_tools.addWidget(count)
+        selection_tools.addStretch()
+        select_all = QPushButton("Выбрать все оставшиеся конфликты")
+        clear = QPushButton("Снять весь выбор")
+        selection_tools.addWidget(select_all)
+        selection_tools.addWidget(clear)
+        layout.addLayout(selection_tools)
         summary = path_table(len(outcomes), ("Выбрать", "Запись архива", "Путь для восстановления", "Статус", "Причина"),
                              (70, 145, 315, 150), stretch_last=True)
         choices = {}
@@ -159,23 +168,38 @@ class RecordingPathUndoChainDialog(QDialog):
         retry.clicked.connect(self.accept)
         actions.addWidget(retry)
         retry_selected = QPushButton("Повторить для выбранных")
-        retry_selected.setEnabled(False)
 
         def selected_pointers():
             return tuple(pointer for pointer, item in choices.items() if item.checkState() == Qt.CheckState.Checked)
+
+        def update_selection():
+            selected = len(selected_pointers())
+            count.setText(tr("Выбрано записей · {0}").format(selected))
+            clear.setEnabled(selected > 0)
+            retry_selected.setEnabled(selected > 0)
+
+        def set_choices(check_state):
+            with QSignalBlocker(summary):
+                for item in choices.values():
+                    item.setCheckState(check_state)
+            update_selection()
 
         def accept_selected():
             self.retry_pointers = selected_pointers()
             if self.retry_pointers:
                 self.accept()
 
-        summary.itemChanged.connect(lambda _: retry_selected.setEnabled(bool(selected_pointers())))
+        summary.itemChanged.connect(update_selection)
+        select_all.setEnabled(bool(choices))
+        select_all.clicked.connect(lambda: set_choices(Qt.CheckState.Checked))
+        clear.clicked.connect(lambda: set_choices(Qt.CheckState.Unchecked))
         retry_selected.clicked.connect(accept_selected)
         actions.addWidget(retry_selected)
         close = QPushButton("Закрыть")
         close.clicked.connect(self.reject)
         actions.addWidget(close)
         layout.addLayout(actions)
+        update_selection()
 
 
 class RecordingPathUndoResultDialog(QDialog):
