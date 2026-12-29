@@ -213,6 +213,7 @@ class ArchiveLifecycleTests(unittest.TestCase):
         from studio.app import Studio
         from studio.archive_preflight_dialog import (ArchivePreflightDialog, RecordingPathConfirmation,
                                                      RecordingPathHistoryDialog, RecordingPathRestoreConfirmation,
+                                                     RecordingPathRetryConfirmation,
                                                      RecordingPathUndoChainDialog, RecordingPathUndoDialog,
                                                      RecordingPathUndoResultDialog)
         from studio.localized_widgets import (QCheckBox, QComboBox, QFileDialog, QLabel, QPlainTextEdit,
@@ -574,6 +575,8 @@ class ArchiveLifecycleTests(unittest.TestCase):
                   patch.object(RecordingPathUndoDialog, "exec", new=open_undo_preview),
                   patch.object(RecordingPathRestoreConfirmation, "exec", new=confirm_restore),
                   patch.object(RecordingPathUndoChainDialog, "exec", new=open_chain),
+                  patch.object(RecordingPathRetryConfirmation, "exec",
+                               return_value=RecordingPathRetryConfirmation.DialogCode.Accepted),
                   patch.object(RecordingPathUndoResultDialog, "exec", new=open_undo_result)):
                 window.open_recording_path_history()
                 until = monotonic() + 25
@@ -620,7 +623,7 @@ class ArchiveLifecycleTests(unittest.TestCase):
         from PySide6.QtCore import Qt
         from PySide6.QtWidgets import QApplication
 
-        from studio.archive_preflight_dialog import RecordingPathUndoChainDialog
+        from studio.archive_preflight_dialog import RecordingPathRetryConfirmation, RecordingPathUndoChainDialog
         from studio.localized_widgets import QCheckBox, QLabel, QPushButton, QTableWidget
 
         medium = self.root / "External storage"
@@ -662,9 +665,39 @@ class ArchiveLifecycleTests(unittest.TestCase):
             self.assertFalse(retry.isEnabled())
             select_all.click()
             summary = dialog.findChild(QTableWidget)
-            summary.item(1, 0).setCheckState(Qt.CheckState.Unchecked)
-            self.assertEqual(count.text(), "Выбрано записей · 1")
-            retry.click()
+            pointers[1].unlink()
+            confirmations = []
+
+            def confirm_paths(confirmation):
+                table = confirmation.findChild(QTableWidget)
+                self.assertEqual(table.horizontalHeaderItem(1).text(), "Текущий путь")
+                self.assertEqual(table.horizontalHeaderItem(2).text(), "Восстанавливаемый путь")
+                actual = {tuple(table.item(row, column).text() for column in range(3))
+                          for row in range(table.rowCount())}
+                expected = {(recordings[0].name, saved[0]["target"], before[0]["target"])}
+                if not confirmations:
+                    expected.add((recordings[1].name, "Указатель недоступен", before[1]["target"]))
+                self.assertEqual(actual, expected)
+                buttons = {button.text(): button for button in confirmation.findChildren(QPushButton)}
+                self.assertTrue(buttons["Отменить повторную проверку"].isDefault())
+                button = "Подтвердить повторную проверку" if confirmations else "Отменить повторную проверку"
+                confirmations.append(actual)
+                buttons[button].click()
+                return confirmation.result()
+
+            with patch.object(RecordingPathRetryConfirmation, "exec", new=confirm_paths):
+                retry.click()
+                self.assertIsNone(dialog.retry_pointers)
+                self.assertEqual(dialog.result(), dialog.DialogCode.Rejected)
+                self.assertEqual(count.text(), "Выбрано записей · 2")
+                self.assertTrue(dialog.findChild(QCheckBox).isChecked())
+                self.assertEqual(json.loads(pointers[0].read_bytes()), saved[0])
+                self.assertFalse(pointers[1].exists())
+                atomic_json(pointers[1], saved[1])
+                summary.item(1, 0).setCheckState(Qt.CheckState.Unchecked)
+                self.assertEqual(count.text(), "Выбрано записей · 1")
+                retry.click()
+            self.assertEqual(len(confirmations), 2)
             self.assertEqual(dialog.retry_pointers, (str(pointers[0]),))
             history.retry_undo_chain(operation, dialog.retry_pointers)
             app.processEvents()

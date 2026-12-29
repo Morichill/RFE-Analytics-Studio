@@ -8,7 +8,7 @@ from .archive_compatibility import can_repair_recording
 from .localization import tr
 from .localized_widgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QLabel, QLineEdit,
                                 QPlainTextEdit, QPushButton, QTableWidget)
-from .recording_path_history import undo_chain
+from .recording_path_history import read_pointer, undo_chain
 
 
 SEARCH_STATUS = {"verified": "Копия проверена", "ambiguous": "Несколько копий", "not_found": "Совпадений нет",
@@ -185,8 +185,22 @@ class RecordingPathUndoChainDialog(QDialog):
             update_selection()
 
         def accept_selected():
-            self.retry_pointers = selected_pointers()
-            if self.retry_pointers:
+            pointers = selected_pointers()
+            if not pointers:
+                return
+            selected = set(pointers)
+            changes = []
+            for row in outcomes:
+                pointer = row["pointer"]
+                if pointer not in selected:
+                    continue
+                try:
+                    current_path = read_pointer(Path(pointer))["target"]
+                except (OSError, ValueError):
+                    current_path = tr("Указатель недоступен")
+                changes.append((pointer, current_path, row["new_path"]))
+            if RecordingPathRetryConfirmation(changes, self).confirmed():
+                self.retry_pointers = pointers
                 self.accept()
 
         summary.itemChanged.connect(update_selection)
@@ -393,6 +407,12 @@ class RecordingPathRestoreConfirmation(RecordingPathConfirmation):
     path_headers = ("Текущий путь", "Восстанавливаемый путь")
     cancel_text = "Отменить восстановление"
     confirm_text = "Подтвердить восстановление"
+
+
+class RecordingPathRetryConfirmation(RecordingPathRestoreConfirmation):
+    title = "Подтверждение повторной проверки"
+    cancel_text = "Отменить повторную проверку"
+    confirm_text = "Подтвердить повторную проверку"
 
 
 class ArchivePreflightDialog(QDialog):
