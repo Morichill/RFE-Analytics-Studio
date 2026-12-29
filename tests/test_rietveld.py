@@ -399,6 +399,84 @@ C 0.1 0.2 0.3 0.5 0.01
         self.assertFalse(dialog.export.isEnabled())
         self.assertIsNone(dialog.refinement)
 
+    def test_joint_epitaxy_import_angle_preview_and_csv(self):
+        from studio.epitaxy import simulated_superlattice
+        from studio.structure_fit_dialog import StructureFitDialog
+        dialog, root, wait = self.simulator_dialog("en")
+        dialog.epitaxy.demo.click()
+        wait()
+        scan, *_ = simulated_superlattice(43, incidence_deg=0.24)
+        path = root / "low-angle.xy"
+        np.savetxt(path, np.column_stack((scan.angle[::2], scan.intensity[::2])))
+
+        def finish(editor):
+            until = monotonic() + 120
+            while editor.timer.isActive() and monotonic() < until:
+                QApplication.processEvents()
+                sleep(0.01)
+            self.assertFalse(editor.timer.isActive(), editor.status.text())
+
+        def apply(editor):
+            self.assertEqual(editor.scan_picker.count(), 1)
+            with patch("studio.structure_fit_dialog.QFileDialog.getOpenFileNames", return_value=([str(path)], "")):
+                editor.open_scans()
+                finish(editor)
+                editor.open_scans()
+                finish(editor)
+            self.assertEqual(editor.scan_picker.count(), 2)
+            self.assertIn("already listed", editor.status.text())
+            self.assertEqual(editor.incidence.value(), 0)
+            editor.run_button.click()
+            finish(editor)
+            self.assertIn("low-angle.xy", editor.status.text())
+            self.assertFalse(editor.apply.isEnabled())
+            editor.incidence.setValue(.24)
+            editor.select(False)
+            _, enabled, start, *_ = editor.inputs[0]
+            enabled.setChecked(True)
+            start.setValue(4.9)
+            editor.run_button.click()
+            finish(editor)
+            self.assertTrue(editor.apply.isEnabled(), editor.status.text())
+            self.assertIn("Scans 2", editor.summary.text())
+            self.assertIn("points 901", editor.scan_metrics.text())
+            self.assertEqual(len(editor.curve.listDataItems()), 3)
+            editor.scan_picker.setCurrentIndex(0)
+            self.assertIn("points 1801", editor.scan_metrics.text())
+            self.assertFalse(editor.incidence.isEnabled())
+            editor.apply.click()
+            return editor.result()
+
+        with patch.object(StructureFitDialog, "exec", apply):
+            dialog.refine_structure()
+        result = dialog.refinement
+        self.assertEqual(len(result.scans), 2)
+        self.assertEqual(dialog.film.incidence.value(), 2.5)
+        self.assertTrue(dialog.export.isEnabled())
+        self.assertIn("Joint refinement of 2 scans", dialog.status.text())
+        target = root / "combined.csv"
+        with patch("studio.rietveld_dialog.QFileDialog.getSaveFileName", return_value=(str(target), "")):
+            dialog.export.click()
+        with target.open(encoding="utf-8-sig", newline="") as stream:
+            rows = list(csv.reader(stream, delimiter=";"))
+        self.assertIn(["scan", "low-angle.xy", "incidence_deg", "0.24"], rows)
+        self.assertEqual(sum("initial_calculated" in row for row in rows), 2)
+
+        def discard(editor):
+            self.assertEqual(editor.fit.scans[1].fit.geometry.incidence_deg, .24)
+            editor.scan_picker.setCurrentIndex(1)
+            editor.remove_scan.click()
+            self.assertEqual(editor.scan_picker.count(), 1)
+            editor.reject()
+            return editor.result()
+
+        with patch.object(StructureFitDialog, "exec", discard):
+            dialog.refine_structure()
+        self.assertIs(dialog.refinement, result)
+        self.assertEqual(len(dialog.extra_gixrd_scans), 1)
+        dialog.set_scan(dialog.scan, "replacement", dialog.wave.value())
+        self.assertEqual(dialog.extra_gixrd_scans, ())
+
     def test_epitaxial_demo_controls_positions_export_and_mode_switch(self):
         from studio.stack_editor import StackEditor
         dialog, root, wait = self.simulator_dialog("en")

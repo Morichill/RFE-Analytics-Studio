@@ -97,6 +97,12 @@ Choose **Superlattice → Si / SiGe example → Refine layers… → Offset star
 
 **Method.** [Variable projection](https://iopscience.iop.org/article/10.1088/0266-5611/19/2/201) fits the common scale and linear background at each trial structure. [Bounded nonlinear least squares](https://docs.scipy.org/doc/scipy/reference/generated/scipy.optimize.least_squares.html) minimizes weighted squared residuals using σ² and a fixed convolution grid. Large initial residuals trigger additional joint strain and thickness offsets. Local derivative estimates exclude fixed parameter uncertainty, systematic errors and competing minima.
 
+#### Joint refinement of GIXRD scans
+
+Open one scan of the sample and set its incidence under **Period layers…**. In **Refine layers…**, choose **Add scans…** and select other measurements of the same structure and reflection. Studio reads incidence from metadata. For an XY file or a metadata correction, select the scan and edit **α, °**. Use at least two distinct incidence angles. **Simulated scans** adds 0.24° and 0.38° to the main 2.5° Si/SiGe tutorial scan.
+
+Wavelengths, zero shift, FWHM, η and the 2θ window are shared. Each scan keeps its original points inside the window. Thickness, roughness and normal strain are shared across scans. Each scan has its own scale and linear background. Overall Rwp uses all points with the selected weights. Select a scan to see its curves, scale and Rwp. After applying the result, the CSV includes a scan summary and individual profiles. In the noisy tutorial data, adding two angles reduced the local 1σ for substrate roughness from 0.149 to 0.020 nm.
+
 #### Mass fraction uncertainties
 
 **1σ, pp** is a local standard uncertainty in percentage points. Studio scales the weighted least-squares covariance by the weighted residual sum of squares divided by degrees of freedom. Propagation through the normalized fractions includes the volume change and correlations between phase scales, background, shift, shape, refined cells and texture. Fixed parameters are treated as exact. For two phases the absolute uncertainties are equal because their fractions sum to one. A dash and explanation indicate a single phase, a bound, a zero scale or ill-conditioned covariance. CSV includes the source settings, texture planes, r and its refinement flag, `wt_sigma_pp`, and the two background-free emission curves when enabled. [IUCr uncertainty propagation recommendations](https://www.iucr.org/resources/commissions/crystallographic-nomenclature/statdes/recomm.html).
