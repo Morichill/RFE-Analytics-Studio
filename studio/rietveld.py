@@ -70,6 +70,10 @@ def refine(scan, phases, wavelength, *, fwhm=0.15, zero=0.0, eta=0.5,
     if len(x) > 100_000:
         raise ValueError("Уменьшите диапазон уточнения до 100 000 точек.")
     peaks = [powder_lines(p, wavelength, max(x[0] - 4, 0), min(x[-1] + 4, 179.99)) for p in phases]
+    limits_g = 2 * np.sin(np.deg2rad(np.clip(x[[0, -1]] - zero, 0, 180) / 2)) / wavelength
+    for g, _ in peaks:
+        if not np.any((g >= limits_g[0]) & (g <= limits_g[1])):
+            raise ValueError("У фазы нет доступных отражений в диапазоне скана.")
     if sum(len(g) for g, _ in peaks) * len(x) > 15_000_000:
         raise ValueError("Слишком много отражений. Уменьшите диапазон 2θ.")
     # sqrt weights for counting statistics or uniform weights for processed scans.

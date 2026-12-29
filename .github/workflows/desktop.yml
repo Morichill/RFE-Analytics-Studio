@@ -81,6 +81,10 @@ jobs:
           python -m unittest discover -s tests -p test_project_workflows.py -v
       - name: Test PDF-2, XRD and SAED on simulator
         run: python -m unittest discover -s tests -p test_diffraction.py -v
+      - name: Test CIF, Rietveld refinement and semiconductor barriers on simulator
+        run: |
+          python -m unittest discover -s tests -p test_rietveld.py -v
+          python -m unittest discover -s tests -p test_barriers.py -v
       - name: Test research methods and commissioning on simulator
         run: |
           python -m unittest discover -s tests -p test_research_methods.py -v

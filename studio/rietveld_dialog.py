@@ -17,7 +17,7 @@ class RietveldDialog(CalculationDialog):
         super().__init__(parent)
         self.setWindowTitle("Уточнение по Ритвельду")
         self.resize(1140, 810)
-        self.scan = self.result = None
+        self.scan = self.refinement = None
         self.phases = []
         root = QVBoxLayout(self)
         self.panel = QWidget()
@@ -135,7 +135,7 @@ class RietveldDialog(CalculationDialog):
         self.start("Моделирование смеси…", work, ready)
 
     def phase_table(self):
-        result = self.result
+        result = self.refinement
         rows = []
         for i, phase in enumerate(self.phases):
             dilation = result.cell_scale[i] if result else 1
@@ -146,7 +146,7 @@ class RietveldDialog(CalculationDialog):
         fill(self.summary, rows)
 
     def invalidate(self):
-        self.result = None
+        self.refinement = None
         self.export.setEnabled(False)
         self.calculate.setEnabled(self.scan is not None and bool(self.phases))
         self.metrics.clear()
@@ -172,8 +172,11 @@ class RietveldDialog(CalculationDialog):
         self.start("Уточнение профиля…", work, self.present)
 
     def present(self, result):
-        self.result = result
+        self.refinement = result
         self.phase_table()
+        self.curve.clear()
+        self.curve.plot(result.angle, result.observed, symbol="o", symbolSize=4, pen=None,
+                        symbolPen=None, symbolBrush="#56e0c3", name=tr("Измерение"))
         self.curve.plot(result.angle, result.calculated, pen=pg.mkPen("#ffb960", width=2), name=tr("Расчёт"))
         self.curve.plot(result.angle, result.background, pen="#c1a8ff", name=tr("Фон"))
         self.residual.plot(result.angle, result.difference, pen="#89baff")
@@ -191,7 +194,7 @@ class RietveldDialog(CalculationDialog):
         path, _ = QFileDialog.getSaveFileName(self, "Экспорт CSV", "rietveld.csv", "CSV (*.csv)")
         if path:
             try:
-                atomic_csv(Path(path), refinement_rows(self.result, self.phases, self.wave.value(),
+                atomic_csv(Path(path), refinement_rows(self.refinement, self.phases, self.wave.value(),
                                                        self.poisson.isChecked()))
                 self.status.setText(tr("Сохранено · {0}").format(path))
             except OSError as error:

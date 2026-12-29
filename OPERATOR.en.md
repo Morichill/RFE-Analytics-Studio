@@ -21,6 +21,30 @@ Set the peak threshold and relative d tolerance, then calculate. Up to 100 stron
 
 Check two to six XRD phases and estimate their proportions. Nonnegative least squares fits the matched peak heights. Signal fractions are normalized fit coefficients. Mass fractions are estimated among the selected crystalline phases only when all cards have RIR values, by dividing coefficients by RIR and normalizing again. Check the relative residual, missing strong lines, preferred orientation, peak overlap and calibration. This preliminary estimate excludes amorphous content and does not perform Rietveld refinement. Export CSV to record settings, peak matches and mixture results.
 
+### Rietveld refinement
+
+Open **Rietveld · CIF** in the diffraction window. Use the current scan or open a new powder scan. Choose **Si / SiC example** and **Refine** for a reproducible 62/38 mixture with counting noise. For your own measurements load one to eight structures from CIF files. Each block needs cell dimensions, atomic coordinates and symmetry operations or a space group. Verify the origin choice, site multiplicities, cell masses and volumes. PDF‑2 is optional.
+
+Enter λ in Å, the 2θ range, initial FWHM and zero shift in degrees, and the Lorentzian fraction η. Use Poisson weights for raw counts or uniform weights for processed data. The fit optimizes nonnegative phase scales, quadratic background, common pseudo-Voigt shape and offset. Optional isotropic cell changes are limited to ±0.5% per phase. Atomic positions, occupancies, isotropic displacement factors and structure factors remain fixed. [Hill–Howard fractions](https://journals.iucr.org/paper?buy=yes&cnor=a27810) use scale × cell mass × refined volume. Compare measured points, calculated profile, residual, Rp and Rwp. CSV includes individual phase contributions.
+
+Use single-wavelength Bragg–Brentano powder data. The result is normalized over the included crystalline phases. This model excludes amorphous content, Kα doublets, texture, angular variation in broadening, microabsorption and uncertainty estimates. Verify on standards before interpreting films or quantitative changes.
+
+## Barriers and heterostructures
+
+Open **Analysis → Barriers and heterostructures**. Select a model, then run Example or paste numeric columns from a spreadsheet. UTF-8 CSV, TSV, DAT and TXT accept one optional header and comments starting with #. Use semicolons or tabs for decimal commas. Set both limits or leave both empty. The optional comparison value is subtracted from the first reported metric. Export CSV to record inputs, settings, results and plotted values.
+
+| Model | Input columns | Use |
+|---|---|---|
+| I–V | V, A | Cheung analysis of at least five increasing forward points with I ≫ Is. Check area in cm², temperature and effective Richardson constant. |
+| C–V | V, pF | Negative reverse bias. Uniform nondegenerate n-type substrate. Use the effective density of states at the measurement temperature. Optional ideal series dielectric thickness in nm. Surface states are excluded. |
+| I–V vs T | K, V, A | At least five temperatures with five forward points each. Review the per-temperature table. Limits apply to voltage. |
+| Richardson | K, Is in A | Quadratic fit of ln(Is/T²) vs 1/(kT) and Gaussian correction. Inspect temperature range sensitivity. |
+| Inhomogeneity | K, effective Φ in eV | Linear fit of Φ vs 1/(2kT) gives the mean and variance. |
+| Activation | K, S/cm | Arrhenius slope for a single transport regime. |
+| Quantum wells | nm, Ec in eV, m*/m₀ | One row per layer, including outer barriers. A common energy reference and a field in kV/cm define the profile. Check convergence with smaller mesh spacing and thicker outer layers. Fixed boundary values, single-band effective mass, no self-consistent charges or optical gain. |
+
+The Ni/SiC/Si example uses [published parameters, page 77](https://pureportal.spbu.ru/files/135960009/_2025_1_.pdf#page=77) with synthetic data between 286 and 448 K, n = 1.15 and Rs = 35 Ω. It tests recovery of 0.82 eV, 86 meV and 43.21 A/(cm² K²). Original experimental traces are not included. Electrical barrier estimates require electrical measurements or layer parameters.
+
 ## Workbench
 
 Select the operating mode and scan for instruments. Wait for protocol verification. Use the snapshot to check readings from the detected instruments.
