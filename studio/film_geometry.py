@@ -27,7 +27,7 @@ class FilmGeometry:
                 and np.isfinite(self.mu_cm) and self.mu_cm >= 0):
             raise ValueError("Укажите толщину плёнки больше нуля в нм и неотрицательное μ в см⁻¹.")
         if not 0 <= self.critical_deg < 90:
-            raise ValueError("Критический угол должен быть от 0 до 90° без верхней границы.")
+            raise ValueError("Критический угол должен быть неотрицательным и меньше 90°.")
         if self.incidence_deg is not None and not self.critical_deg < self.incidence_deg < 90:
             raise ValueError("Задайте угол падения выше критического и меньше 90°.")
 

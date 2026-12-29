@@ -8,8 +8,9 @@ from PySide6.QtWidgets import QHeaderView, QHBoxLayout, QSplitter, QVBoxLayout, 
 from .diffraction_dialog import CalculationDialog, action, field, fill, table
 from .diffraction_io import CU_KA, load_scan
 from .file_io import atomic_csv
+from .film_controls import FilmControls
 from .localization import tr
-from .localized_widgets import PlotWidget, QCheckBox, QComboBox, QFileDialog
+from .localized_widgets import PlotWidget, QCheckBox, QComboBox, QFileDialog, QTabWidget
 from .widgets import label
 
 
@@ -43,6 +44,7 @@ class RietveldDialog(CalculationDialog):
         action(files, "Убрать фазу", self.remove_phase)
         action(files, "Пример Si / SiC", self.demo)
         self.film_demo = action(files, "Пример плёнки", lambda: self.demo(film=True))
+        self.gi_demo = action(files, "Пример GIXRD", lambda: self.demo(gixrd=True))
         files.addStretch()
         self.calculate = action(files, "Уточнить", self.run, "primary")
         self.export = action(files, "Экспорт CSV…", self.save)
@@ -50,6 +52,13 @@ class RietveldDialog(CalculationDialog):
         self.caption = label("Откройте скан 2θ и добавьте CIF или запустите пример.")
         self.caption.setWordWrap(True)
         layout.addWidget(self.caption)
+        self.settings = QTabWidget()
+        profile = QWidget()
+        profile_layout = QVBoxLayout(profile)
+        self.film = FilmControls(self)
+        self.settings.addTab(profile, "Излучение и профиль")
+        self.settings.addTab(self.film, "Плёнка и подложка")
+        layout.addWidget(self.settings)
         source = QHBoxLayout()
         self.wave = field(source, "λ1, Å", 0.00001, 10, parent.wave.value(), 6)
         self.doublet = QCheckBox("Дублет Kα1/Kα2")
@@ -66,7 +75,7 @@ class RietveldDialog(CalculationDialog):
         self.from_file = action(source, "Дублет из файла", lambda: self.set_doublet(self.scan.doublet))
         self.from_file.setEnabled(False)
         source.addStretch()
-        layout.addLayout(source)
+        profile_layout.addLayout(source)
         params = QHBoxLayout()
         self.first = field(params, "2θ min, °", 0, 180, 0, 4)
         self.last = field(params, "2θ max, °", 0, 180, 180, 4)
@@ -74,7 +83,7 @@ class RietveldDialog(CalculationDialog):
         self.zero = field(params, "Δ2θ, °", -1, 1, 0, 4)
         self.eta = field(params, "η", 0, 1, 0.5, 3)
         params.addStretch()
-        layout.addLayout(params)
+        profile_layout.addLayout(params)
         options = QHBoxLayout()
         self.cells = QCheckBox("Уточнять размеры ячеек (±0,5 %)")
         self.poisson = QCheckBox("Пуассоновские веса")
@@ -82,11 +91,16 @@ class RietveldDialog(CalculationDialog):
         options.addWidget(self.cells)
         options.addWidget(self.poisson)
         self.show_emission = QCheckBox("Показать Kα1 и Kα2")
-        self.show_emission.setToolTip("Вклад каждой компоненты дублета без фона по всем фазам.")
+        self.show_emission.setToolTip("Вклад каждой компоненты дублета без фона и подложки.")
         self.show_emission.toggled.connect(self.draw_profile)
         options.addWidget(self.show_emission)
+        self.show_layers = QCheckBox("Плёнка и подложка")
+        self.show_layers.setChecked(True)
+        self.show_layers.toggled.connect(self.draw_profile)
+        options.addWidget(self.show_layers)
         options.addStretch()
-        options.addWidget(label("Брэгг–Брентано · симметричный скан", "secondary"))
+        self.geometry_note = label("", "secondary")
+        options.addWidget(self.geometry_note)
         layout.addLayout(options)
         self.summary = table(("CIF", "ZM, u", "V, Å³", "Δa/a, %", "Текстура (h k l)", "r",
                               "Масштаб", "Масса, %", "1σ, п. п."))
@@ -109,6 +123,7 @@ class RietveldDialog(CalculationDialog):
         orientation.addWidget(label("Марч–Доллаз · r = 1 без текстуры", "secondary"))
         layout.addLayout(orientation)
         self.metrics = label("")
+        self.metrics.setWordWrap(True)
         layout.addWidget(self.metrics)
         plots = QSplitter(Qt.Orientation.Vertical)
         self.curve, self.residual = PlotWidget(background="#101d2b"), PlotWidget(background="#101d2b")
@@ -118,7 +133,7 @@ class RietveldDialog(CalculationDialog):
         self.residual.setLabel("left", "Iobs − Icalc")
         self.residual.setLabel("bottom", "2θ, °")
         self.residual.setXLink(self.curve)
-        self.curve.addLegend(offset=(-10, 10))
+        self.curve.addLegend(offset=(-10, 6), colCount=2, verSpacing=-2)
         plots.addWidget(self.curve)
         plots.addWidget(self.residual)
         plots.setSizes([320, 130])
@@ -127,6 +142,7 @@ class RietveldDialog(CalculationDialog):
         self.status.setWordWrap(True)
         root.addWidget(self.status)
         self.summary.currentCellChanged.connect(self.load_texture)
+        self.film.changed.connect(self.invalidate)
         self.texture_mode.currentIndexChanged.connect(self.edit_texture)
         for spin in (*self.axis, self.texture_r):
             spin.valueChanged.connect(self.edit_texture)
@@ -142,6 +158,8 @@ class RietveldDialog(CalculationDialog):
     def set_scan(self, scan, name, wavelength):
         self.scan = scan
         self.caption.setText(name)
+        self.film.reset(scan.incidence_deg)
+        self.settings.setCurrentIndex(1 if scan.incidence_deg is not None else 0)
         self.wave.setValue(wavelength or CU_KA.alpha1)
         self.doublet.setChecked(False)
         self.from_file.setEnabled(scan.doublet is not None)
@@ -153,6 +171,8 @@ class RietveldDialog(CalculationDialog):
         self.invalidate()
         self.status.setText("В файле есть параметры дублета. Нажмите «Дублет из файла», если Kα2 сохранена."
                             if scan.doublet else "Проверьте длину волны и стартовые параметры профиля.")
+        if scan.incidence_deg is not None:
+            self.status.setText("Из файла взят постоянный угол падения. Задайте толщину, μ и проверьте излучение.")
 
     def set_doublet(self, source):
         self.wave.setValue(source.alpha1)
@@ -191,13 +211,15 @@ class RietveldDialog(CalculationDialog):
             self.textures.pop(index)
             self.invalidate()
 
-    def demo(self, film=False):
+    def demo(self, film=False, gixrd=False):
+        film = film or gixrd
+
         def work():
-            from .rietveld import simulated_mixture
-            return simulated_mixture(film=film)
+            from .rietveld import simulated_gixrd, simulated_mixture
+            return simulated_gixrd() if gixrd else simulated_mixture(film=film)
 
         def ready(data):
-            scan, self.phases = data
+            scan, self.phases = data[:2]
             self.textures = ([TextureInput(2, (1, 1, 1)), TextureInput(2)] if film
                              else [TextureInput() for _ in self.phases])
             self.cells.setChecked(True)
@@ -207,9 +229,18 @@ class RietveldDialog(CalculationDialog):
             self.eta.setValue(0.5)
             name = ("Симулятор · Плёнка · Si 62 % (111), r = 0,68 · 3C-SiC 38 % (001), r = 0,78 · Cu Kα"
                     if film else "Симулятор · Si 62 % / 3C-SiC 38 %")
+            if gixrd:
+                name = "Симулятор GIXRD · Si 62 % / 3C-SiC 38 % · Cu Kα · масштаб подложки 1,25"
             self.set_scan(scan, name, scan.wavelength)
             if film:
                 self.set_doublet(scan.doublet)
+            if gixrd:
+                layer, reference = data[2:]
+                self.film.thickness.setValue(layer.thickness_nm)
+                self.film.mu.setValue(layer.mu_cm)
+                self.film.critical.setValue(layer.critical_deg)
+                self.film.set_substrate(reference)
+                self.show_layers.setChecked(True)
             self.summary.setCurrentCell(0, 0)
 
         self.start("Моделирование смеси…", work, ready)
@@ -256,6 +287,15 @@ class RietveldDialog(CalculationDialog):
 
     def invalidate(self):
         self.refinement = None
+        mode = self.film.mode.currentIndex()
+        self.show_layers.setVisible(bool(mode and self.film.substrate))
+        if mode:
+            title = "GIXRD" if mode == 2 else "θ/2θ"
+            if mode == 2:
+                title += f" · α {self.film.incidence.value():g}°"
+            self.geometry_note.setText(f"{title} · {self.film.thickness.value():g} " + tr("нм"))
+        else:
+            self.geometry_note.setText("Брэгг–Брентано · симметричный скан")
         self.wave2.setEnabled(self.doublet.isChecked())
         self.ratio.setEnabled(self.doublet.isChecked())
         self.show_emission.setEnabled(self.doublet.isChecked())
@@ -265,14 +305,22 @@ class RietveldDialog(CalculationDialog):
         self.curve.clear()
         self.residual.clear()
         self.phase_table()
-        self.status.setText("Доли нормированы по выбранным кристаллическим фазам.")
+        self.status.setText("Доли относятся к плёнке. Проверьте μ и углы падения и выхода."
+                            if mode else "Доли нормированы по выбранным кристаллическим фазам.")
         if self.scan is not None:
             self.curve.plot(self.scan.angle, self.scan.intensity, pen="#56e0c3", name=tr("Измерение"))
             self.curve.enableAutoRange()
 
     def run(self):
         self.invalidate()
+        try:
+            geometry, substrate = self.film.inputs()
+        except ValueError as error:
+            self.settings.setCurrentWidget(self.film)
+            self.status.setText(str(error))
+            return
         params = dict(wavelength=self.wave.value(), fwhm=self.width.value(), zero=self.zero.value(),
+                      geometry=geometry, substrate=substrate,
                       wavelength2=self.wave2.value() if self.doublet.isChecked() else None, ratio=self.ratio.value(),
                       eta=self.eta.value(), poisson=self.poisson.isChecked(), cells=self.cells.isChecked(),
                       limits=(self.first.value(), self.last.value()))
@@ -293,8 +341,12 @@ class RietveldDialog(CalculationDialog):
                         symbolPen=None, symbolBrush="#56e0c3", name=tr("Измерение"))
         self.curve.plot(result.angle, result.calculated, pen=pg.mkPen("#ffb960", width=2), name=tr("Расчёт"))
         self.curve.plot(result.angle, result.background, pen="#c1a8ff", name=tr("Фон"))
+        if result.substrate_curve is not None and self.show_layers.isChecked():
+            self.curve.plot(result.angle, result.contributions.sum(axis=1), pen="#81caff", name=tr("Плёнка"))
+            self.curve.plot(result.angle, result.substrate_curve, pen=pg.mkPen("#ff87ad", width=1.5),
+                            name=tr("Подложка"))
         if result.emission is not None and self.show_emission.isChecked():
-            for values, name, color in zip(result.emission, ("Kα1", "Kα2"), ("#78baff", "#ff8db3")):
+            for values, name, color in zip(result.emission, ("Kα1", "Kα2"), ("#a5e478", "#f7e684")):
                 self.curve.plot(result.angle, values, pen=pg.mkPen(color, width=1.5), name=name)
 
     def present(self, result):
@@ -304,9 +356,17 @@ class RietveldDialog(CalculationDialog):
         self.residual.plot(result.angle, result.difference, pen="#89baff")
         self.residual.addLine(y=0, pen="#c3ccd5")
         self.curve.setXRange(result.angle[0], result.angle[-1], padding=0)
-        self.metrics.setText(f"Rp {result.rp:.2%}   ·   Rwp {result.rwp:.2%}   ·   "
-                             f"√(ΣwΔ²/ν) {result.gof:.3g}   ·   FWHM {result.fwhm:.4f}°   ·   "
-                             f"η {result.eta:.3f}   ·   Δ2θ {result.zero:+.4f}°")
+        metrics = (f"Rp {result.rp:.2%}   ·   Rwp {result.rwp:.2%}   ·   "
+                   f"√(ΣwΔ²/ν) {result.gof:.3g}   ·   FWHM {result.fwhm:.4f}°   ·   "
+                   f"η {result.eta:.3f}   ·   Δ2θ {result.zero:+.4f}°")
+        if result.paths:
+            transmission = result.paths.transmission
+            metrics += f"   ·   T {transmission.min():.2%}–{transmission.max():.2%}"
+        if result.substrate:
+            metrics += "   ·   " + tr("Масштаб подложки {0}").format(f"{result.substrate_scale:.6g}")
+        self.metrics.setText(metrics)
+        self.metrics.setToolTip("T показывает долю сигнала подложки, прошедшую через плёнку."
+                                if result.paths else "")
         self.status.setText(result.uncertainty_note or
                             "1σ учитывает статистику и корреляции параметров. Систематические ошибки не включены.")
         self.export.setEnabled(True)
