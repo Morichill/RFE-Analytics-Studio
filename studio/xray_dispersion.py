@@ -34,6 +34,7 @@ class CorrectionCurve:
     name: str
     energy: np.ndarray
     correction: np.ndarray
+    layer: int | None = None  # optional zero-based layer in the motif
 
     def __post_init__(self):
         x = np.array(self.energy, dtype=float, copy=True)
@@ -51,7 +52,7 @@ class CorrectionCurve:
         return (energy_ev >= self.energy[0] - .00005) & (energy_ev <= self.energy[-1] + .00005)
 
     @classmethod
-    def from_csv(cls, path, symbol):
+    def from_csv(cls, path, symbol, *, layer=None):
         path = Path(path)
         if path.stat().st_size > 8 * 1024**2:
             raise ValueError("Размер таблицы поправок превышает 8 МиБ.")
@@ -72,7 +73,7 @@ class CorrectionCurve:
                     factors.append(complex(fp, fpp))
             except (ValueError, csv.Error) as exc:
                 raise ValueError("Проверьте три числовых столбца таблицы поправок.") from exc
-        return cls(symbol, path.name, energy, factors)
+        return cls(symbol, path.name, energy, factors, layer)
 
 
 def atomic_correction(symbol, energy_ev):
@@ -101,9 +102,12 @@ class Dispersion:
     curves: tuple[CorrectionCurve, ...] = ()
 
     def __post_init__(self):
-        symbols = [curve.symbol for curve in self.curves]
-        if len(set(symbols)) != len(symbols) or not set(symbols).issubset(self.symbols):
+        if len(self._tables) != len(self.curves):
             raise ValueError("Задайте по одной таблице поправок для элементов образца.")
+        for symbol, layer in self._tables:
+            if symbol not in self.symbols or (layer is not None and
+                    (not 0 <= layer < len(self.compositions) - 1 or symbol not in dict(self.compositions[layer]))):
+                raise ValueError("Состав изменился. Сбросьте таблицы поправок и проверьте назначение слоёв.")
 
     @classmethod
     def from_stack(cls, stack, phases, substrate_formula, *, anomalous=True, curves=()):
@@ -137,22 +141,37 @@ class Dispersion:
     def symbols(self):
         return tuple(sorted({s for composition in self.compositions for s, _ in composition}))
 
-    def curve(self, symbol):
-        return next((curve for curve in self.curves if curve.symbol == symbol), None)
+    @cached_property
+    def _tables(self):
+        return {(curve.symbol, curve.layer): curve for curve in self.curves}
 
-    def source(self, symbol, energy_ev):
-        curve = self.curve(symbol)
-        return curve.name if curve is not None and curve.covers(energy_ev) else "Henke"
+    def curve(self, symbol, layer=None):
+        return self._tables.get((symbol, layer))
 
-    def spectrum(self, symbol, energy_ev):
+    def source(self, symbol, energy_ev, layer=None):
+        if layer is not None:
+            local = self.curve(symbol, layer)
+            if local is not None and local.covers(energy_ev):
+                return local.name
+        shared = self.curve(symbol)
+        return shared.name if shared is not None and shared.covers(energy_ev) else "Henke"
+
+    def spectrum(self, symbol, energy_ev, layer=None):
+        """A layer-specific measurement overrides shared data only within its support."""
         values = atomic_correction(symbol, energy_ev)
-        curve = self.curve(symbol)
-        if curve is None:
-            return values
-        local = np.interp(energy_ev, curve.energy, curve.correction)
-        if np.isscalar(energy_ev):
-            return local if curve.covers(energy_ev) else values
-        return np.where(curve.covers(np.asarray(energy_ev)), local, values)
+        for key in ((None,) if layer is None else (None, layer)):
+            curve = self.curve(symbol, key)
+            if curve is not None:
+                values = np.where(curve.covers(np.asarray(energy_ev)),
+                                  np.interp(energy_ev, curve.energy, curve.correction), values)
+        return complex(values) if np.isscalar(energy_ev) else values
+
+    def forward(self, medium, corrections):
+        """Composition-weighted f1 + i f2, before normalization at the reference line."""
+        composition = self.compositions[medium]
+        if not composition:
+            return 1. + 1j
+        return sum(fraction * (elements.symbol(s).number + corrections[s]) for s, fraction in composition)
 
     @cached_property
     def _lookup(self):
@@ -162,16 +181,18 @@ class Dispersion:
 
     def _at_wavelength(self, wavelength):
         energy = line_energy(wavelength)
-        corrections = {s: self.spectrum(s, energy) for s in self.symbols}
-        forward = {s: elements.symbol(s).number + f for s, f in corrections.items()}
-        result = []
-        for composition in self.compositions:
-            mean = sum(fraction * forward[s] for s, fraction in composition)
-            result.append((mean.real, mean.imag) if composition else (1., 1.))
-        return MappingProxyType(corrections), tuple(result)
+        shared = MappingProxyType({s: self.spectrum(s, energy) for s in self.symbols})
+        tables = {None: shared}
+        factors = []
+        for i, composition in enumerate(self.compositions):
+            local = {s: self.spectrum(s, energy, i) for s, _ in composition if self.curve(s, i) is not None}
+            tables[i] = MappingProxyType({**shared, **local}) if local else shared
+            mean = self.forward(i, tables[i])
+            factors.append((mean.real, mean.imag))
+        return tables, tuple(factors)
 
-    def corrections(self, wavelength):
-        return self._lookup(wavelength)[0]
+    def corrections(self, wavelength, layer=None):
+        return self._lookup(wavelength)[0][layer]
 
     def factors(self, wavelength):
         return self._lookup(wavelength)[1]

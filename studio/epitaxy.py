@@ -189,9 +189,12 @@ def coherent_wave(stack, phases, model, angles, wavelength, primary=None, disper
     layers = stack.repeated(model.repeats)
     if reflections is None:
         reflections = layer_reflections(stack, phases, model.hkl)
-    corrections = dispersion.corrections(wavelength) if dispersion is not None and dispersion.anomalous else None
+    anomalous = dispersion is not None and dispersion.anomalous
     target = reflections[0].parallel
-    motif = [(r.normal * 10, r.amplitude(corrections) / r.volume) for r in reflections]
+    motif = []
+    for i, cell in enumerate(reflections):
+        corrections = dispersion.corrections(wavelength, i) if anomalous else None
+        motif.append((cell.normal * 10, cell.amplitude(corrections) / cell.volume))
     if max(abs(f) for _, f in motif) < 1e-12:
         raise _NoReflection("Выбранное отражение погашено во всех слоях. Измените hkl.")
     offsets = _index_offsets(stack, wavelength, wavelength if primary is None else primary, dispersion)
@@ -545,17 +548,20 @@ def epitaxy_rows(result, phases, poisson):
                "phase_deg", "abs_F0_hkl_squared")
         cells = layer_reflections(stack, phases, model.hkl)
         for wave in sorted(wavelengths):
-            correction = dispersion.corrections(wave) if dispersion.anomalous else None
             for j, cell in enumerate(cells, 1):
+                correction = dispersion.corrections(wave, j-1) if dispersion.anomalous else None
                 f = cell.amplitude(correction)
                 yield (j, wave, line_energy(wave), f.real, f.imag, abs(f)**2,
                        np.angle(f, deg=True) if abs(f) > 1e-12 else "", abs(cell.ordinary)**2)
         wavelengths.update(entry.wavelength for entry in result.xrr)
-        yield ("element", "wavelength_A", "energy_eV", "f_prime", "f_double_prime", "source")
+        yield ("element", "wavelength_A", "energy_eV", "f_prime", "f_double_prime", "source", "medium")
         for wave in sorted(wavelengths):
             energy = line_energy(wave)
-            for symbol, f in dispersion.corrections(wave).items():
-                yield (symbol, wave, energy, f.real, f.imag, csv_text(dispersion.source(symbol, energy)))
+            for i, composition in enumerate(dispersion.compositions):
+                for symbol, _ in composition:
+                    f = dispersion.corrections(wave, i)[symbol]
+                    yield (symbol, wave, energy, f.real, f.imag, csv_text(dispersion.source(symbol, energy, i)),
+                           i + 1 if i < len(stack.layers) else "substrate")
         yield ("optical_medium", "wavelength_A", "energy_keV", "delta", "beta", "mu_cm-1")
         for wave in sorted(wavelengths):
             for j, index in enumerate(_index_offsets(stack, wave, reference, result.dispersion)):

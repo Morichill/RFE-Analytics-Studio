@@ -6,6 +6,7 @@ from periodictable import elements
 from periodictable.xsf import xray_wavelength
 
 from .file_io import csv_text
+from .gixrd_optics import index_offset
 from .xray_dispersion import MAX_EV, MIN_EV, line_energy
 
 
@@ -53,7 +54,7 @@ def nearest_jump(symbols, lines):
     return min(distances, default=None)
 
 
-def _grid(symbols, dispersion, lines, center, half_width):
+def _grid(symbols, dispersion, lines, center, half_width, layer):
     lo, hi = max(center - half_width, MIN_EV), min(center + half_width, MAX_EV)
     if not (np.isfinite(center) and np.isfinite(half_width) and hi > lo):
         raise ValueError("Проверьте диапазон энергий.")
@@ -62,9 +63,10 @@ def _grid(symbols, dispersion, lines, center, half_width):
     points = [np.linspace(lo, hi, 1201), [center], [line.energy for line in lines]]
     for symbol in symbols:
         points.append(_table(symbol)[0])
-        curve = dispersion.curve(symbol)
-        if curve is not None:
-            points.append(curve.energy)
+        for key in (None, layer):
+            curve = dispersion.curve(symbol, key)
+            if curve is not None:
+                points.append(curve.energy)
     grid = np.unique(np.concatenate(points))
     return grid[(grid >= lo) & (grid <= hi)]
 
@@ -75,6 +77,11 @@ class EdgeSpectrum:
     correction: np.ndarray
     amplitude: np.ndarray
     opposite: np.ndarray
+    index: np.ndarray
+
+    @property
+    def mu(self):
+        return 4 * np.pi * self.index.imag / (xray_wavelength(self.energy / 1000) * 1e-8)
 
     @property
     def intensity(self):
@@ -83,21 +90,30 @@ class EdgeSpectrum:
     def rows(self, dispersion, symbol, layer, hkl, cell, lines):
         yield ("energy_eV", "wavelength_A", "element", "f_prime", "f_double_prime", "source",
                "layer", "h", "k", "l", "Re_F", "Im_F", "abs_F_squared", "phase_deg",
-               "abs_F0_squared", "abs_F_minus_hkl_squared", "scan_lines")
+               "abs_F0_squared", "abs_F_minus_hkl_squared", "delta", "beta", "mu_cm-1", "scan_lines")
         markers = {}
         for line in lines:
             markers.setdefault(line.energy, []).append(line.label)
-        for e, f, amp, opposite in zip(self.energy, self.correction, self.amplitude, self.opposite, strict=True):
-            yield (e, xray_wavelength(e / 1000), symbol, f.real, f.imag, csv_text(dispersion.source(symbol, e)),
+        for e, f, amp, opposite, n, mu in zip(self.energy, self.correction, self.amplitude, self.opposite,
+                                             self.index, self.mu, strict=True):
+            yield (e, xray_wavelength(e / 1000), symbol, f.real, f.imag, csv_text(dispersion.source(symbol, e, layer-1)),
                    layer, *hkl, amp.real, amp.imag, abs(amp)**2, np.angle(amp, deg=True) if abs(amp) > 1e-12 else "",
-                   abs(cell.ordinary)**2, abs(opposite)**2, ", ".join(markers.get(e, ())))
+                   abs(cell.ordinary)**2, abs(opposite)**2, -n.real, n.imag, mu, ", ".join(markers.get(e, ())))
 
 
-def edge_spectrum(cell, dispersion, symbol, lines, center, half_width):
+def edge_spectrum(cell, dispersion, symbol, lines, center, half_width, geometry, layer):
     """Both Friedel mates use +i f″. Only the fractional-position phases reverse."""
     symbols = {symbol, *(s for s, _ in cell.sites)}
-    grid = _grid(symbols, dispersion, lines, center, half_width)
-    corrections = {s: dispersion.spectrum(s, grid) for s in symbols}
+    grid = _grid(symbols, dispersion, lines, center, half_width, layer)
+    corrections = {s: dispersion.spectrum(s, grid, layer) for s in symbols}
     amplitude = cell.amplitude(corrections)
     opposite = cell.ordinary.conjugate() + sum(sites.conjugate() * corrections[s] for s, sites in cell.sites)
-    return EdgeSpectrum(grid, corrections[symbol], amplitude, opposite)
+    reference = lines[0].wavelength
+    base = dispersion.factors(reference)[layer]
+    if min(base) <= 0:
+        raise ValueError("Выберите опорную длину волны с положительными табличными f₁ и f₂.")
+    mean = dispersion.forward(layer, corrections)
+    ratios = (mean.real / base[0], mean.imag / base[1])
+    medium = geometry.layers[layer]
+    index = index_offset(medium.critical_deg, medium.mu_cm, xray_wavelength(grid / 1000), reference, ratios)
+    return EdgeSpectrum(grid, corrections[symbol], amplitude, opposite, index)

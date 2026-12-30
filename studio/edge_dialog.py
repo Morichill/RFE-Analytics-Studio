@@ -12,7 +12,7 @@ from .edge_scan import edge_spectrum, nearest_jump, sharp_jumps
 from .epitaxy import layer_reflections
 from .file_io import atomic_csv
 from .localization import tr
-from .localized_widgets import PlotWidget, QComboBox, QDialog, QFileDialog
+from .localized_widgets import PlotWidget, QCheckBox, QComboBox, QDialog, QFileDialog
 from .widgets import label
 from .xray_dispersion import CorrectionCurve, MAX_EV, MIN_EV
 
@@ -27,6 +27,7 @@ class EdgeDialog(QDialog):
         self.setWindowTitle("Аномальное рассеяние · спектры по энергии")
         self.resize(1020, 770)
         self.dispersion = dispersion
+        self.geometry = geometry
         self.lines = lines
         self.cells = layer_reflections(geometry, phases, model.hkl)
         self.hkl = model.hkl
@@ -54,11 +55,11 @@ class EdgeDialog(QDialog):
         selection.addWidget(label("({} {} {})".format(*self.hkl)))
         self.mode = QComboBox()
         self.mode.setAccessibleName("Структурный фактор")
-        self.mode.addItems(("|F|² и |F₀|²", "Re F и Im F", "|F(hkl)|² − |F(−h−k−l)|²"))
+        self.mode.addItems(("|F|² и |F₀|²", "Re F и Im F", "|F(hkl)|² − |F(−h−k−l)|²", "δ", "β", "μ"))
         selection.addWidget(self.mode)
         self.load = action(selection, "Импорт f′, f″…", self.import_csv)
         self.load.setToolTip("CSV для выбранного элемента. Столбцы energy_eV, f_prime, f_double_prime.")
-        self.reset = action(selection, "Вернуть Henke", self.reset_curve)
+        self.reset = action(selection, "Убрать CSV", self.reset_curve)
         root.addLayout(selection)
 
         controls = QHBoxLayout()
@@ -69,6 +70,9 @@ class EdgeDialog(QDialog):
         self.focus = action(controls, "К скачку f″", self.focus_edge)
         self.focus.setToolTip("Ближайшая к центру пара узлов Henke с резким ростом f″. Положение края приблизительное.")
         self.overview = action(controls, "Все энергии", self.show_all)
+        self.local = QCheckBox("CSV только для слоя")
+        self.local.setToolTip("При импорте и удалении CSV использовать выбранный слой. Его таблица имеет приоритет над общей.")
+        controls.addWidget(self.local)
         controls.addStretch()
         self.origin = label("", "secondary")
         controls.addWidget(self.origin)
@@ -96,7 +100,7 @@ class EdgeDialog(QDialog):
         self.grid.setAccessibleName("Поправки для каждой линии")
         self.grid.setMinimumHeight(128)
         self.grid.setToolTip("Выберите строку, чтобы перейти к её энергии. Для XRR используются только оптические константы.")
-        root.addWidget(self.grid, 2)
+        root.addWidget(self.grid, 3)
         self.note = label("", "secondary")
         self.note.setWordWrap(True)
         root.addWidget(self.note)
@@ -110,7 +114,8 @@ class EdgeDialog(QDialog):
         root.addLayout(footer)
         self.grid.currentCellChanged.connect(self.center_line)
         self.element.currentIndexChanged.connect(self.select_element)
-        self.layer.currentIndexChanged.connect(self.refresh)
+        self.layer.currentIndexChanged.connect(self.select_scope)
+        self.local.toggled.connect(self.refresh)
         self.center.valueChanged.connect(self.refresh)
         self.span.valueChanged.connect(self.refresh)
         self.mode.currentIndexChanged.connect(self.refresh)
@@ -124,12 +129,23 @@ class EdgeDialog(QDialog):
     def cell(self):
         return self.cells[self.layer.currentIndex()]
 
+    @property
+    def scope(self):
+        return self.layer.currentIndex() if self.local.isChecked() else None
+
+    def select_scope(self):
+        with QSignalBlocker(self.local):
+            self.local.setEnabled(self.symbol in dict(self.cell.sites))
+            self.local.setChecked(self.dispersion.curve(self.symbol, self.layer.currentIndex()) is not None)
+        self.refresh()
+
     def select_element(self):
         with QSignalBlocker(self.layer):
             for i, cell in enumerate(self.cells):
                 if self.symbol in dict(cell.sites):
                     self.layer.setCurrentIndex(i)
                     break
+        self.select_scope()
         jump = nearest_jump((self.symbol,), self.lines)
         self.focus.setEnabled(bool(jump))
         if jump and jump[0] <= 300:
@@ -160,7 +176,7 @@ class EdgeDialog(QDialog):
         rows = []
         ordinary = abs(self.cell.ordinary)**2
         for line in self.lines:
-            corrections = self.dispersion.corrections(line.wavelength)
+            corrections = self.dispersion.corrections(line.wavelength, self.layer.currentIndex())
             f = corrections[self.symbol]
             value, change = "—", "—"
             if line.label.startswith("GIXRD"):
@@ -170,7 +186,7 @@ class EdgeDialog(QDialog):
                     change = f"{intensity / ordinary - 1:+.2%}"
             rows.append((line.label, f"{line.energy:.4f}", f"{line.wavelength:.9f}",
                          f"{f.real:+.5f}", f"{f.imag:.5f}", value, change,
-                         self.dispersion.source(self.symbol, line.energy)))
+                         self.dispersion.source(self.symbol, line.energy, self.layer.currentIndex())))
         with QSignalBlocker(self.grid):
             selected = self.grid.currentRow()
             fill(self.grid, rows)
@@ -183,7 +199,7 @@ class EdgeDialog(QDialog):
         self.status.clear()
         try:
             self.spectrum = edge_spectrum(self.cell, self.dispersion, self.symbol, self.lines,
-                                          self.center.value(), self.span.value())
+                                          self.center.value(), self.span.value(), self.geometry, self.layer.currentIndex())
         except ValueError as exc:
             self.spectrum = None
             self.status.setText(str(exc))
@@ -196,15 +212,16 @@ class EdgeDialog(QDialog):
             return
         self.fill_table()
         self.draw()
-        curve = self.dispersion.curve(self.symbol)
-        self.reset.setEnabled(curve is not None)
+        self.reset.setEnabled(self.dispersion.curve(self.symbol, self.scope) is not None)
+        curve = self.dispersion.curve(self.symbol, self.layer.currentIndex()) or self.dispersion.curve(self.symbol)
         if curve is None:
             self.origin.setText("Henke · LBNL")
             note = tr("У края поглощения табличные поправки могут отличаться от данных конкретного образца.")
         else:
             hits = sum(int(curve.covers(line.energy)) for line in self.lines)
-            self.origin.setText(f"CSV · {curve.energy[0]:.3f} – {curve.energy[-1]:.3f} eV")
-            note = tr("Поправки из CSV для {0} из {1} линий. За пределами таблицы используется Henke.").format(
+            tag = tr("Слой") + f" {curve.layer+1}" if curve.layer is not None else "CSV"
+            self.origin.setText(f"{tag} · {curve.energy[0]:g} – {curve.energy[-1]:g} eV")
+            note = tr("Поправки из CSV для {0} из {1} линий. За пределами таблицы действуют общие данные.").format(
                 hits, len(self.lines))
         if self.symbol not in dict(self.cell.sites):
             note += " " + tr("Элемент не входит в выбранный слой.")
@@ -225,13 +242,16 @@ class EdgeDialog(QDialog):
         elif mode == 1:
             self.reflection.plot(energy, s.amplitude.real, pen=_pen("#86bcff"), name="Re F")
             self.reflection.plot(energy, s.amplitude.imag, pen=_pen("#ffb960"), name="Im F")
-        else:
+        elif mode == 2:
             difference = s.intensity - np.abs(s.opposite)**2
             # Suppress roundoff for centrosymmetric cells.
             if np.max(np.abs(difference)) < 1e-12 * max(1, s.intensity.max()):
                 difference[:] = 0
             self.reflection.plot(energy, difference, pen=_pen("#86bcff"), name="Δ|F|²")
-        self.reflection.setLabel("left", ("|F|² (e²)", "F (e)", "Δ|F|² (e²)")[mode])
+        else:
+            values = (-s.index.real * 1e6, s.index.imag * 1e6, s.mu)[mode - 3]
+            self.reflection.plot(energy, values, pen=_pen("#86bcff"), name=self.mode.currentText())
+        self.reflection.setLabel("left", ("|F|² (e²)", "F (e)", "Δ|F|² (e²)", "δ × 10⁶", "β × 10⁶", "μ, см⁻¹")[mode])
         self.cursors = []
         markers = {line.energy for line in self.lines if energy[0] <= line.energy <= energy[-1]}
         for plot in (self.atomic, self.reflection):
@@ -259,13 +279,17 @@ class EdgeDialog(QDialog):
         phase = f"{np.angle(amp, deg=True):+.2f}°" if abs(amp) > 1e-12 else "—"
         self.readout.setText(f"{self.symbol}   ·   {e:.4f} eV   ·   f′ {f.real:+.5f}   ·   f″ {f.imag:.5f}"
                              f"   ·   |F|² {abs(amp)**2:.6g}   ·   φ {phase}")
+        if self.mode.currentIndex() >= 3:
+            n = s.index[i]
+            mu = 4 * np.pi * n.imag * e / (self.lines[0].energy * self.lines[0].wavelength * 1e-8)
+            self.readout.setText(f"{self.symbol}   ·   {e:.4f} eV   ·   δ {-n.real:.6g}   ·   β {n.imag:.6g}   ·   μ {mu:.5g} cm⁻¹")
 
     def import_csv(self):
         path, _ = QFileDialog.getOpenFileName(self, "Импорт f′, f″…", "", "CSV (*.csv *.txt)")
         if not path:
             return
         try:
-            curve = CorrectionCurve.from_csv(path, self.symbol)
+            curve = CorrectionCurve.from_csv(path, self.symbol, layer=self.scope)
             if not any(curve.covers(line.energy) for line in self.lines):
                 raise ValueError("Диапазон таблицы не содержит ни одной энергии сканов.")
         except (ValueError, OSError) as exc:
@@ -276,7 +300,7 @@ class EdgeDialog(QDialog):
         self.set_window(.5 * (hi + lo), max(.01, .5 * (hi - lo)))
 
     def replace_curve(self, curves):
-        others = tuple(c for c in self.dispersion.curves if c.symbol != self.symbol)
+        others = tuple(c for c in self.dispersion.curves if (c.symbol, c.layer) != (self.symbol, self.scope))
         self.dispersion = replace(self.dispersion, curves=others + curves)
 
     def reset_curve(self):

@@ -160,6 +160,7 @@ class StructureFitDialog(CalculationDialog):
         self.anomalous.setToolTip("Добавляет f′ + i f″ к f₀ каждого элемента. Оптические поля GIXRD и XRR используют дисперсию в обоих режимах.")
         optical.addWidget(self.anomalous)
         self.spectra = action(optical, "Спектры f′, f″…", self.open_spectra)
+        self.clear_curves = action(optical, "Сброс CSV", self.reset_curves)
         self.spectra.setToolTip("Графики поправок и F(hkl) по энергии. Импорт экспериментальных f′ и f″.")
         self.compare = QCheckBox("Сравнить с f₀")
         self.compare.setToolTip("Та же структура и оптика. Масштаб и фон повторно подобраны для f₀.")
@@ -441,6 +442,7 @@ class StructureFitDialog(CalculationDialog):
         self.substrate_formula.setEnabled(spectral)
         self.anomalous.setEnabled(spectral)
         self.spectra.setEnabled(spectral)
+        self.clear_curves.setVisible(spectral and bool(self.correction_curves))
         self.compare.setEnabled(spectral and self.anomalous.isChecked() and not is_xrr and self.fit is not None)
         self.detector_settings.setVisible(spectral and not is_xrr and index > 0)
         data = self.xrr[index - len(self.scans)] if is_xrr else self.scans[index]
@@ -542,6 +544,10 @@ class StructureFitDialog(CalculationDialog):
     def dispersion(self, geometry):
         return Dispersion.from_stack(geometry, self.phases, self.substrate_formula.text(),
                                      anomalous=self.anomalous.isChecked(), curves=self.correction_curves)
+
+    def reset_curves(self):
+        self.correction_curves = ()
+        self.invalidate()
 
     def open_spectra(self):
         from .edge_dialog import EdgeDialog

@@ -597,11 +597,16 @@ C 0.1 0.2 0.3 0.5 0.01
             self.assertAlmostEqual(viewer.center.value(), 11105.)
             viewer.mode.setCurrentIndex(1)
             viewer.mode.setCurrentIndex(2)
+            for mode in (3, 4, 5):
+                viewer.mode.setCurrentIndex(mode)
+                self.assertIn("cm⁻¹", viewer.readout.text())
+            viewer.local.click()
             viewer.focus.click()
             self.assertAlmostEqual(viewer.center.value(), 11103.1)
             with patch("studio.edge_dialog.QFileDialog.getOpenFileName", return_value=(str(measured), "")):
                 viewer.load.click()
             self.assertEqual(viewer.grid.item(3, 7).text(), measured.name)
+            self.assertEqual(viewer.dispersion.curves[0].layer, 1)
             self.assertEqual(viewer.grid.item(0, 7).text(), "Henke")
             self.assertIn("4 of 6", viewer.note.text())
             viewer.reset.click()

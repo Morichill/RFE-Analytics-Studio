@@ -53,13 +53,16 @@ class AnomalousTests(unittest.TestCase):
         self.assertLess(distance, 2)
         hkl = self.model.hkl
         cell = strained_reflection(self.phases[1], hkl, 1.8)
-        scan = edge_spectrum(cell, self.dispersion, element, lines, 10000., 4000.)
+        scan = edge_spectrum(cell, self.dispersion, element, lines, 10000., 4000., self.stack, 1)
         for energy in (11103., 11103.2, 10000.):
             self.assertLess(np.min(abs(scan.energy - energy)), 1e-8)
         for line in lines:
             i = np.searchsorted(scan.energy, line.energy)
             self.assertEqual(scan.energy[i], line.energy)
             self.assertAlmostEqual(scan.amplitude[i], cell.amplitude(self.dispersion.corrections(line.wavelength)))
+            index = _index_offsets(self.stack, line.wavelength, CU_KA.alpha1, self.dispersion)[1]
+            self.assertAlmostEqual(scan.index[i], index, places=14)
+            self.assertAlmostEqual(scan.mu[i], 4*np.pi*index.imag / (line.wavelength * 1e-8))
         np.testing.assert_allclose(scan.intensity, np.abs(scan.opposite)**2, rtol=1e-10)
         rows = list(scan.rows(self.dispersion, element, 2, hkl, cell, lines))
         self.assertIn("GIXRD 2, XRR 1", [row[-1] for row in rows])
@@ -166,6 +169,26 @@ class AnomalousTests(unittest.TestCase):
                 np.testing.assert_allclose(d.factors(wave)[1], .65 * np.array(si) + .35 * np.array([22, 2]))
         np.testing.assert_array_equal(_index_offsets(self.stack, CU_KA.alpha1, CU_KA.alpha1, d),
                                       _index_offsets(self.stack, CU_KA.alpha1, CU_KA.alpha1))
+
+    def test_layer_specific_csv_overrides_shared_element_only_in_its_window(self):
+        shared = CorrectionCurve("Si", "shared.csv", [11000, 11200], [1j, 1j])
+        local = CorrectionCurve("Si", "alloy.csv", [11100, 11102], [-2+3j, -2+3j], layer=1)
+        default = replace(self.dispersion, curves=(shared,))
+        custom = replace(default, curves=(shared, local))
+        wave = self.detectors[0].scan.wavelength
+        self.assertEqual(custom.source("Si", 11101, 1), "alloy.csv")
+        self.assertEqual(custom.source("Si", 11105, 1), "shared.csv")
+        self.assertEqual(custom.corrections(wave, 0)["Si"], 1j)
+        self.assertEqual(custom.corrections(wave, 1)["Si"], -2+3j)
+        a, b = [_index_offsets(self.stack, wave, CU_KA.alpha1, d) for d in (default, custom)]
+        np.testing.assert_array_equal(a[[0, 2]], b[[0, 2]])
+        self.assertGreater(b[1].imag, a[1].imag)
+        angles = np.linspace(36, 40, 100)
+        signals = [coherent_wave(self.stack, self.phases, self.model, angles, wave, CU_KA.alpha1, d)
+                   for d in (default, custom)]
+        self.assertFalse(np.allclose(signals[0].coherent, signals[1].coherent))
+        with self.assertRaises(ValueError):
+            replace(default, curves=(replace(local, symbol="Ge", layer=0),))
 
     def test_reject_ambiguous_units_unphysical_or_duplicate_corrections(self):
         with TemporaryDirectory() as work:

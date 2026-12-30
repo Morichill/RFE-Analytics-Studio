@@ -127,11 +127,16 @@ def _index_offsets(stack, wavelength, primary, dispersion=None):
         raise ValueError("Проверьте длину волны в ангстремах.")
     critical = [layer.critical_deg for layer in stack.layers] + [stack.substrate_critical_deg]
     mu = [layer.mu_cm for layer in stack.layers] + [stack.substrate_mu_cm]
-    # n = 1 - δ + iβ. Enter αc at λ1. Away from edges δ scales as λ².
+    ratios = dispersion.ratios(wavelength, primary).T if dispersion is not None else None
+    return index_offset(critical, mu, wavelength, primary, ratios)
+
+
+def index_offset(critical, mu, wavelength, primary, ratios):
+    """n − 1 for a vector of media at one λ, or for one medium over a spectrum."""
     delta = 2 * np.sin(np.deg2rad(critical) / 2)**2 * (wavelength / primary)**2
     beta = np.asarray(mu) * wavelength * 1e-8 / (4 * np.pi)
-    if dispersion is not None:
-        f1, f2 = dispersion.ratios(wavelength, primary).T
+    if ratios is not None:
+        f1, f2 = ratios
         delta *= f1
         # μ(E) ∝ λ(E) Σf₂(E). β is μλ/(4π) in consistent units.
         beta *= f2 * (wavelength / primary)
