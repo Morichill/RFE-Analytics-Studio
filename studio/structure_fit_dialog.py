@@ -12,6 +12,7 @@ from PySide6.QtWidgets import QAbstractSpinBox, QHBoxLayout, QHeaderView, QTable
 
 from .diffraction_dialog import CalculationDialog, action, field, table
 from .diffraction_io import load_scan
+from .energy_calibration import calibrated_wave
 from .epitaxy import ScanInput, fit_epitaxy_series, simulated_superlattice, simulated_xrr
 from .epitaxy_refinement import (OPTICAL_FIELDS, LayerVariable, ParameterSpace, optical_variables,
                                   suggested_variables, update_stack)
@@ -56,7 +57,7 @@ class StructureFitDialog(CalculationDialog):
         self.phases = tuple(parent.phases)
         self.model, self.geometry = params["model"], params["geometry"]
         self.scans = [ScanInput(parent.caption.text(), parent.scan, self.geometry.incidence_deg,
-                                energy_fwhm_ev=parent.energy_fwhm_ev),
+                                energy_fwhm_ev=parent.energy_fwhm_ev, calibration=parent.energy_calibration),
                       *parent.extra_gixrd_scans]
         self.xrr = list(parent.xrr_scans)
         self.params = params
@@ -122,6 +123,8 @@ class StructureFitDialog(CalculationDialog):
         self.shifts = QCheckBox("Сдвиги краёв по слоям")
         self.shifts.setChecked(any(layer.edge_symbol for layer in self.geometry.layers))
         band.addWidget(self.shifts)
+        self.calibrate = action(band, "Калибровка…", self.edit_calibration)
+        self.calibrate.setToolTip("Задать общий эталон и выбрать сканы для поправки энергии.")
         self.shift_hint = label("ΔE > 0 сдвигает край к большей энергии. Без флажка строки сдвиг фиксирован.", "secondary")
         self.shift_hint.setWordWrap(True)
         band.addWidget(self.shift_hint, 1)
@@ -180,7 +183,8 @@ class StructureFitDialog(CalculationDialog):
         self.compare.setToolTip("Та же структура и оптика. Масштаб и фон повторно подобраны для f₀.")
         optical.addWidget(self.compare)
         optical.addStretch()
-        optical.addWidget(label(f"λ₁ = {self.wavelength:g} Å", "secondary"))
+        self.reference_label = label("", "secondary")
+        optical.addWidget(self.reference_label)
         layout.addLayout(optical)
         self.grid = table(("Слой", "Параметр", "Старт", "Мин.", "Макс.", "Результат", "1σ", "Оценка"))
         self.grid.setMinimumHeight(202)
@@ -189,7 +193,7 @@ class StructureFitDialog(CalculationDialog):
         self.grid.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         for col, width in enumerate((154, 96, 114, 114, 114, 100, 84)):
             self.grid.setColumnWidth(col, width)
-        variables = suggested_variables(self.geometry, self.model.repeats) + optical_variables(self.geometry, self.wavelength)
+        variables = suggested_variables(self.geometry, self.model.repeats) + optical_variables(self.geometry, self.primary)
         self.edge_elements = {}
         variables += tuple(LayerVariable(i, "edge_shift_ev", min(-5., layer.edge_shift_ev),
                                          max(5., layer.edge_shift_ev)) for i, layer in enumerate(self.geometry.layers))
@@ -221,7 +225,7 @@ class StructureFitDialog(CalculationDialog):
                 chooser.currentIndexChanged.connect(self.invalidate)
                 self.grid.setCellWidget(i, 1, chooser)
                 self.edge_elements[v.layer] = chooser
-            start = estimate.initial if estimate is not None else v.value(self.geometry, self.wavelength)
+            start = estimate.initial if estimate is not None else v.value(self.geometry, self.primary)
             if v.field in OPTICAL_FIELDS:
                 tip = tr("Эффективная электронная плотность, эквивалентная αкр при λ₁."
                          if v.field == "density_e_a3" else "Линейный коэффициент поглощения при λ₁.")
@@ -253,6 +257,8 @@ class StructureFitDialog(CalculationDialog):
         self.close_button = action(footer, "Отмена", self.reject)
         self.stop = action(footer, "Остановить", self.request_stop)
         self.stop.hide()
+        self.uncertainty = action(footer, "Вклады в 1σ…", self.show_uncertainty)
+        self.uncertainty.hide()
         footer.addStretch()
         self.run_button = action(footer, "Уточнить", self.run, "primary")
         self.apply = action(footer, "Применить результат", self.accept)
@@ -285,6 +291,46 @@ class StructureFitDialog(CalculationDialog):
         super().showEvent(event)
         if self.shifts.isChecked():
             self.grid.scrollToBottom()
+
+    @property
+    def primary(self):
+        try:
+            return calibrated_wave(self.wavelength, self.scans[0].calibration)
+        except ValueError:
+            # Keep the editor accessible for removing a now-invalid calibration
+            # after λ₁ changes. The solver still validates every selected line.
+            return self.wavelength
+
+    def parameter_name(self, variable):
+        if variable.field == "edge_shift_ev":
+            return f"ΔE · {self.fit.geometry.layers[variable.layer].edge_symbol} (eV)"
+        return tr(_NAMES[variable.field])
+
+    def edit_calibration(self):
+        from .energy_calibration_dialog import CalibrationDialog
+        try:
+            editor = CalibrationDialog(self)
+        except ValueError as exc:
+            self.status.setText(str(exc))
+            return
+        if editor.exec():
+            entries = [replace(s, calibration=editor.calibration if check.isChecked() else None)
+                       for s, check in zip((*self.scans, *self.xrr), editor.selected, strict=True)]
+            if any(a.calibration != b.calibration for a, b in zip((*self.scans, *self.xrr), entries)):
+                self.scans, self.xrr = entries[:len(self.scans)], entries[len(self.scans):]
+                if editor.calibration:
+                    with QSignalBlocker(self.energy_model):
+                        self.energy_model.setChecked(True)
+                self.refresh_scans(self.scan_picker.currentIndex())
+                self.invalidate()
+        editor.deleteLater()
+
+    def show_uncertainty(self):
+        from .energy_calibration_dialog import UncertaintyDialog
+        cal = next(s.calibration for s in (*self.scans, *self.xrr) if s.calibration)
+        dialog = UncertaintyDialog(self, self.fit, cal)
+        dialog.exec()
+        dialog.deleteLater()
 
     def identify(self, variable):
         if variable.layer is None:
@@ -464,7 +510,7 @@ class StructureFitDialog(CalculationDialog):
         if self.optical.isChecked():
             for variable, selected, box, *_ in self.inputs:
                 if variable.field in OPTICAL_FIELDS:
-                    value = variable.value(self.geometry, self.wavelength)
+                    value = variable.value(self.geometry, self.primary)
                     factors = (0.96, 1.04) if variable.field == "density_e_a3" else (1.27, 0.8)
                     with QSignalBlocker(box), QSignalBlocker(selected):
                         box.setValue(value * factors[variable.layer])
@@ -472,6 +518,11 @@ class StructureFitDialog(CalculationDialog):
         self.invalidate()
 
     def invalidate(self):
+        self.uncertainty.hide()
+        self.grid.horizontalHeaderItem(6).setText("1σ")
+        self.reference_label.setText(f"λ₁ = {self.primary:.8g} Å")
+        count_cal = sum(e.calibration is not None for e in (*self.scans, *self.xrr))
+        self.calibrate.setText(tr("Калибровка…") if not count_cal else tr("Калибровка ({0})…").format(count_cal))
         self.fit = None
         self.apply.setEnabled(False)
         self.optical.setEnabled(bool(self.xrr))
@@ -502,7 +553,7 @@ class StructureFitDialog(CalculationDialog):
             self.grid.setItem(i, 7, QTableWidgetItem("—" if active else tr("Фиксировано")))
             if not active and not shift:
                 with QSignalBlocker(boxes[0]):
-                    boxes[0].setValue(variable.value(self.geometry, self.wavelength))
+                    boxes[0].setValue(variable.value(self.geometry, self.primary))
         self.run_button.setEnabled(count > 0)
         self.summary.setText(tr("Выбрано {0} из {1} · остальные параметры фиксированы.").format(count, visible))
         self.status.setText("Укажите старт и границы. Изменения попадут в структуру после применения результата.")
@@ -533,6 +584,9 @@ class StructureFitDialog(CalculationDialog):
         with QSignalBlocker(self.bandwidth):
             self.bandwidth.setValue(data.energy_fwhm_ev)
         self.scan_energy.setText(f"{wave:.9g} Å")
+        if data.calibration:
+            cal = data.calibration
+            self.scan_energy.setText(f"→ {energy + cal.offset:.4f} ± {cal.sigma:.3g} eV")
         self.incidence.setEnabled(0 < index < len(self.scans))
         self.incidence_box.setVisible(not is_xrr)
         self.xrr_controls.setVisible(is_xrr)
@@ -624,7 +678,7 @@ class StructureFitDialog(CalculationDialog):
                 variables.append(replace(v, lower=low.value(), upper=high.value()))
                 start.append(initial.value())
         stack = replace(self.geometry, layers=tuple(layers))
-        return update_stack(stack, variables, start, self.wavelength), tuple(variables)
+        return update_stack(stack, variables, start, self.primary), tuple(variables)
 
     def dispersion(self, geometry):
         return Dispersion.from_stack(geometry, self.phases, self.substrate_formula.text(),
@@ -653,7 +707,7 @@ class StructureFitDialog(CalculationDialog):
         self.invalidate()
         try:
             geometry, variables = self.starting_point()
-            ParameterSpace(geometry, variables, self.model.repeats, self.wavelength)
+            ParameterSpace(geometry, variables, self.model.repeats, self.primary)
             dispersion = self.dispersion(geometry) if self.energy_model.isChecked() else None
         except ValueError as exc:
             self.status.setText(str(exc))
@@ -702,10 +756,16 @@ class StructureFitDialog(CalculationDialog):
             return
         self.fit = fit
         report = fit.refinement
+        calibrated = any(e.calibration is not None for e in report.estimates)
+        self.uncertainty.setVisible(calibrated)
+        self.grid.horizontalHeaderItem(6).setText(tr("1σ общая") if calibrated else "1σ")
         rows = [i for i, (_, selected, *_) in enumerate(self.inputs) if selected.isChecked()]
         for i, e in zip(rows, report.estimates, strict=True):
             self.grid.setItem(i, 5, QTableWidgetItem(f"{e.value:.6g}"))
             self.grid.setItem(i, 6, QTableWidgetItem("—" if e.stderr is None else f"{e.stderr:.3g}"))
+            if calibrated:
+                self.grid.item(i, 6).setToolTip(tr("Подгонка {0} · шкала {1}").format(
+                    f"{e.statistical:.4g}", f"{e.calibration:.4g}"))
             title = tr(_STATUS[e.status])
             if e.status == "correlated":
                 title += f" · {e.max_correlation:.3f}"
@@ -727,4 +787,6 @@ class StructureFitDialog(CalculationDialog):
         self.show_scan()
         self.status.setText("Проверьте выделенные оценки. Наведите указатель на оценку, чтобы увидеть связь параметров."
                             if report.warning else "1σ — локальная оценка. Проверьте устойчивость при другом старте.")
+        if calibrated:
+            self.status.setText("Общая 1σ учитывает калибровку. В «Вклады в 1σ…» показаны погрешности и разности сдвигов.")
         self.apply.setEnabled(True)

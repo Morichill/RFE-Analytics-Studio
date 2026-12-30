@@ -35,6 +35,8 @@ class EpitaxyControls(QWidget):
         row.addStretch()
         self.shift_demo = action(row, "Сдвиги краёв Ge", lambda: dialog.demo(shifts=True))
         self.shift_demo.setToolTip("Два слоя SiGe, разные химические сдвиги и конечная ширина полосы пучка.")
+        self.calibration_demo = action(row, "Эталон Ge", lambda: dialog.demo(calibrated=True))
+        self.calibration_demo.setToolTip("Шесть сканов со смещённой шкалой и независимый дублет Cu Kα.")
         self.markers = QCheckBox("Порядки сателлитов")
         self.markers.setChecked(True)
         self.markers.toggled.connect(dialog.draw_profile)

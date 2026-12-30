@@ -200,6 +200,10 @@ class EdgeDialog(QDialog):
             fill(self.grid, rows)
             for i, line in enumerate(self.lines):
                 self.grid.item(i, 0).setToolTip(line.name)
+                if line.offset_ev or line.sigma_ev:
+                    self.grid.item(i, 1).setToolTip(
+                        f"{line.energy - line.offset_ev:.5f} eV → {line.energy:.5f} eV\n"
+                        f"{line.offset_ev:+.5f} ± {line.sigma_ev:.4g} eV")
             if selected >= 0:
                 self.grid.setCurrentCell(selected, 0)
 

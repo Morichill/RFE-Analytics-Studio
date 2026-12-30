@@ -153,7 +153,20 @@ Positive ΔE moves an edge to higher energy. Studio evaluates the selected eleme
 
 Studio averages intensities over a Gaussian truncated at ±5σ with σ = FWHM / √(8 ln 2). FWHM can reach 100 eV. The entire band must fit within the model’s energy range. Integration splits at shifted table knots and allows up to 256 intervals per line. Spectral plots show the intrinsic shifted curves.
 
-Check energies against a reference and measure on both sides of the edge. [Energy resolution and stability](https://journals.iucr.org/s/issues/2001/03/00/sl2007/) affect the interpretation of ΔE. Local 1σ estimates exclude uncertainties in calibration, specified widths and atomic tables. A shift alone cannot identify an oxidation state.
+Check energies against a reference and measure on both sides of the edge. [Energy resolution and stability](https://journals.iucr.org/s/issues/2001/03/00/sl2007/) affect the interpretation of ΔE. A shift alone cannot identify an oxidation state.
+
+#### Reference energy calibration
+
+1. Open **Superlattice → Ge reference → Refine layers… → Calibration…**. The simulated monochromator reads 0.8 eV low. The six affected scans are selected. The independent Cu Kα doublet is excluded. Select only scans sharing the same offset.
+2. Name the standard and enter the measured and reference energies of the same feature. Alternatively, open **Reference spectrum…** and load the [example CSV](examples/diffraction/Ge-standard.csv). Use UTF-8 absorption data μ(E) up to 8 MiB with increasing energies and header `energy_eV,mu` or `energy_keV,mu`. For decimal commas, use a semicolon delimiter.
+3. Check the marker. For several transitions, set the window in eV and click **Find dμ/dE peak**. Studio needs at least nine points. It finds the strongest rising feature using a five-point derivative on a uniform grid and parabolic peak interpolation. Verify that the reference uses the same [XAS inflection point convention](https://www.nature.com/articles/s41597-026-07966-x).
+4. Supply independent standard uncertainties of the measured edge and reference energy in eV, for example from repeated observations and the reference certificate. The peak finder does not estimate them. Zero excludes that contribution. The synthetic example gives 11,103.1 − 11,102.3 = +0.8 eV with √(0.04² + 0.03²) = 0.05 eV.
+5. Check the raw and corrected energies. Select **Apply → Refine → 1σ breakdown…** for fit, calibration and combined uncertainties and sensitivity per eV. The second table gives B − A for refined shifts of the same element in different layers.
+6. **Apply result** retains the calibration until the primary scan changes. Files and raw energies stay intact. Review newly added scans. To undo, select **Remove calibration** and refine again. Fit CSV includes the standard, source, raw and corrected energies, uncertainty components and pairwise differences.
+
+One constant offset applies to the selected scans, including both components of any selected doublet. XRR angles from Qz use the original wavelength. Calibration changes photon energy before GIXRD and XRR calculations. A chemical shift moves only the selected atomic table. FWHM remains a separate line width.
+
+Studio uses [first-order propagation with covariance](https://www.nist.gov/pml/nist-technical-note-1297/nist-tn-1297-appendix-law-propagation-uncertainty). The fit Jacobian and two profile evaluations at ±0.001 eV about the common correction give parameter sensitivities. Similar sensitivities reduce the common contribution to shift differences. These local uncertainties exclude inter-scan drift, energy scale nonlinearity, width uncertainty and atomic table errors. A bound or singular solution prevents a symmetric 1σ estimate.
 
 #### Mass fraction uncertainties
 

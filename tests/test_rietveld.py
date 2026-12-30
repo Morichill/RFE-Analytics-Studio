@@ -574,6 +574,99 @@ C 0.1 0.2 0.3 0.5 0.01
         dialog.set_scan(dialog.scan, "replacement", dialog.wave.value())
         self.assertEqual(dialog.xrr_scans, ())
 
+    def test_reference_calibration_joint_shifts_and_uncertainty_export(self):
+        from studio.energy_calibration_dialog import CalibrationDialog, UncertaintyDialog
+        from studio.structure_fit_dialog import StructureFitDialog
+        from studio.xray_dispersion import line_energy
+        dialog, root, wait = self.simulator_dialog("en")
+        dialog.epitaxy.calibration_demo.click()
+        wait()
+        path = root / "Ge.csv"
+        x = np.linspace(11098.3, 11106.3, 81)
+        np.savetxt(path, np.c_[x, np.tanh(x - 11102.3)], header="energy_eV,mu", comments="", delimiter=",")
+        self.assertAlmostEqual(line_energy(dialog.extra_gixrd_scans[0].scan.wavelength), 11101.)
+
+        def calibrate(window):
+            self.assertFalse(window.selected[0].isChecked())
+            window.select(False)
+            self.assertFalse(window.apply.isEnabled())
+            window.select(True)
+            window.selected[0].setChecked(False)
+            with patch("studio.energy_calibration_dialog.QFileDialog.getOpenFileName", return_value=(str(path), "")):
+                window.load.click()
+            self.assertAlmostEqual(window.measured.value(), 11102.3, places=4)
+            self.assertAlmostEqual(window.calibration.sigma, .05)
+            self.assertAlmostEqual(float(window.grid.item(1, 2).text()), 11101.8)
+            self.assertAlmostEqual(float(window.grid.item(4, 2).text()), 11101.8)
+            self.assertIn("6 of 7", window.summary.text())
+            window.apply.click()
+            return window.result()
+
+        def inspect(window):
+            self.assertEqual(window.grid.rowCount(), 2)
+            self.assertEqual(window.pairs.rowCount(), 1)
+            self.assertLess(float(window.pairs.item(0, 4).text()), .007)
+            window.accept()
+            return window.result()
+
+        def fit(editor):
+            with patch.object(CalibrationDialog, "exec", calibrate):
+                editor.edit_calibration()
+            self.assertIsNone(editor.scans[0].calibration)
+            self.assertEqual(editor.scans[1].calibration, editor.xrr[0].calibration)
+            editor.run_button.click()
+            until = monotonic() + 240
+            while editor.timer.isActive() and monotonic() < until:
+                QApplication.processEvents()
+                sleep(.01)
+            self.assertTrue(editor.apply.isEnabled(), editor.status.text())
+            self.assertFalse(editor.uncertainty.isHidden())
+            self.assertLess(editor.fit.refinement.final_rwp, .006)
+            for estimate, actual in zip(editor.fit.refinement.estimates, (-1.35, 1.75), strict=True):
+                self.assertAlmostEqual(estimate.value, actual, delta=.025)
+                self.assertLess(estimate.statistical, .006)
+                self.assertAlmostEqual(estimate.calibration, .05, delta=.003)
+                self.assertAlmostEqual(estimate.stderr, np.hypot(estimate.statistical, estimate.calibration))
+            self.assertAlmostEqual(editor.fit.refinement.differences[0].value, 3.1, delta=.03)
+            self.assertLess(editor.fit.refinement.differences[0].calibration, .001)
+            with patch.object(UncertaintyDialog, "exec", inspect):
+                editor.show_uncertainty()
+            editor.apply.click()
+            return editor.result()
+
+        with patch.object(StructureFitDialog, "exec", fit):
+            dialog.refine_structure()
+        saved = root / "calibrated.csv"
+        with patch("studio.rietveld_dialog.QFileDialog.getSaveFileName", return_value=(str(saved), "")):
+            dialog.export.click()
+        with saved.open(encoding="utf-8-sig", newline="") as stream:
+            rows = list(csv.reader(stream, delimiter=";"))
+        self.assertTrue(any("sensitivity_per_eV" in r for r in rows))
+        self.assertTrue(any("shift_B_minus_A_eV" in r for r in rows))
+        self.assertTrue(any(r and "Ge.csv" in r[-1] for r in rows))
+        index = next(i for i, r in enumerate(rows) if "raw_energy_eV" in r)
+        for i, r in enumerate(rows[index+1:index+9]):
+            self.assertAlmostEqual(float(r[4]) - float(r[3]), 0. if i < 2 else .8)
+
+        def reopen(editor):
+            result = editor.fit
+            with patch.object(CalibrationDialog, "exec", lambda d: d.reject()):
+                editor.edit_calibration()
+            self.assertIs(editor.fit, result)
+            self.assertAlmostEqual(editor.input_energy.value(), 11101.)
+            self.assertAlmostEqual(line_energy(result.scans[1].fit.waves[0].wavelength), 11101.8)
+            with patch.object(CalibrationDialog, "exec", lambda d: (d.remove(), d.result())[1]):
+                editor.edit_calibration()
+            self.assertIsNone(editor.fit)
+            self.assertFalse(any(s.calibration for s in (*editor.scans, *editor.xrr)))
+            editor.reject()
+            return editor.result()
+
+        with patch.object(StructureFitDialog, "exec", reopen):
+            dialog.refine_structure()
+        self.assertAlmostEqual(dialog.extra_gixrd_scans[0].calibration.offset, .8)
+        self.assertAlmostEqual(line_energy(dialog.extra_gixrd_scans[0].scan.wavelength), 11101.)
+
     def test_joint_chemical_shifts_bandwidth_and_saved_result(self):
         from studio.edge_dialog import EdgeDialog
         from studio.structure_fit_dialog import StructureFitDialog
