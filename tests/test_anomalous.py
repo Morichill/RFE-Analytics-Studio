@@ -1,0 +1,146 @@
+"""Independent atomic checks, then a multi-energy Si/SiGe simulator fit."""
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+import numpy as np
+from periodictable import Ge, Si
+from periodictable.cromermann import fxrayatq
+from periodictable.xsf import xray_wavelength
+
+from studio.crystal import Crystal, strained_reflection, structure_amplitudes
+from studio.diffraction_io import CU_KA
+from studio.epitaxy import (ScanInput, Superlattice, coherent_wave, epitaxy_rows, fit_epitaxy_series,
+                            simulate_profile, simulated_edge_series)
+from studio.epitaxy_refinement import optical_variables, update_stack
+from studio.gixrd_optics import Layer, Stack, _index_offsets
+from studio.xray_dispersion import CorrectionCurve, Dispersion, atomic_correction
+from studio.xrr import XrrProfile
+
+
+class AnomalousTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.primary, cls.phases, cls.stack, cls.model, cls.detectors, cls.xrr = simulated_edge_series()
+        cls.dispersion = Dispersion.from_stack(cls.stack, cls.phases, "Si")
+
+    def test_ge_k_edge_matches_published_forward_factors(self):
+        # https://henke.lbl.gov/optical_constants/sf/ge.nff, in eV.
+        energy = np.array([11103., 11103.2])
+        fp = atomic_correction("Ge", energy)
+        np.testing.assert_allclose(fp.real, [20.2986 - 32, 20.2990 - 32], atol=1e-8)
+        np.testing.assert_allclose(fp.imag, [.512790, 3.89712], atol=1e-8)
+        for e, value in zip(energy, fp):
+            line = xray_wavelength(e / 1000)
+            self.assertAlmostEqual(self.dispersion.corrections(line)["Ge"], value, places=8)
+        with self.assertRaises(ValueError):
+            atomic_correction("Ge", [10000, 31000])
+
+    def test_friedel_pair_sign_occupancy_and_thermal_weights(self):
+        # A non-centrosymmetric two-site P1 cell distinguishes +i f″ from -i f″.
+        crystal = Crystal("P1", 5 * np.eye(3), np.array([[0, 0, 0], [.25, 0, 0]]),
+                          ("Si", "Ge"), np.array([1., .4]), np.array([0., .7]), 57.)
+        hkl = np.array([[1, 0, 1], [-1, 0, -1]])
+        g = np.sqrt(2) / 5
+        f = self.dispersion.corrections(xray_wavelength(11.105))
+        si = fxrayatq("Si", 2 * np.pi * g) + f["Si"]
+        ge = (fxrayatq("Ge", 2 * np.pi * g) + f["Ge"]) * .4 * np.exp(-.7 * (g/2)**2)
+        actual = structure_amplitudes(crystal, hkl, np.array([g]), np.array([0, 0]), f)
+        np.testing.assert_allclose(actual, [si + 1j * ge, si - 1j * ge], atol=1e-10)
+        self.assertLess(abs(actual[0]), abs(actual[1]))
+        self.assertAlmostEqual(strained_reflection(crystal, hkl[0], 0).amplitude(f), actual[0])
+        normal = structure_amplitudes(crystal, hkl, np.array([g]), np.array([0, 0]))
+        self.assertAlmostEqual(normal[0], normal[1].conjugate())
+
+    def test_single_layer_intensity_and_doublet_use_each_energy(self):
+        # In a single homogeneous layer the correction multiplies the signal
+        # by a known |F/F0|². No fitted scale or background can hide an error.
+        phase = self.phases[1]
+        stack = Stack(.24, (Layer(4, .265, 300, 0, .35, 1.8),), .22, 150)
+        model = Superlattice(repeats=1)
+        dispersion = Dispersion.from_stack(stack, (phase,), "Si")
+        a, b = [s.scan.wavelength for s in reversed(self.detectors)]
+        x = np.linspace(35, 40, 251)
+        options = dict(fwhm=.045, eta=.15, wavelength2=b, primary=CU_KA.alpha1)
+        pair, ordinary = [simulate_profile(x, stack, (phase,), model, a, dispersion=d, **options)
+                          for d in (dispersion, replace(dispersion, anomalous=False))]
+        q = 2*np.pi / 5.431 * np.sqrt(2 + (3 / 1.018)**2)
+        f0 = .65 * fxrayatq("Si", q) + .35 * fxrayatq("Ge", q)
+        for component, reference in zip(pair, ordinary):
+            f = f0
+            for fraction, atom in ((.65, Si), (.35, Ge)):
+                f1, f2 = atom.xray.scattering_factors(wavelength=component.wavelength)
+                f += fraction * (f1 - atom.number + 1j * f2)
+            self.assertEqual(component.reflectivity, reference.reflectivity)
+            np.testing.assert_allclose(component.coherent, reference.coherent * abs(f / f0)**2,
+                                       rtol=1e-9, atol=1e-15)
+            np.testing.assert_allclose(component.coherent, component.independent)
+        # Disabling the correction leaves the original f0 calculation at λref.
+        legacy = coherent_wave(stack, (phase,), model, x, a)
+        control = coherent_wave(stack, (phase,), model, x, a, dispersion=replace(dispersion, anomalous=False))
+        np.testing.assert_array_equal(legacy.coherent, control.coherent)
+
+    def test_ge_edge_joint_fit_and_control_profiles(self):
+        scans = (ScanInput("Cu", self.primary, 2.5), *self.detectors)
+        wave = CU_KA.alpha1
+        variables = optical_variables(self.stack, wave)[2:]
+        start = update_stack(self.stack, variables, [.96, 235], wave)
+        fit = fit_epitaxy_series(scans, self.phases, start, self.model, wave, wavelength2=CU_KA.alpha2,
+                                 fwhm=.045, eta=.15, variables=variables, xrr=self.xrr, dispersion=self.dispersion)
+        self.assertLess(fit.refinement.final_rwp, .017)
+        self.assertAlmostEqual(fit.geometry.layers[1].mu_cm, 300, delta=5)
+        self.assertAlmostEqual(fit.geometry.layers[1].critical_deg, .265, delta=.0003)
+        for entry in fit.scans[1:]:
+            self.assertGreater(entry.fit.ordinary_rwp, .3)
+            self.assertLess(entry.fit.rwp, .04)
+            self.assertEqual(entry.fit.ordinary_curve.shape, entry.fit.observed.shape)
+        rows = list(epitaxy_rows(fit, self.phases, True))
+        self.assertIn(("GIXRD_atomic_factor", "f0+f_prime+i*f_double_prime"), rows)
+        self.assertEqual(sum(r[:1] == ("Ge",) for r in rows), 4)
+        self.assertEqual(sum("f0_same_geometry" in r for r in rows), 3)
+        header = next(i for i, row in enumerate(rows) if "Re_F_hkl" in row)
+        for r in rows[header+1:header+9]:
+            self.assertAlmostEqual(r[3]**2 + r[4]**2, r[5])
+            self.assertGreater(abs(r[5] - r[7]), 1.)
+
+    def test_experimental_factors_drive_diffraction_and_xrr_without_extrapolation(self):
+        with TemporaryDirectory() as work:
+            path = Path(work) / "Ge.csv"
+            path.write_text("# measured\nenergy_keV;f_prime;f_double_prime\n11,100;-8;1\n11,102;-12;3\n",
+                            encoding="utf-8-sig")
+            curve = CorrectionCurve.from_csv(path, "Ge")
+        d = replace(self.dispersion, curves=(curve,))
+        values = d.spectrum("Ge", [11100., 11101., 11102., 11105.])
+        np.testing.assert_allclose(values[:3], [-8+1j, -10+2j, -12+3j])
+        self.assertEqual(values[3], atomic_correction("Ge", 11105))
+        self.assertEqual(d.source("Ge", 11105), "Henke")
+        self.assertEqual(d.source("Ge", 11100), "Ge.csv")
+        before, after = self.xrr
+        for item, changed in ((before, True), (after, False)):
+            wave = item.scan.wavelength
+            a, b = [XrrProfile(item, CU_KA.alpha1, dispersion=optics).reflectivity(self.stack, 8)
+                    for optics in (self.dispersion, d)]
+            self.assertEqual(not np.allclose(a, b), changed)
+            if changed:
+                self.assertAlmostEqual(d.corrections(wave)["Ge"], -10+2j)
+                si = Si.xray.scattering_factors(wavelength=wave)
+                np.testing.assert_allclose(d.factors(wave)[1], .65 * np.array(si) + .35 * np.array([22, 2]))
+        np.testing.assert_array_equal(_index_offsets(self.stack, CU_KA.alpha1, CU_KA.alpha1, d),
+                                      _index_offsets(self.stack, CU_KA.alpha1, CU_KA.alpha1))
+
+    def test_reject_ambiguous_units_unphysical_or_duplicate_corrections(self):
+        with TemporaryDirectory() as work:
+            path = Path(work) / "bad.csv"
+            for value in ("11101,-1,1\n11102,-1,2", "energy_eV,f1,f2\n11101,-1,1\n11102,-1,2",
+                          "energy_eV,f_prime,f_double_prime\n11101,-1,1\n11102,-1,NaN",
+                          "energy_eV,f_prime,f_double_prime\n11101,-1,1\n11101,-1,2",
+                          "energy_eV,f_prime,f_double_prime\n11101,-1,1\n11102,-1,-1",
+                          "energy_eV,f_prime,f_double_prime\n11,-1,1\n12,-1,2"):
+                path.write_text(value, encoding="utf-8")
+                with self.subTest(value=value), self.assertRaises(ValueError):
+                    CorrectionCurve.from_csv(path, "Ge")
+        curve = CorrectionCurve("Ge", "test", [11100, 11102], [1j, 2j])
+        for curves in ((curve, curve), (replace(curve, symbol="Co"),)):
+            with self.assertRaises(ValueError):
+                replace(self.dispersion, curves=curves)

@@ -149,10 +149,9 @@ class Reflections:
         return self.g, np.bincount(self.group, weights=self.strength * correction)
 
 
-def structure_amplitudes(crystal, hkl, g, group):
-    """Complex unit-cell amplitudes at spacings g (Å⁻¹), before powder averaging."""
+def _structure_terms(crystal, hkl, g, group):
+    """Keep the complex site sum separate from the element's scattering factor."""
     species = np.array(crystal.symbols)
-    f = np.zeros(len(hkl), dtype=complex)
     for symbol in np.unique(species):
         mask = species == symbol
         f0 = fxrayatq(str(symbol), 2 * np.pi * g)
@@ -162,8 +161,52 @@ def structure_amplitudes(crystal, hkl, g, group):
             indices = group[part]
             phase = 2j * np.pi * (hkl[part] @ positions)
             phase -= (g[indices, None] / 2)**2 * crystal.b_iso[mask]
-            f[part] += f0[indices] * np.sum(np.exp(phase) * crystal.occupancy[mask], axis=1)
+            sites = np.sum(np.exp(phase) * crystal.occupancy[mask], axis=1)
+            yield str(symbol), part, f0[indices], sites
+
+
+def structure_amplitudes(crystal, hkl, g, group, corrections=None):
+    """Complex unit-cell amplitudes at spacings g (Å⁻¹), before powder averaging."""
+    f = np.zeros(len(hkl), dtype=complex)
+    for symbol, part, f0, sites in _structure_terms(crystal, hkl, g, group):
+        factor = f0 if corrections is None else f0 + corrections[symbol]
+        f[part] += factor * sites
     return f
+
+
+@dataclass(frozen=True)
+class Reflection:
+    """One strained unit cell. Only the atomic corrections vary during an energy scan."""
+    parallel: float
+    normal: float
+    volume: float
+    ordinary: complex
+    sites: tuple[tuple[str, complex], ...]
+
+    def amplitude(self, corrections=None):
+        if corrections is None:
+            return self.ordinary
+        return self.ordinary + sum(sites * corrections[symbol] for symbol, sites in self.sites)
+
+
+def strained_reflection(crystal, hkl, strain_pct):
+    """Stretch normal to (001), retaining the in-plane metric and fractional sites."""
+    reciprocal = 2 * np.pi * np.linalg.inv(crystal.cell).T
+    axis = reciprocal[2] / np.linalg.norm(reciprocal[2])
+    vector = np.array(hkl) @ reciprocal
+    normal = vector @ axis
+    parallel = np.linalg.norm(vector - normal * axis)
+    stretch = 1 + strain_pct / 100
+    gz = normal / stretch
+    g = np.hypot(parallel, gz) / (2 * np.pi)
+    terms = _structure_terms(crystal, np.array([hkl]), np.array([g]), np.array([0]))
+    ordinary, weights = 0j, []
+    for symbol, _, f0, sites in terms:
+        ordinary += f0[0] * sites[0]
+        weights.append((symbol, sites[0]))
+    if gz <= 0 or not np.isfinite(ordinary):
+        raise ValueError("Проверьте ориентацию (001), индексы и параметры ячейки CIF.")
+    return Reflection(parallel, gz, crystal.volume * stretch, ordinary, tuple(weights))
 
 
 def reflections(crystal, wavelength, start, stop, texture=None, wavelength2=None):
