@@ -108,8 +108,10 @@ class ParameterSpace:
             index_ok = (v.layer is None and v.field == "roughness_nm" or
                         isinstance(v.layer, int) and 0 <= v.layer < len(stack.layers))
             key = (v.layer, v.field)
-            if not index_ok or v.field not in (*FIELDS, *OPTICAL_FIELDS) or key in keys:
+            if not index_ok or v.field not in (*FIELDS, *OPTICAL_FIELDS, "edge_shift_ev") or key in keys:
                 raise ValueError("Проверьте номера слоёв и повторяющиеся параметры уточнения.")
+            if v.field == "edge_shift_ev" and not stack.layers[v.layer].edge_symbol:
+                raise ValueError("Для уточнения сдвига выберите элемент слоя.")
             keys.add(key)
             if not (np.isfinite(v.lower) and np.isfinite(v.upper) and v.lower < v.upper
                     and v.lower - 1e-12 <= v.value(stack, wavelength) <= v.upper + 1e-12):

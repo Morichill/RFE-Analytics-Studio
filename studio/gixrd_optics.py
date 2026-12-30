@@ -46,6 +46,8 @@ class Layer:
     phase: int | None = None  # None: all phases, -1: optical spacer, otherwise zero-based CIF index
     roughness_nm: float = 0.0  # RMS height of the interface ABOVE this layer
     strain_pct: float = 0.0    # normal strain relative to the CIF, epitaxy only
+    edge_symbol: str = ""
+    edge_shift_ev: float = 0.0
 
     def __post_init__(self):
         _check_medium(self.critical_deg, self.mu_cm)
@@ -57,6 +59,8 @@ class Layer:
             raise ValueError("Задайте σ от нуля до половины толщины прилегающего слоя.")
         if not -20 <= self.strain_pct <= 20:
             raise ValueError("Задайте нормальную деформацию от −20 до 20 %.")
+        if not -100 <= self.edge_shift_ev <= 100 or (self.edge_shift_ev and not self.edge_symbol):
+            raise ValueError("Выберите элемент и задайте химический сдвиг от −100 до 100 эВ.")
 
 
 @dataclass(frozen=True)

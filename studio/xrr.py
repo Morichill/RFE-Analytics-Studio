@@ -8,6 +8,7 @@ from scipy.signal import fftconvolve
 
 from .diffraction_io import MAX_BYTES, Scan, _text, load_scan
 from .gixrd_optics import _fields, _index_offsets
+from .xray_dispersion import energy_nodes
 
 
 AXES = ("two_theta", "theta", "qz")
@@ -23,6 +24,7 @@ class XrrInput:
     resolution_deg: float = 0.0  # FWHM in incidence angle
     footprint_deg: float = 0.0   # incidence angle where the beam first fits on the sample
     wavelength: float | None = None  # optional override of file metadata
+    energy_fwhm_ev: float = 0.
 
     def effective_wavelength(self, reference):
         return self.wavelength or self.scan.wavelength or reference
@@ -124,7 +126,7 @@ class XrrProfile:
         # Near zero incidence, normalize by the part of the resolution function in range.
         return angles, kernel, fftconvolve(np.ones_like(angles), kernel, mode="same")
 
-    def reflectivity(self, stack, repeats):
+    def reflectivity(self, stack, repeats, *, dispersion=None, cancel=None):
         if not stack.interference:
             raise ValueError("Для XRR включите многократные отражения в настройках слоёв.")
         layers = stack.repeated(repeats)
@@ -132,14 +134,21 @@ class XrrProfile:
         if resolution is None and self.data.resolution_deg:
             resolution = self._grid(sum(layer.thickness_nm for layer in layers))
         angles = resolution[0] if resolution else self.alpha
-        offsets = _index_offsets(stack, self.wavelength, self.primary, self.dispersion)
-        k0 = 20 * np.pi / self.wavelength
+        optics = dispersion if dispersion is not None else self.dispersion
+        if optics is not None:
+            optics = optics.for_stack(stack)
         block = 200_000 // len(layers)
-        signal = np.empty_like(angles)
-        for start in range(0, len(signal), block):
-            part = slice(start, start + block)
-            fields = _fields(stack, angles[part], offsets, k0, repeats)
-            signal[part] = abs(fields.reflection)**2
+        signal = np.zeros_like(angles, dtype=float)
+        # Qz files specify the nominal angle. All photons see that same angle.
+        for wave, weight in energy_nodes(self.wavelength, self.data.energy_fwhm_ev, optics):
+            if cancel is not None and cancel.is_set():
+                raise ValueError("Уточнение остановлено. Исходная структура сохранена.")
+            offsets = _index_offsets(stack, wave, self.primary, optics)
+            k0 = 20 * np.pi / wave
+            for start in range(0, len(signal), block):
+                part = slice(start, start + block)
+                fields = _fields(stack, angles[part], offsets, k0, repeats)
+                signal[part] += weight * abs(fields.reflection)**2
         if self.data.footprint_deg:
             signal *= np.minimum(1, np.sin(np.deg2rad(angles)) /
                                  np.sin(np.deg2rad(self.data.footprint_deg)))
@@ -149,8 +158,8 @@ class XrrProfile:
             return np.interp(self.alpha, angles, blurred)
         return signal
 
-    def fit(self, stack, repeats):
-        reflectivity = self.reflectivity(stack, repeats)
+    def fit(self, stack, repeats, *, dispersion=None, cancel=None):
+        reflectivity = self.reflectivity(stack, repeats, dispersion=dispersion, cancel=cancel)
         y = self.data.scan.intensity
         peak = reflectivity.max()
         if not np.isfinite(peak) or peak <= 1e-20:

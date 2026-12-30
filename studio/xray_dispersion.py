@@ -1,14 +1,14 @@
 """One source of anomalous atomic factors for coherent diffraction and XRR."""
 import csv
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property, lru_cache
 from pathlib import Path
 from types import MappingProxyType
 
 import numpy as np
 from periodictable import elements, formula
-from periodictable.xsf import xray_energy
+from periodictable.xsf import xray_energy, xray_wavelength
 from pyparsing import ParseBaseException
 
 
@@ -24,6 +24,67 @@ def line_energy(wavelength):
     if energy > MAX_EV + .00005:
         raise ValueError("Табличная дисперсия доступна до 30 кэВ при λ не более 10 Å.")
     return min(MAX_EV, energy)
+
+
+_ABSCISSA, _WEIGHTS = np.polynomial.legendre.leggauss(48)
+
+
+def _normal_interval(a, b):
+    """Gaussian quadrature for the normal density restricted to [a, b] in σ.
+
+    Orthogonalize on an inexpensive dense reference rule, then diagonalize the
+    coordinate operator. Only the reduced nodes need full multilayer profiles.
+    """
+    half = .5 * (b - a)
+    z = .5 * (a + b) + half * _ABSCISSA
+    weight = half * _WEIGHTS * np.exp(-.5 * z**2)
+    # Even sub-eV intervals may contain a steep log-interpolated f″ jump.
+    order = 6 if half < 3 else 9
+    basis = np.polynomial.legendre.legvander(_ABSCISSA, order - 1)
+    q, _ = np.linalg.qr(np.sqrt(weight[:, None]) * basis)
+    nodes, vectors = np.linalg.eigh(q.T @ (z[:, None] * q))
+    return nodes, weight.sum() * vectors[0]**2
+
+
+def energy_nodes(wavelength, fwhm_ev, dispersion):
+    """Incoherent photon distribution, split at shifted table knots near each edge."""
+    if not fwhm_ev:
+        return ((wavelength, 1.),)
+    if dispersion is None or not 0 < fwhm_ev <= 100:
+        raise ValueError("Для энергетического разрешения включите дисперсию и задайте FWHM от 0 до 100 эВ.")
+    center = line_energy(wavelength)
+    sigma = fwhm_ev / np.sqrt(8 * np.log(2))
+    lo, hi = center - 5 * sigma, center + 5 * sigma
+    if lo == hi:
+        return ((wavelength, 1.),)
+    if lo < MIN_EV or hi > MAX_EV:
+        raise ValueError("Диапазон энергии ±5σ выходит за пределы таблицы.")
+    cuts = {lo, hi}
+    for i, composition in enumerate(dispersion.compositions):
+        for symbol, _ in composition:
+            shift = dispersion.shift(symbol, i)
+            if hi - shift > MAX_EV:
+                raise ValueError("С учётом химического сдвига энергия выходит за пределы таблицы.")
+            # Do not let a moving absorption edge slip between two fixed nodes.
+            tables = [elements.symbol(symbol).xray.sftable[0] * 1000]
+            for key in (None, i):
+                curve = dispersion.curve(symbol, key)
+                if curve is not None:
+                    tables.append(curve.energy)
+            for knots in tables:
+                left, right = np.searchsorted(knots, [lo - shift, hi - shift])
+                cuts.update(knots[left:right] + shift)
+    bounds = (np.array(sorted(cuts)) - center) / sigma
+    if len(bounds) > 257:
+        raise ValueError("В полосе разрешения более 256 интервалов. Проредите таблицу поправок вне резких скачков.")
+    nodes, weights = [], []
+    for a, b in zip(bounds, bounds[1:]):
+        if b - a > 1e-10:
+            x, w = _normal_interval(a, b)
+            nodes.extend(x)
+            weights.extend(w)
+    waves = xray_wavelength((center + sigma * np.array(nodes)) / 1000)
+    return tuple(zip(waves, np.array(weights) / sum(weights)))
 
 
 @dataclass(frozen=True, eq=False)
@@ -100,8 +161,13 @@ class Dispersion:
     substrate_formula: str
     anomalous: bool = True
     curves: tuple[CorrectionCurve, ...] = ()
+    shifts: tuple[tuple[str, float], ...] = ()
 
     def __post_init__(self):
+        if self.shifts and (len(self.shifts) != len(self.compositions) - 1 or any(
+                symbol and symbol not in dict(self.compositions[i])
+                for i, (symbol, _) in enumerate(self.shifts))):
+            raise ValueError("Элемент химического сдвига отсутствует в составе слоя.")
         if len(self._tables) != len(self.curves):
             raise ValueError("Задайте по одной таблице поправок для элементов образца.")
         for symbol, layer in self._tables:
@@ -135,7 +201,18 @@ class Dispersion:
             if stack.substrate_critical_deg or stack.substrate_mu_cm:
                 raise ValueError("Для расчёта по энергиям укажите химическую формулу подложки.")
             substrate = ()
-        return cls((*compositions, substrate), substrate_formula, anomalous, tuple(curves))
+        return cls((*compositions, substrate), substrate_formula, anomalous, tuple(curves)).for_stack(stack)
+
+    def for_stack(self, stack):
+        targets = tuple((layer.edge_symbol, layer.edge_shift_ev) for layer in stack.layers)
+        return self if targets == self.shifts else replace(self, shifts=targets)
+
+    def shift(self, symbol, layer):
+        if layer is not None and 0 <= layer < len(self.shifts):
+            target, delta = self.shifts[layer]
+            if symbol == target:
+                return delta
+        return 0.
 
     @cached_property
     def symbols(self):
@@ -149,6 +226,7 @@ class Dispersion:
         return self._tables.get((symbol, layer))
 
     def source(self, symbol, energy_ev, layer=None):
+        energy_ev -= self.shift(symbol, layer)
         if layer is not None:
             local = self.curve(symbol, layer)
             if local is not None and local.covers(energy_ev):
@@ -158,6 +236,13 @@ class Dispersion:
 
     def spectrum(self, symbol, energy_ev, layer=None):
         """A layer-specific measurement overrides shared data only within its support."""
+        shift = self.shift(symbol, layer)
+        if shift:
+            # A positive chemical shift moves a feature to higher photon energy.
+            # Only the atomic response moves, never the incident wavelength.
+            energy_ev = np.asarray(energy_ev) - shift
+            if np.any(energy_ev > MAX_EV):
+                raise ValueError("С учётом химического сдвига энергия выходит за пределы таблицы.")
         values = atomic_correction(symbol, energy_ev)
         for key in ((None,) if layer is None else (None, layer)):
             curve = self.curve(symbol, key)
@@ -185,7 +270,8 @@ class Dispersion:
         tables = {None: shared}
         factors = []
         for i, composition in enumerate(self.compositions):
-            local = {s: self.spectrum(s, energy, i) for s, _ in composition if self.curve(s, i) is not None}
+            local = {s: self.spectrum(s, energy, i) for s, _ in composition
+                     if self.curve(s, i) is not None or self.shift(s, i)}
             tables[i] = MappingProxyType({**shared, **local}) if local else shared
             mean = self.forward(i, tables[i])
             factors.append((mean.real, mean.imag))

@@ -18,7 +18,7 @@ from .file_io import csv_text
 from .gixrd_optics import Layer, Stack, _fields, _index_offsets, _mean_exp, electron_density
 from .localization import tr
 from .xrr import XrrComparison, XrrFit, XrrInput, XrrProfile
-from .xray_dispersion import Dispersion, line_energy
+from .xray_dispersion import Dispersion, energy_nodes, line_energy
 
 
 class _NoReflection(ValueError):
@@ -75,6 +75,7 @@ class EpitaxialFit:
     dispersion: Dispersion | None = None
     ordinary_curve: np.ndarray | None = None
     ordinary_rwp: float | None = None
+    energy_fwhm_ev: float = 0.
 
     @property
     def difference(self):
@@ -93,6 +94,7 @@ class ScanInput:
     wavelength: float | None = None
     use_file_doublet: bool = False
     limits: tuple[float, float] | None = None
+    energy_fwhm_ev: float = 0.
 
     def effective_wavelength(self, reference):
         return self.wavelength or self.scan.wavelength or reference
@@ -189,6 +191,8 @@ def coherent_wave(stack, phases, model, angles, wavelength, primary=None, disper
     layers = stack.repeated(model.repeats)
     if reflections is None:
         reflections = layer_reflections(stack, phases, model.hkl)
+    if dispersion is not None:
+        dispersion = dispersion.for_stack(stack)
     anomalous = dispersion is not None and dispersion.anomalous
     target = reflections[0].parallel
     motif = []
@@ -271,7 +275,7 @@ def _corrected_angles(x, stack, zero):
 
 
 def simulate_profile(x, stack, phases, model, wavelength, *, fwhm, eta, zero=0, wavelength2=None, ratio=0.5,
-                     resolution=None, primary=None, dispersion=None, reflections=None):
+                     resolution=None, primary=None, dispersion=None, reflections=None, energy_fwhm_ev=0., cancel=None):
     angles = _corrected_angles(x, stack, zero)
     grid, kernel = resolution if resolution is not None else _resolution_grid(angles, stack, model, fwhm, eta, wavelength)
     components = [(wavelength, 1.)]
@@ -288,18 +292,35 @@ def simulate_profile(x, stack, phases, model, wavelength, *, fwhm, eta, zero=0, 
     waves = []
     if reflections is None:
         reflections = layer_reflections(stack, phases, model.hkl)
+    if dispersion is not None:
+        dispersion = dispersion.for_stack(stack)
     for wave, share in components:
-        raw = coherent_wave(stack, phases, model, grid, wave, primary or wavelength, dispersion,
-                            reflections=reflections)
-        waves.append(EpitaxialWave(wave, raw.reflectivity, project(raw.q_parallel), project(raw.q_normal),
-                                   project(raw.order), broaden(raw.coherent, share), broaden(raw.independent, share)))
+        # Keep the reciprocal axes and satellite positions at the nominal line.
+        center = coherent_wave(stack, phases, model, grid, wave, primary or wavelength, dispersion,
+                               reflections=reflections)
+        if energy_fwhm_ev:
+            coherent, independent = np.zeros_like(grid), np.zeros_like(grid)
+            reflectivity = 0.
+            for sample, weight in energy_nodes(wave, energy_fwhm_ev, dispersion):
+                if cancel is not None and cancel.is_set():
+                    raise ValueError("Уточнение остановлено. Исходная структура сохранена.")
+                raw = coherent_wave(stack, phases, model, grid, sample, primary or wavelength, dispersion,
+                                    reflections=reflections)
+                coherent += weight * raw.coherent
+                independent += weight * raw.independent
+                reflectivity += weight * raw.reflectivity
+        else:
+            coherent, independent, reflectivity = center.coherent, center.independent, center.reflectivity
+        waves.append(EpitaxialWave(wave, reflectivity, project(center.q_parallel), project(center.q_normal),
+                                   project(center.order), broaden(coherent, share), broaden(independent, share)))
     return tuple(waves)
 
 
 def fit_epitaxy(scan, phases, geometry, model, wavelength, *, fwhm, eta, zero=0,
                 wavelength2=None, ratio=0.5, poisson=True, limits=None, variables=(), progress=None, cancel=None,
-                dispersion=None):
-    return fit_epitaxy_series((ScanInput("", scan, geometry.incidence_deg),), phases, geometry, model, wavelength,
+                dispersion=None, energy_fwhm_ev=0.):
+    entry = ScanInput("", scan, geometry.incidence_deg, energy_fwhm_ev=energy_fwhm_ev)
+    return fit_epitaxy_series((entry,), phases, geometry, model, wavelength,
                               fwhm=fwhm, eta=eta, zero=zero, wavelength2=wavelength2, ratio=ratio, poisson=poisson,
                               limits=limits, variables=variables, progress=progress, cancel=cancel, dispersion=dispersion)
 
@@ -320,6 +341,11 @@ def fit_epitaxy_series(scans, phases, geometry, model, wavelength, *, fwhm, eta,
     if len(scans) > 1 and dispersion is None and not xrr and np.isclose(max(angles_deg), min(angles_deg), rtol=0, atol=0.00005):
         raise ValueError("Для совместного уточнения нужны разные углы падения.")
     variables = tuple(variables)
+    if dispersion is None and (any(v.field == "edge_shift_ev" for v in variables)
+                               or any(layer.edge_shift_ev for layer in geometry.layers)):
+        raise ValueError("Для химического сдвига включите табличную дисперсию.")
+    if dispersion is not None:
+        dispersion = dispersion.for_stack(geometry)
     if not xrr and any(variable.field in OPTICAL_FIELDS for variable in variables):
         raise ValueError("Для уточнения электронной плотности и поглощения добавьте скан XRR.")
     space = ParameterSpace(geometry, variables, model.repeats, wavelength) if variables else None
@@ -379,8 +405,10 @@ def fit_epitaxy_series(scans, phases, geometry, model, wavelength, *, fwhm, eta,
         optical = replace(stack, incidence_deg=entry.incidence_deg)
         waves = simulate_profile(x, optical, phases, model, wave, fwhm=fwhm, eta=eta, zero=zero,
                                  wavelength2=wave2, ratio=share, resolution=grid, primary=wavelength,
-                                 dispersion=optics, reflections=reflections)
-        return _project_profile(x, y, weight, waves, optical, model, zero, fwhm, eta, share)
+                                 dispersion=optics, reflections=reflections,
+                                 energy_fwhm_ev=entry.energy_fwhm_ev, cancel=cancel)
+        fit = _project_profile(x, y, weight, waves, optical, model, zero, fwhm, eta, share)
+        return replace(fit, energy_fwhm_ev=entry.energy_fwhm_ev)
 
     def evaluate(stack):
         fits = []
@@ -388,16 +416,17 @@ def fit_epitaxy_series(scans, phases, geometry, model, wavelength, *, fwhm, eta,
         # All incidence angles, doublet lines and energies share this set of
         # strained cells, including their site phases and Debye–Waller weights.
         reflections = layer_reflections(stack, phases, model.hkl)
+        optics = dispersion.for_stack(stack) if dispersion is not None else None
         for item in prepared:
             check_cancelled()
             try:
-                fits.append(scan_profile(item, stack, reflections, dispersion))
+                fits.append(scan_profile(item, stack, reflections, optics))
             except ValueError as exc:
                 raise _scan_error(item[0], exc) from exc
         for profile in xrr_profiles:
             check_cancelled()
             try:
-                fits.append(profile.fit(stack, model.repeats))
+                fits.append(profile.fit(stack, model.repeats, dispersion=optics, cancel=cancel))
             except ValueError as exc:
                 raise ValueError(f"{profile.data.name} · XRR · {tr(str(exc))}") from exc
         combined = np.linalg.norm(np.concatenate([fit.difference for fit in fits]) * weights) / norm
@@ -414,6 +443,8 @@ def fit_epitaxy_series(scans, phases, geometry, model, wavelength, *, fwhm, eta,
         if fit.scale <= 0:
             error = ValueError("Нет положительного вклада сверхрешётки. Проверьте период, hkl и положение пика.")
             raise _scan_error(entry, error)
+    if dispersion is not None:
+        dispersion = dispersion.for_stack(final.fits[0].geometry)
     fitted = [replace(f, dispersion=dispersion) for f in final.fits[:n]]
     if dispersion is not None and dispersion.anomalous:
         # Compare f0 at the *same* geometry and δ, β. Re-project the nuisance
@@ -541,6 +572,20 @@ def epitaxy_rows(result, phases, poisson):
         dispersion = result.dispersion
         yield ("dispersion", "Henke+CSV" if dispersion.curves else "Henke", "reference_wavelength_A", reference,
                "substrate_formula", csv_text(result.dispersion.substrate_formula))
+        yield ("shift_layer", "element", "edge_shift_eV", "convention")
+        for i, layer in enumerate(stack.layers, 1):
+            if layer.edge_symbol:
+                yield (i, layer.edge_symbol, layer.edge_shift_ev, "f(E-dE)")
+        yield ("spectrum", "scan_name", "component", "nominal_energy_eV", "energy_FWHM_eV", "distribution")
+        profiles = [(s.name, s.fit) for s in result.scans] or [("", result)]
+        for name, fit in profiles:
+            for k, component in enumerate(fit.waves, 1):
+                yield ("GIXRD", csv_text(name), k, line_energy(component.wavelength), fit.energy_fwhm_ev,
+                       "Gaussian" if fit.energy_fwhm_ev else "mono")
+        for entry in result.xrr:
+            width = entry.data.energy_fwhm_ev
+            yield ("XRR", csv_text(entry.data.name), 1, line_energy(entry.wavelength), width,
+                   "Gaussian" if width else "mono")
         wavelengths = {w.wavelength for entry in result.scans for w in entry.fit.waves}
         wavelengths.update(w.wavelength for w in result.waves)
         yield ("GIXRD_atomic_factor", "f0+f_prime+i*f_double_prime" if dispersion.anomalous else "f0")
@@ -646,3 +691,39 @@ def simulated_edge_series():
         detectors.append(ScanInput(name, scan, scan.incidence_deg))
         xrr.append(replace(simulated_xrr(seed + 2, wavelength=wave, energy_model=True), name=name))
     return primary, phases, stack, model, tuple(detectors), tuple(xrr)
+
+
+def simulated_shift_series(seed=91):
+    """Two distinct Ge environments, illuminated below, between and above their edges."""
+    _, phases, stack, _ = simulated_superlattice()
+    alloy = phases[1]
+    phases[0] = replace(alloy, label="SiGe · Si0.85Ge0.15",
+                        occupancy=np.where(np.array(alloy.symbols) == "Ge", .15, .85),
+                        mass=phases[0].mass + (.15 / .35) * (alloy.mass - phases[0].mass))
+    stack = replace(stack, layers=(Layer(5, .24, 215, 0, .25, edge_symbol="Ge", edge_shift_ev=-1.35),
+                                   replace(stack.layers[1], edge_symbol="Ge", edge_shift_ev=1.75)))
+    model = Superlattice(repeats=3)
+    dispersion = Dispersion.from_stack(stack, phases, "Si")
+    rng = np.random.default_rng(seed)
+
+    def diffraction(x, angle, wave, width, doublet=None):
+        waves = simulate_profile(x, replace(stack, incidence_deg=angle), phases, model, wave,
+                                 fwhm=.045, eta=.15, wavelength2=doublet.alpha2 if doublet else None,
+                                 primary=CU_KA.alpha1, dispersion=dispersion, energy_fwhm_ev=width)
+        intensity = sum(w.coherent for w in waves)
+        y = rng.poisson(60 + 90000 * intensity / intensity.max()).astype(float)
+        return Scan(x, y, wave, doublet, angle)
+
+    primary = diffraction(np.linspace(51, 60, 601), 2.5, CU_KA.alpha1, 0, CU_KA)
+    scans, xrr = [], []
+    for energy in (11101.8, 11103.1, 11104.9):
+        wave = float(xray_wavelength(energy / 1000))
+        name = f"SiGe · Ge K · {energy:.1f} eV"
+        scan = diffraction(np.linspace(36, 40, 301), .24, wave, 1.6)
+        scans.append(ScanInput(name, scan, .24, energy_fwhm_ev=1.6))
+        data = XrrInput(name, Scan(np.linspace(.18, 3.4, 321), np.linspace(1., 0., 321), wave),
+                        footprint_deg=.15, energy_fwhm_ev=1.2)
+        signal = XrrProfile(data, CU_KA.alpha1, dispersion=dispersion).reflectivity(stack, model.repeats)
+        y = rng.poisson(3e6 * signal + 10).astype(float)
+        xrr.append(replace(data, scan=replace(data.scan, intensity=y)))
+    return primary, phases, stack, model, tuple(scans), tuple(xrr)

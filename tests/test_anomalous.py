@@ -7,16 +7,16 @@ import unittest
 import numpy as np
 from periodictable import Ge, Si
 from periodictable.cromermann import fxrayatq
-from periodictable.xsf import xray_wavelength
+from periodictable.xsf import xray_energy, xray_wavelength
 
 from studio.crystal import Crystal, strained_reflection, structure_amplitudes
 from studio.diffraction_io import CU_KA
 from studio.edge_scan import edge_spectrum, nearest_jump, series_lines
 from studio.epitaxy import (ScanInput, Superlattice, coherent_wave, epitaxy_rows, fit_epitaxy_series,
                             simulate_profile, simulated_edge_series)
-from studio.epitaxy_refinement import optical_variables, update_stack
+from studio.epitaxy_refinement import LayerVariable, optical_variables, update_stack
 from studio.gixrd_optics import Layer, Stack, _index_offsets
-from studio.xray_dispersion import CorrectionCurve, Dispersion, atomic_correction, line_energy
+from studio.xray_dispersion import CorrectionCurve, Dispersion, atomic_correction, energy_nodes, line_energy
 from studio.xrr import XrrProfile
 
 
@@ -42,6 +42,105 @@ class AnomalousTests(unittest.TestCase):
         self.assertTrue(np.isfinite(self.dispersion.corrections(endpoint)["Si"]))
         with self.assertRaises(ValueError):
             line_energy(endpoint - 1e-6)
+
+    def test_signed_layer_shift_preserves_photon_energy_and_reference(self):
+        wave = xray_wavelength(11.105)
+        variable = LayerVariable(1, "edge_shift_ev", -5, 5)
+        layers = (self.stack.layers[0], replace(self.stack.layers[1], edge_symbol="Ge"))
+        start = replace(self.stack, layers=layers)
+        curve = CorrectionCurve("Ge", "local.csv", [11101, 11103], [-8+1j, -10+3j], layer=1)
+        for delta in (-3., 3.):
+            stack = update_stack(start, [variable], [delta])
+            d = replace(self.dispersion, curves=(curve,)).for_stack(stack)
+            self.assertEqual(d.corrections(wave, 0), self.dispersion.corrections(wave, 0))
+            self.assertEqual(d.corrections(wave, 1)["Si"], self.dispersion.corrections(wave, 1)["Si"])
+            expected = -9+2j if delta > 0 else atomic_correction("Ge", 11108.)
+            self.assertAlmostEqual(d.corrections(wave, 1)["Ge"], expected)
+            self.assertEqual(d.source("Ge", 11105, 1), "local.csv" if delta > 0 else "Henke")
+            np.testing.assert_array_equal(_index_offsets(stack, wave, wave, d), _index_offsets(stack, wave, wave))
+            target = replace(stack, incidence_deg=.24)
+            response = coherent_wave(target, self.phases, self.model, [38.], wave, CU_KA.alpha1, d)
+            self.assertAlmostEqual(response.q_normal[0], 2*np.pi / wave *
+                                   (np.sin(np.deg2rad(.24)) + np.sin(np.deg2rad(37.76))))
+        with self.assertRaises(ValueError):
+            Dispersion.from_stack(replace(start, layers=(layers[0], replace(layers[1], edge_symbol="Co"))),
+                                  self.phases, "Si")
+        with self.assertRaises(ValueError):
+            replace(layers[1], edge_shift_ev=np.nan)
+        with self.assertRaises(ValueError):
+            replace(layers[0], edge_shift_ev=1)
+
+    def test_gaussian_quadrature_resolves_shifted_step_against_dense_integral(self):
+        # A deliberately off-centre, narrow absorption step within a wide band.
+        center = 11103.43
+        wave = xray_wavelength(center / 1000)
+        sigma = 3.2 / np.sqrt(8 * np.log(2))
+        stack = replace(self.stack, layers=(self.stack.layers[0],
+                        replace(self.stack.layers[1], edge_symbol="Ge", edge_shift_ev=.57)))
+        d = self.dispersion.for_stack(stack)
+        nodes = energy_nodes(wave, 3.2, d)
+        energies = np.array([line_energy(w) for w, _ in nodes])
+        weights = np.array([p for _, p in nodes])
+        self.assertAlmostEqual(weights.sum(), 1.)
+        self.assertAlmostEqual(energies @ weights, center)
+        self.assertAlmostEqual(((energies - center)**2) @ weights, sigma**2, delta=4e-5)
+        self.assertTrue(np.all(weights > 0))
+        dense = center + np.linspace(-5, 5, 60001) * sigma
+        observed = d.spectrum("Ge", energies, 1)
+        expected = atomic_correction("Ge", dense - .57)
+        gauss = np.exp(-.5 * ((dense - center) / sigma)**2)
+        for function in (lambda f: f.imag, lambda f: np.abs(20 + f)**2):
+            self.assertAlmostEqual(function(observed) @ weights, np.average(function(expected), weights=gauss),
+                                   delta=2e-5)
+        self.assertEqual(energy_nodes(wave, 0, None), ((wave, 1.),))
+        self.assertEqual(energy_nodes(wave, 1e-14, d), ((wave, 1.),))
+        for bad in (np.nan, np.inf, -.5, 101):
+            with self.assertRaises(ValueError):
+                energy_nodes(wave, bad, d)
+        with self.assertRaises(ValueError):
+            energy_nodes(xray_wavelength(29.999), 2., d)
+
+    def test_gaussian_xrr_averages_reflectivities_at_fixed_nominal_angles(self):
+        source = self.xrr[0]
+        wave = xray_wavelength(11.103)
+        x = np.linspace(.10, 1.5, 41)
+        q = 4*np.pi / wave * np.sin(np.deg2rad(x))
+        scan = replace(source.scan, wavelength=wave, angle=q, intensity=np.arange(len(x), dtype=float))
+        data = replace(source, scan=scan, axis="qz", energy_fwhm_ev=2., resolution_deg=0)
+        def profile(entry):
+            return XrrProfile(entry, CU_KA.alpha1, dispersion=self.dispersion).reflectivity(self.stack, 2)
+        actual = profile(data)
+        mono = replace(data, axis="theta", scan=replace(scan, angle=x), energy_fwhm_ev=0.)
+        self.assertGreater(np.max(abs(actual - profile(mono))), 1e-5)
+        # Independent midpoint integration. Qz must not move when changing wavelength.
+        sigma = 2. / np.sqrt(8 * np.log(2))
+        z = np.linspace(-5, 5, 321)
+        signals = [profile(replace(mono, wavelength=xray_wavelength((11103 + t * sigma) / 1000))) for t in z]
+        np.testing.assert_allclose(actual, np.average(signals, weights=np.exp(-z*z/2), axis=0),
+                                   rtol=3e-4, atol=1e-7)
+
+    def test_broadened_doublet_preserves_component_weights_and_angular_kernel(self):
+        alpha1, alpha2 = xray_wavelength(11.104), xray_wavelength(11.102)
+        grid = np.linspace(37.3, 38.6, 90)
+        model = replace(self.model, repeats=2)
+        stack = replace(self.stack, incidence_deg=.24)
+        def simulate(wave, **kw):
+            return simulate_profile(grid, stack, self.phases, model, wave, primary=CU_KA.alpha1,
+                                    fwhm=.08, eta=.12, dispersion=self.dispersion, **kw)
+        zero, = simulate(alpha1, energy_fwhm_ev=0)
+        np.testing.assert_array_equal(zero.coherent, simulate(alpha1)[0].coherent)
+        pair = simulate(alpha1, energy_fwhm_ev=2.2, wavelength2=alpha2, ratio=.4)
+        for component, fraction in zip(pair, [1/1.4, .4/1.4]):
+            wave = component.wavelength
+            mono, = simulate(wave)
+            np.testing.assert_array_equal(component.order, mono.order)
+            self.assertGreater(np.max(abs(component.coherent / fraction - mono.coherent)), 1e-8)
+            # Compare to incoherent intensity integration on an independent energy mesh.
+            z = np.linspace(-5, 5, 161)
+            energy = xray_energy(wave) + z * .0022 / np.sqrt(8*np.log(2))
+            signals = [simulate(xray_wavelength(e))[0].coherent for e in energy]
+            avg = np.average(signals, weights=np.exp(-z*z/2), axis=0)
+            np.testing.assert_allclose(component.coherent / fraction, avg, atol=2e-4 * avg.max())
 
     def test_spectral_preview_retains_edge_knots_and_exact_scan_lines(self):
         scans = (ScanInput("Cu", self.primary, 2.5), *self.detectors)
