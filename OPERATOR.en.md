@@ -125,9 +125,22 @@ Choose **Superlattice → Multi-wavelength example → Refine layers…**. The e
 
 For measured data, attach the scans and enable **Tabulated dispersion**. Enter the formula of an optically active substrate, such as `Si` or `Al2O3`. Layer compositions use CIF site occupancies. Select each added scan to verify its wavelength. Leaving it blank uses the file wavelength or the reference λ₁. Each added GIXRD scan has its own 2θ interval and can enable a doublet from file metadata. GIXRD shares the zero shift and resolution settings. XRR uses its own wavelength for Qz conversion.
 
-For each material, Studio normalizes tabulated sums of f₁ and f₂ at λ₁. In addition to these ratios, δ scales with λ² and μ with λ. Layer αc, ρₑ and μ refer to λ₁. Photon energy enters the optical fields. The diffraction structure factors use the existing CIF model. Tabulated factors extend to 30 keV within the supported wavelength range. Near absorption edges, elemental tables have limited resolution and omit compound-specific fine structure. [Henke tables and PeriodicTable interpolation](https://periodictable.readthedocs.io/en/latest/api/xsf.html).
+For each material, Studio normalizes sums of f₁ and f₂ at λ₁. In addition to these ratios, δ scales with λ² and μ with λ. Layer αc, ρₑ and μ refer to λ₁. The supported range extends to 30 keV and 10 Å. [Henke tables and PeriodicTable interpolation](https://periodictable.readthedocs.io/en/latest/api/xsf.html).
 
 CSV includes reference parameters with local standard errors and each material's calculated δ, β and μ at the wavelengths used in the fit.
+
+#### Anomalous GIXRD
+
+1. Open **Superlattice → Ge K edge → Refine layers…**. The simulator combines a Cu Kα GIXRD doublet and matched GIXRD/XRR scans at 11,101 and 11,105 eV around the [Ge K edge](https://henke.lbl.gov/optical_constants/sf/ge.nff). The Si/SiGe stack has eight 9 nm periods.
+2. Open **f′, f″ spectra…**. Select a row to center on its energy. Dashed vertical lines mark scans. Choose |F|², real and imaginary parts, the Friedel difference, δ, β or μ for the selected layer. **Go to f″ step** finds a nearby Henke pair ≤0.3 eV apart with a rise above 10%. This locates an approximate step. The actual edge is specimen dependent.
+3. Enable **Refine electron density and absorption**, offset the starting values and refine. On a GIXRD scan enable **Compare with f₀**. The control keeps geometry and optical fields fixed and refits scale and background. Its Rwp is per scan. Extinction or a vanishing scale disables this comparison.
+4. For measured scans, enable **Tabulated dispersion** and **f′ and f″ in GIXRD**. Set E₁ on the radiation tab. Additional scans accept E or λ. Zero restores the file value or λ₁. Check both wavelengths for doublets.
+
+Each line uses `f₀(Q) + f′(E) + i f″(E)`, with f′ = f₁ − Z and f″ = f₂. The unit-cell sum includes occupancies, Debye–Waller weights and `exp(+2πi h·r)`. Layer amplitudes add coherently and doublet intensities add independently. XRR uses the same atomic data in the optical fields. Disabling **f′ and f″ in GIXRD** retains optical dispersion. Powder refinement uses f₀. [Sign convention and Friedel pairs](https://journals.iucr.org/d/issues/2002/11/00/ba5024/).
+
+Elemental tables can miss compound-specific fine structure. Select **Import f′, f″…** to load both corrections in electrons for the selected element. Supply UTF‑8 CSV up to 8 MiB with header `energy_eV,f_prime,f_double_prime` or `energy_keV,f_prime,f_double_prime`. Use increasing energies and positive f″. Semicolon-separated decimal commas are supported. Raw fluorescence requires external processing.
+
+**Layer-specific CSV** targets the selected layer number for imports and removals. Check assignments after reordering layers. Linear interpolation uses the layer table within its support, then shared element data, then Henke. **Reset CSV** removes all tables from the editor. Apply the preview, rerun the fit and apply the result to retain the tables until the primary scan changes. **Export spectrum…** includes the sampled curves and scan markers. The fit CSV lists the corrections, sources, complex F and control profiles. Lines are monochromatic. Local 1σ estimates exclude energy calibration and atomic table uncertainties.
 
 #### Mass fraction uncertainties
 
