@@ -12,9 +12,9 @@ from scipy.signal import fftconvolve
 
 from .crystal import read_cif, structure_amplitudes
 from .diffraction_io import CU_KA, Doublet, Scan
-from .epitaxy_refinement import ParameterSpace, StructureReport, optimize_stack, refinement_rows
+from .epitaxy_refinement import OPTICAL_FIELDS, ParameterSpace, StructureReport, optimize_stack, refinement_rows
 from .file_io import csv_text
-from .gixrd_optics import Layer, Stack, _fields, _index_offsets, _mean_exp
+from .gixrd_optics import Layer, Stack, _fields, _index_offsets, _mean_exp, electron_density
 from .localization import tr
 from .xrr import XrrComparison, XrrFit, XrrInput, XrrProfile
 
@@ -295,7 +295,10 @@ def fit_epitaxy_series(scans, phases, geometry, model, wavelength, *, fwhm, eta,
     angles_deg = [s.incidence_deg for s in scans]
     if len(scans) > 1 and not xrr and np.isclose(max(angles_deg), min(angles_deg), rtol=0, atol=0.00005):
         raise ValueError("Для совместного уточнения нужны разные углы падения.")
-    space = ParameterSpace(geometry, variables, model.repeats) if variables else None
+    variables = tuple(variables)
+    if not xrr and any(variable.field in OPTICAL_FIELDS for variable in variables):
+        raise ValueError("Для уточнения электронной плотности и поглощения добавьте скан XRR.")
+    space = ParameterSpace(geometry, variables, model.repeats, wavelength) if variables else None
     envelope = space.thickest if space else geometry
     prepared = []
     for entry in scans:
@@ -320,9 +323,13 @@ def fit_epitaxy_series(scans, phases, geometry, model, wavelength, *, fwhm, eta,
 
     xrr_profiles = []
     max_depth = model.repeats * sum(layer.thickness_nm for layer in envelope.layers)
+    fit_absorption = any(variable.field == "mu_cm" for variable in variables)
     for data in xrr:
         try:
-            xrr_profiles.append(XrrProfile(data, wavelength, max_depth))
+            profile = XrrProfile(data, wavelength, max_depth)
+            if fit_absorption and not np.isclose(profile.wavelength, wavelength, rtol=0.01, atol=0):
+                raise ValueError("Для общего μ используйте близкие длины волн XRR и GIXRD. Допустимое отличие 1 %.")
+            xrr_profiles.append(profile)
         except ValueError as exc:
             raise ValueError(f"{data.name} · XRR · {tr(str(exc))}") from exc
 
@@ -428,10 +435,12 @@ def epitaxy_rows(result, phases, poisson):
            "substrate_roughness_nm", stack.substrate_roughness_nm)
     yield ("zero_deg", result.zero, "FWHM_deg", result.fwhm, "eta", result.eta, "scale", result.scale,
            "Rwp", result.rwp, "weights", "1/max(I,1)" if poisson else "uniform", "I2/I1", result.ratio)
-    yield ("layer_top_down", "phase", "thickness_nm", "critical_deg", "mu_cm-1", "top_roughness_nm", "strain_pct")
+    reference = result.waves[0].wavelength
+    yield ("layer_top_down", "phase", "thickness_nm", "critical_deg", "mu_cm-1", "density_e_A-3",
+           "top_roughness_nm", "strain_pct")
     for j, layer in enumerate(stack.layers, 1):
         yield (j, csv_text(phases[layer.phase].label), layer.thickness_nm, layer.critical_deg,
-               layer.mu_cm, layer.roughness_nm, layer.strain_pct)
+               layer.mu_cm, electron_density(layer.critical_deg, reference), layer.roughness_nm, layer.strain_pct)
     yield ()
     if result.refinement:
         yield from refinement_rows(result.refinement)

@@ -11,8 +11,8 @@ from studio.diffraction_io import CU_KA, Scan
 from studio.epitaxy import (ScanInput, Superlattice, coherent_wave, epitaxy_rows, fit_epitaxy,
                             fit_epitaxy_series, satellite_positions, simulate_profile, simulated_superlattice,
                             simulated_xrr)
-from studio.gixrd_optics import Layer, Stack, reflectivity
-from studio.epitaxy_refinement import LayerVariable, ParameterSpace, suggested_variables, update_stack
+from studio.gixrd_optics import Layer, Stack, _index_offsets, critical_from_density, electron_density, reflectivity
+from studio.epitaxy_refinement import LayerVariable, ParameterSpace, optical_variables, suggested_variables, update_stack
 from studio.xrr import XrrInput, XrrProfile, load_xrr
 
 
@@ -319,3 +319,63 @@ class StructureRefinementTests(unittest.TestCase):
             replace(data, uncertainty=np.zeros_like(sigma)).sigma()
         with self.assertRaises(ValueError):
             blurred.fit(replace(self.truth, interference=False), self.model.repeats)
+
+    def test_density_conversion_and_optical_bounds(self):
+        for angle in (0., .22, .265, 5.):
+            density = electron_density(angle, WAVE)
+            self.assertAlmostEqual(critical_from_density(density, WAVE), angle, places=12)
+        optical = optical_variables(self.truth, WAVE)
+        modified = update_stack(self.truth, optical, (.65, 180, 1.03, 270), WAVE)
+        for wave in (WAVE, CU_KA.alpha2):
+            n = _index_offsets(modified, wave, WAVE)
+            expected_delta = 2.8179403262e-5 * wave**2 * np.array([.65, 1.03]) / (2 * np.pi)
+            np.testing.assert_allclose(-n[:2].real, expected_delta)
+            np.testing.assert_allclose(n[:2].imag, np.array([180, 270]) * wave * 1e-8 / (4 * np.pi))
+        for invalid in (replace(optical[0], lower=-.2), replace(optical[0], upper=1e5),
+                        replace(optical[1], lower=-10)):
+            with self.assertRaises(ValueError):
+                ParameterSpace(self.truth, (invalid,), self.model.repeats, WAVE)
+        entry = ScanInput("GIXRD", self.clean, self.truth.incidence_deg)
+        with self.assertRaisesRegex(ValueError, "XRR"):
+            fit_epitaxy_series((entry,), self.phases, self.truth, self.model, **self.kwargs, variables=optical)
+        xrr = simulated_xrr()
+        xrr = replace(xrr, scan=replace(xrr.scan, wavelength=1.2))
+        with self.assertRaisesRegex(ValueError, "1 ?%"):
+            fit_epitaxy_series((entry,), self.phases, self.truth, self.model, **self.kwargs, variables=optical, xrr=(xrr,))
+
+    def test_joint_optical_fit_recovers_density_absorption_and_local_errors(self):
+        scan, *_ = simulated_superlattice()
+        near, *_ = simulated_superlattice(43, incidence_deg=.24)
+        scans = (ScanInput("high", scan, 2.5), ScanInput("near", near, .24))
+        optical = optical_variables(self.truth, WAVE)
+        truth = np.array([v.value(self.truth, WAVE) for v in optical])
+        initial = truth * [.96, 1.27, 1.04, .8]
+        start = update_stack(self.truth, optical, initial, WAVE)
+        fit = fit_epitaxy_series(scans, self.phases, start, self.model, **self.kwargs,
+                                 variables=optical, xrr=(simulated_xrr(),))
+        estimates = fit.refinement.estimates
+        self.assertLess(fit.refinement.final_rwp, .017)
+        self.assertLess(fit.refinement.final_rwp, fit.refinement.initial_rwp / 3)
+        np.testing.assert_allclose([e.initial for e in estimates], initial)
+        error = np.array([e.stderr for e in estimates])
+        self.assertTrue(np.all(error > 0))
+        self.assertTrue(np.all(error < [.001, 12, .001, 12]))
+        self.assertTrue(np.all(abs(np.array([e.value for e in estimates]) - truth) < 4 * error))
+        self.assertEqual(fit.geometry.layers[0].thickness_nm, self.truth.layers[0].thickness_nm)
+        self.assertEqual(fit.geometry.substrate_mu_cm, self.truth.substrate_mu_cm)
+        rows = list(epitaxy_rows(fit, self.phases, True))
+        self.assertIn("density_e_A-3", rows[2])
+        rows = [r for r in rows if len(r) > 6 and r[1] in ("density_e_a3", "mu_cm")]
+        self.assertEqual(len(rows), 4)
+        np.testing.assert_allclose([r[6] for r in rows], error)
+
+    def test_absorption_at_bound_has_no_symmetric_error(self):
+        variable = LayerVariable(0, "mu_cm", 70, 120)
+        start = update_stack(self.truth, (variable,), (100,), WAVE)
+        entry = ScanInput("GIXRD", self.clean, self.truth.incidence_deg)
+        fit = fit_epitaxy_series((entry,), self.phases, start, self.model, **self.kwargs,
+                                 variables=(variable,), xrr=(simulated_xrr(),))
+        estimate, = fit.refinement.estimates
+        self.assertEqual(estimate.status, "upper_bound")
+        self.assertIsNone(estimate.stderr)
+        self.assertAlmostEqual(fit.geometry.layers[0].mu_cm, 120, places=3)

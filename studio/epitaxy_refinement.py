@@ -4,8 +4,10 @@ from dataclasses import dataclass, replace
 import numpy as np
 from scipy.optimize import least_squares
 
+from .gixrd_optics import critical_from_density, electron_density
 
 FIELDS = ("thickness_nm", "roughness_nm", "strain_pct")
+OPTICAL_FIELDS = ("density_e_a3", "mu_cm")
 
 
 @dataclass(frozen=True)
@@ -15,10 +17,13 @@ class LayerVariable:
     lower: float
     upper: float
 
-    def value(self, stack):
+    def value(self, stack, wavelength=None):
         if self.layer is None:
             return stack.substrate_roughness_nm
-        return getattr(stack.layers[self.layer], self.field)
+        layer = stack.layers[self.layer]
+        if self.field == "density_e_a3":
+            return electron_density(layer.critical_deg, wavelength)
+        return getattr(layer, self.field)
 
 
 @dataclass(frozen=True)
@@ -65,13 +70,27 @@ def suggested_variables(stack, repeats):
     return tuple(variables)
 
 
-def update_stack(stack, variables, values):
+def optical_variables(stack, wavelength):
+    """Opt-in starting bounds in physical units at the reference wavelength."""
+    variables = []
+    for i, layer in enumerate(stack.layers):
+        density = electron_density(layer.critical_deg, wavelength)
+        variables.extend((
+            LayerVariable(i, "density_e_a3", 0.8 * density,
+                          min(electron_density(5, wavelength), max(1.2 * density, 0.1))),
+            LayerVariable(i, "mu_cm", 0, min(1e7, max(500., 2 * layer.mu_cm)))))
+    return tuple(variables)
+
+
+def update_stack(stack, variables, values, wavelength=None):
     layers = list(stack.layers)
     substrate = stack.substrate_roughness_nm
     for variable, value in zip(variables, values, strict=True):
         i = variable.layer
         if i is None:
             substrate = float(value)
+        elif variable.field == "density_e_a3":
+            layers[i] = replace(layers[i], critical_deg=critical_from_density(value, wavelength))
         else:
             layers[i] = replace(layers[i], **{variable.field: float(value)})
     return replace(stack, layers=tuple(layers), substrate_roughness_nm=substrate)
@@ -80,32 +99,33 @@ def update_stack(stack, variables, values):
 class ParameterSpace:
     """Independent unit intervals, with σ² coordinates for a smooth zero-roughness start."""
 
-    def __init__(self, stack, variables, repeats):
+    def __init__(self, stack, variables, repeats, wavelength=None):
         self.stack = stack
         self.variables = tuple(variables)
+        self.wavelength = wavelength
         keys = set()
         for v in self.variables:
             index_ok = (v.layer is None and v.field == "roughness_nm" or
                         isinstance(v.layer, int) and 0 <= v.layer < len(stack.layers))
             key = (v.layer, v.field)
-            if not index_ok or v.field not in FIELDS or key in keys:
+            if not index_ok or v.field not in (*FIELDS, *OPTICAL_FIELDS) or key in keys:
                 raise ValueError("Проверьте номера слоёв и повторяющиеся параметры уточнения.")
             keys.add(key)
             if not (np.isfinite(v.lower) and np.isfinite(v.upper) and v.lower < v.upper
-                    and v.lower <= v.value(stack) <= v.upper):
+                    and v.lower - 1e-12 <= v.value(stack, wavelength) <= v.upper + 1e-12):
                 raise ValueError("Начальное значение должно быть внутри заданных границ. Минимум меньше максимума.")
         if not keys:
             raise ValueError("Отметьте хотя бы один параметр для уточнения.")
         stack.repeated(repeats)
         self.lower = np.array([v.lower for v in self.variables], dtype=float)
         self.upper = np.array([v.upper for v in self.variables], dtype=float)
-        self.start = np.array([v.value(stack) for v in self.variables], dtype=float)
+        self.start = np.clip([v.value(stack, wavelength) for v in self.variables], self.lower, self.upper)
         self.rough = np.array([v.field == "roughness_nm" for v in self.variables])
         # Validate all extrema, including the last-to-first interface of repeated cells.
-        update_stack(stack, self.variables, self.lower)
-        self.thickest = update_stack(stack, self.variables, self.upper)
+        update_stack(stack, self.variables, self.lower, wavelength)
+        self.thickest = update_stack(stack, self.variables, self.upper, wavelength)
         try:
-            worst = update_stack(stack, self.variables, np.where(self.rough, self.upper, self.lower))
+            worst = update_stack(stack, self.variables, np.where(self.rough, self.upper, self.lower), wavelength)
             worst.repeated(repeats)
         except ValueError as exc:
             raise ValueError("Уменьшите максимум σ или увеличьте минимум толщины. Проверьте и стык периодов.") from exc
@@ -122,7 +142,7 @@ class ParameterSpace:
         return np.clip(values, self.lower, self.upper)
 
     def geometry(self, unit):
-        return update_stack(self.stack, self.variables, self.decode(unit))
+        return update_stack(self.stack, self.variables, self.decode(unit), self.wavelength)
 
 
 def _estimates(space, fit, linear_count):
@@ -157,7 +177,7 @@ def _estimates(space, fit, linear_count):
         elif stderr is None:
             status = "constrained" if edge.any() else "singular"
         elif (stderr >= (variable.upper - variable.lower) / 2
-              or space.rough[i] and stderr >= values[i] / 3):
+              or (space.rough[i] or variable.field in OPTICAL_FIELDS) and stderr >= values[i] / 3):
             status = "weak"
         elif corr is not None and corr >= 0.98:
             status = "correlated"

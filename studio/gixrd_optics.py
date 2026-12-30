@@ -12,6 +12,7 @@ from .film_geometry import BeamPaths, FilmGeometry
 
 MAX_LAYERS = 24
 MAX_STACK_LAYERS = 256
+ELECTRON_RADIUS_A = 2.8179403262e-5
 _NODES, _WEIGHTS = np.polynomial.legendre.leggauss(12)
 _DEPTHS = (_NODES[:, None] + 1) / 2
 
@@ -19,6 +20,22 @@ _DEPTHS = (_NODES[:, None] + 1) / 2
 def _check_medium(critical_deg, mu_cm):
     if not (0 <= critical_deg <= 5 and 0 <= mu_cm <= 1e7):
         raise ValueError("Для каждого материала задайте αкр от 0 до 5° и μ от 0 до 10⁷ см⁻¹.")
+
+
+def electron_density(critical_deg, wavelength):
+    """Effective density in e/Å³ from δ = rₑ λ² ρₑ / (2π)."""
+    if wavelength is None or not 0 < wavelength <= 10:
+        raise ValueError("Проверьте длину волны в ангстремах.")
+    delta = 2 * np.sin(np.deg2rad(critical_deg) / 2)**2
+    return float(2 * np.pi * delta / (ELECTRON_RADIUS_A * wavelength**2))
+
+
+def critical_from_density(density, wavelength):
+    limit = electron_density(5, wavelength)
+    if not 0 <= density <= limit:
+        raise ValueError("Границы электронной плотности должны соответствовать αкр от 0 до 5° при λ₁.")
+    delta = ELECTRON_RADIUS_A * wavelength**2 * density / (2 * np.pi)
+    return min(5., float(np.rad2deg(2 * np.arcsin(np.sqrt(delta / 2)))))
 
 
 @dataclass(frozen=True)
