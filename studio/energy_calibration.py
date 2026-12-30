@@ -67,6 +67,7 @@ class MultiPointCalibration:
     quadratic: bool = True
     drift: bool = True
     source: str = ""
+    quadratic_drift: bool = False
     center: float = field(init=False)
     span: float = field(init=False)
     epoch: float = field(init=False)
@@ -78,11 +79,16 @@ class MultiPointCalibration:
 
     @property
     def terms(self):
-        return ("offset", "x") + (("x2",) if self.quadratic else ()) + (("t",) if self.drift else ())
+        return (("offset", "x") + (("x2",) if self.quadratic else ())
+                + (("t",) if self.drift else ()) + (("t2",) if self.quadratic_drift else ()))
 
     @property
     def rate(self):
-        return float(self.coefficients[-1] / self.duration) if self.drift else 0.
+        return float(self.coefficients[self.terms.index("t")] / self.duration) if self.drift else 0.
+
+    @property
+    def time_curvature(self):
+        return float(self.coefficients[-1] / self.duration**2) if self.quadratic_drift else 0.
 
     @property
     def curvature(self):
@@ -99,6 +105,8 @@ class MultiPointCalibration:
             raise ValueError("Для линейной шкалы нужны две разные эталонные энергии, для квадратичной — три.")
         if self.drift and np.ptp(minutes) == 0:
             raise ValueError("Для оценки дрейфа нужны эталоны в разные моменты времени.")
+        if self.quadratic_drift and (not self.drift or len(np.unique(minutes)) < 3):
+            raise ValueError("Для квадратичного дрейфа нужны измерения эталонов минимум в три момента времени.")
         center = float((raw.max() + raw.min()) / 2)
         span = float(np.ptp(raw) / 2)
         epoch = float((minutes.max() + minutes.min()) / 2)
@@ -109,6 +117,8 @@ class MultiPointCalibration:
             cols.append(x*x)
         if self.drift:
             cols.append((minutes - epoch) / duration)
+            if self.quadratic_drift:
+                cols.append(cols[-1]**2)
         design = np.column_stack(cols)
         # Repeated observations of one certified energy share the reference
         # error. Independent peak-location errors are in raw-energy units.
@@ -145,6 +155,11 @@ class MultiPointCalibration:
             object.__setattr__(self, key, value)
 
     def correction(self, energy, minutes=None, perturbation=0.):
+        offset, sigma = self.corrections(energy, minutes, perturbation)
+        return float(offset), float(sigma)
+
+    def corrections(self, energy, minutes, perturbation=0.):
+        """One raw reading, evaluated at one instant or a vector of acquisition times."""
         if not abs(energy - self.center) <= self.span + .00005:
             raise ValueError("Энергия скана вне диапазона эталонов. Добавьте точки или исключите скан.")
         x = (energy - self.center) / self.span
@@ -152,21 +167,86 @@ class MultiPointCalibration:
         if self.quadratic:
             basis.append(x*x)
         if self.drift:
-            if minutes is None or not abs(minutes - self.epoch) <= self.duration + 1e-9:
+            if minutes is None or not np.all(abs(minutes - self.epoch) <= self.duration + 1e-9):
                 raise ValueError("Задайте время скана внутри интервала измерений эталонов.")
             basis.append((minutes - self.epoch) / self.duration)
-        b = np.asarray(basis)
-        offset = float(b @ self.coefficients)
+            if self.quadratic_drift:
+                basis.append(basis[-1]**2)
+        b = np.stack(np.broadcast_arrays(*basis), axis=-1)
+        offset = b @ self.coefficients
         if isinstance(perturbation, tuple):
             index, step = perturbation
-            offset += b[index] * step
+            offset += b[..., index] * step
         else:
             offset += perturbation
-        return offset, float(np.sqrt(max(0., b @ self.covariance @ b)))
+        variance = np.sum((b @ self.covariance) * b, axis=-1)
+        return offset, np.sqrt(np.maximum(0., variance))
 
 
 EnergyScale = EnergyCalibration | MultiPointCalibration
 POINT_COLUMNS = ("measured_eV", "reference_eV", "measured_1sigma_eV", "reference_1sigma_eV", "time_min")
+
+
+@dataclass(frozen=True)
+class Timeline:
+    """Minutes in file order. Two endpoints imply equal time steps over the full scan."""
+    times: tuple[float, ...]
+
+    def __post_init__(self):
+        object.__setattr__(self, "times", tuple(self.times))
+        t = np.asarray(self.times)
+        if (len(t) < 2 or t.ndim != 1 or not np.all((0 <= t) & (t <= 1e7))
+                or not (np.all(np.diff(t) > 0) or np.all(np.diff(t) < 0))):
+            raise ValueError("Метки времени должны строго возрастать или убывать и быть неотрицательными.")
+
+    @property
+    def midpoint(self):
+        return (self.times[0] + self.times[-1]) / 2
+
+    def sample(self, size):
+        if len(self.times) == 2:
+            return np.linspace(*self.times, size)
+        if len(self.times) != size:
+            raise ValueError("Число меток времени должно совпадать с числом точек полного скана.")
+        return np.asarray(self.times, dtype=float)
+
+    @classmethod
+    def from_csv(cls, path, size):
+        path = Path(path)
+        if path.stat().st_size > 16 * 1024**2:
+            raise ValueError("Файл меток времени превышает 16 МиБ.")
+        with path.open(encoding="utf-8-sig") as stream:
+            if stream.readline().strip().lower() != "time_min":
+                raise ValueError("Нужен один столбец time_min в порядке точек скана.")
+            try:
+                times = []
+                for row in stream:
+                    if len(times) == size:
+                        raise ValueError
+                    times.append(float(row.strip().replace(",", ".")))
+                if len(times) != size:
+                    raise ValueError
+            except ValueError as exc:
+                raise ValueError("Для каждой точки полного скана укажите одну метку времени в минутах.") from exc
+        return cls(tuple(times))
+
+
+@dataclass(frozen=True)
+class EnergyTrace:
+    minutes: np.ndarray
+    energy: np.ndarray
+    sigma: np.ndarray
+
+    @classmethod
+    def for_line(cls, wave, calibration, minutes, perturbation=0.):
+        if wave is None or minutes is None or not getattr(calibration, "drift", False):
+            return None
+        raw = line_energy(wave)
+        delta, sigma = calibration.corrections(raw, minutes, perturbation)
+        energy = raw + delta
+        if not np.all((MIN_EV <= energy) & (energy <= MAX_EV)):
+            raise ValueError("После калибровки энергия выходит за пределы модели. Проверьте эталон и выбранные сканы.")
+        return cls(minutes, energy, sigma)
 
 
 def point_values(p):

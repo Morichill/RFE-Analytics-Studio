@@ -12,7 +12,8 @@ from periodictable.xsf import xray_energy, xray_wavelength
 from studio.crystal import Crystal, strained_reflection, structure_amplitudes
 from studio.diffraction_io import CU_KA
 from studio.edge_scan import edge_spectrum, nearest_jump, series_lines
-from studio.energy_calibration import (EnergyCalibration, MultiPointCalibration, ReferencePoint, calibrated_wave,
+from studio.energy_calibration import (EnergyCalibration, EnergyTrace, MultiPointCalibration, ReferencePoint,
+                                       Timeline, calibrated_wave,
                                        locate_edge, read_points, read_reference)
 from studio.epitaxy import (ScanInput, Superlattice, coherent_wave, epitaxy_rows, fit_epitaxy_series,
                             simulate_profile, simulated_edge_series)
@@ -27,6 +28,89 @@ class AnomalousTests(unittest.TestCase):
     def setUpClass(cls):
         cls.primary, cls.phases, cls.stack, cls.model, cls.detectors, cls.xrr = simulated_edge_series()
         cls.dispersion = Dispersion.from_stack(cls.stack, cls.phases, "Si")
+
+    def time_scale(self):
+        path = Path(__file__).resolve().parents[1] / "examples/diffraction/Ge-time-drift.csv"
+        return MultiPointCalibration("Ge", read_points(path), quadratic_drift=True)
+
+    def test_quadratic_time_drift_and_timestamps(self):
+        cal = self.time_scale()
+        self.assertAlmostEqual(cal.rate, .012)
+        self.assertAlmostEqual(cal.time_curvature, .001)
+        self.assertAlmostEqual(cal.curvature, .008)
+        with self.assertRaises(ValueError):
+            replace(cal, points=cal.points[:6])
+        with self.assertRaises(ValueError):
+            replace(cal, drift=False)
+        with TemporaryDirectory() as work:
+            path = Path(work) / "clock.csv"
+            path.write_text("time_min\n19\n17,8\n14\n9\n", encoding="utf-8-sig")
+            clock = Timeline.from_csv(path, 4)
+            self.assertEqual(clock.midpoint, 14.)
+            self.assertEqual(clock.times[1], 17.8)
+            with self.assertRaises(ValueError):
+                Timeline.from_csv(path, 3)
+            with self.assertRaises(ValueError):
+                clock.sample(3)
+        for invalid in [(0, 0), (0, 8, 3), (0, np.inf), (-1, 5)]:
+            with self.assertRaises(ValueError):
+                Timeline(invalid)
+        t = clock.sample(4)
+        trace = EnergyTrace.for_line(xray_wavelength(11.103), cal, t)
+        np.testing.assert_allclose(trace.energy, 11103.6 + .012*(t-20) + .001*(t-20)**2, rtol=0, atol=1e-8)
+        self.assertLess(trace.energy[2], min(trace.energy[0], trace.energy[-1]))
+        for i, minute in enumerate(t):
+            self.assertAlmostEqual(trace.sigma[i], cal.correction(11103, minute)[1])
+        moved = EnergyTrace.for_line(xray_wavelength(11.103), cal, t, (4, .001))
+        np.testing.assert_allclose(moved.energy-trace.energy, .001*((t-20)/20)**2, atol=1e-10)
+        with self.assertRaises(ValueError):
+            EnergyTrace.for_line(xray_wavelength(11.103), cal, Timeline((15, 41)).sample(10))
+
+    def test_within_scan_profiles_match_independent_stationary_exposures(self):
+        cal = self.time_scale()
+        raw = xray_wavelength(11.1025)
+        times = Timeline((39., 30.)).sample(43)
+        trace = EnergyTrace.for_line(raw, cal, times)
+        alpha = np.linspace(.10, 1.5, len(times))
+        q = 4*np.pi / raw * np.sin(np.deg2rad(alpha))
+        scan = replace(self.xrr[0].scan, wavelength=raw, angle=q, intensity=np.arange(len(q), dtype=float))
+        xrr = replace(self.xrr[0], scan=scan, axis="qz", resolution_deg=.02, calibration=cal)
+        stack = replace(self.stack, incidence_deg=.24)
+        model = replace(self.model, repeats=2)
+        grid = np.linspace(37.3, 38.6, len(times))
+        for width in (0., 1.2):
+            def reflect(clock, minute=None):
+                entry = replace(xrr, timeline=clock, time_min=minute, energy_fwhm_ev=width)
+                profile = XrrProfile(entry, CU_KA.alpha1, dispersion=self.dispersion)
+                np.testing.assert_allclose(profile.alpha, alpha)
+                return profile.reflectivity(stack, model.repeats)
+
+            def diffract(minute, curve=None):
+                wave = calibrated_wave(raw, cal, minutes=minute)
+                return simulate_profile(grid, stack, self.phases, model, wave, primary=CU_KA.alpha1,
+                                        fwhm=.08, eta=.12, energy_fwhm_ev=width, dispersion=self.dispersion,
+                                        traces=(curve,))[0].coherent
+
+            x = reflect(Timeline(tuple(times)))
+            g = diffract(34.5, trace)
+            for i in (0, 12, 24, 42):
+                np.testing.assert_allclose(x[i], reflect(None, times[i])[i], rtol=2e-4, atol=1e-10)
+                np.testing.assert_allclose(g[i], diffract(times[i])[i], rtol=2e-4, atol=1e-11)
+            self.assertGreater(np.max(abs(g - diffract(34.5))), g.max() * 1e-5)
+            self.assertGreater(np.max(abs(x - reflect(None, 34.5))), x.max() * 1e-5)
+
+    def test_time_window_retains_original_acquisition_clock(self):
+        source = self.detectors[0]
+        clock = Timeline((30., 39.))
+        angle = source.scan.angle
+        data = replace(source, calibration=self.time_scale(), timeline=clock, limits=(angle[100], angle[-111]))
+        fit = fit_epitaxy_series((ScanInput("Cu", self.primary, 2.5), data), self.phases, self.stack,
+                                 self.model, CU_KA.alpha1, fwhm=.045, eta=.15, wavelength2=CU_KA.alpha2,
+                                 dispersion=self.dispersion)
+        trace = fit.scans[1].fit.waves[0].trace
+        np.testing.assert_allclose(trace.minutes, np.linspace(30., 39., len(angle))[100:-110])
+        self.assertIsNone(fit.waves[0].trace)
+        np.testing.assert_allclose(trace.sigma[0], data.calibration.correction(11101., trace.minutes[0])[1])
 
     def test_multipoint_drift_nonlinearity_and_limits(self):
         points = read_points(Path(__file__).resolve().parents[1] / "examples/diffraction/Ge-drift.csv")

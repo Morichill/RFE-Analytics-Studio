@@ -7,9 +7,9 @@ from scipy.optimize import nnls
 from scipy.signal import fftconvolve
 
 from .diffraction_io import MAX_BYTES, Scan, _text, load_scan
-from .energy_calibration import EnergyScale, calibrated_wave
+from .energy_calibration import EnergyScale, EnergyTrace, Timeline, calibrated_wave
 from .gixrd_optics import _fields, _index_offsets
-from .xray_dispersion import energy_nodes
+from .xray_dispersion import energy_nodes, scan_nodes
 
 
 AXES = ("two_theta", "theta", "qz")
@@ -28,6 +28,11 @@ class XrrInput:
     energy_fwhm_ev: float = 0.
     calibration: EnergyScale | None = None
     time_min: float | None = None
+    timeline: Timeline | None = None
+
+    def __post_init__(self):
+        if self.timeline is not None:
+            object.__setattr__(self, "time_min", self.timeline.midpoint)
 
     def effective_wavelength(self, reference):
         return self.wavelength or self.scan.wavelength or reference
@@ -70,6 +75,7 @@ class XrrFit:
     scale: float
     background: float
     rwp: float
+    trace: EnergyTrace | None = None
 
     @property
     def difference(self):
@@ -111,6 +117,8 @@ class XrrProfile:
             dispersion.ratios(self.wavelength, primary)
         # Qz files encode angles using the originally assigned energy.
         self.alpha = data.coordinates(nominal)
+        minutes = data.timeline.sample(len(self.alpha)) if data.timeline is not None else None
+        self.trace = EnergyTrace.for_line(nominal, data.calibration, minutes, perturbation)
         self.sigma = data.sigma()
         self.weight = 1 / self.sigma
         if not (0 <= data.resolution_deg <= 1 and 0 <= data.footprint_deg <= 10):
@@ -145,25 +153,34 @@ class XrrProfile:
         if optics is not None:
             optics = optics.for_stack(stack)
         block = 200_000 // len(layers)
-        signal = np.zeros_like(angles, dtype=float)
+        footprint = 1.
+        if self.data.footprint_deg:
+            footprint = np.minimum(1, np.sin(np.deg2rad(angles)) / np.sin(np.deg2rad(self.data.footprint_deg)))
+
+        def instrument(values):
+            values *= footprint
+            if resolution:
+                _, kernel, norm = resolution
+                blurred = np.maximum(0, fftconvolve(values, kernel, mode="same") / norm)
+                return np.interp(self.alpha, angles, blurred)
+            return values
+
         # Qz files specify the nominal angle. All photons see that same angle.
-        for wave, weight in energy_nodes(self.wavelength, self.data.energy_fwhm_ev, optics):
+        nodes = (scan_nodes(self.trace.energy, self.data.energy_fwhm_ev, optics) if self.trace is not None
+                 else energy_nodes(self.wavelength, self.data.energy_fwhm_ev, optics))
+        signal = np.zeros_like(self.alpha if self.trace is not None else angles, dtype=float)
+        for wave, weight in nodes:
             if cancel is not None and cancel.is_set():
                 raise ValueError("Уточнение остановлено. Исходная структура сохранена.")
             offsets = _index_offsets(stack, wave, self.primary, optics)
             k0 = 20 * np.pi / wave
-            for start in range(0, len(signal), block):
+            raw = np.empty_like(angles, dtype=float)
+            for start in range(0, len(angles), block):
                 part = slice(start, start + block)
                 fields = _fields(stack, angles[part], offsets, k0, repeats)
-                signal[part] += weight * abs(fields.reflection)**2
-        if self.data.footprint_deg:
-            signal *= np.minimum(1, np.sin(np.deg2rad(angles)) /
-                                 np.sin(np.deg2rad(self.data.footprint_deg)))
-        if resolution:
-            _, kernel, norm = resolution
-            blurred = np.maximum(0, fftconvolve(signal, kernel, mode="same") / norm)
-            return np.interp(self.alpha, angles, blurred)
-        return signal
+                raw[part] = abs(fields.reflection)**2
+            signal += weight * (instrument(raw) if self.trace is not None else raw)
+        return np.maximum(0, signal) if self.trace is not None else instrument(signal)
 
     def fit(self, stack, repeats, *, dispersion=None, cancel=None):
         reflectivity = self.reflectivity(stack, repeats, dispersion=dispersion, cancel=cancel)
@@ -175,4 +192,4 @@ class XrrProfile:
         scale, background = nnls(design * self.weight[:, None], y * self.weight)[0]
         calc = design @ [scale, background]
         rwp = np.linalg.norm((calc - y) * self.weight) / np.linalg.norm(y * self.weight)
-        return XrrFit(self.alpha, y, calc, reflectivity, float(scale / peak), float(background), float(rwp))
+        return XrrFit(self.alpha, y, calc, reflectivity, float(scale / peak), float(background), float(rwp), self.trace)

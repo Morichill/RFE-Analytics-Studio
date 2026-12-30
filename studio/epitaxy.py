@@ -13,15 +13,15 @@ from scipy.signal import fftconvolve
 
 from .crystal import read_cif, strained_reflection
 from .diffraction_io import CU_KA, Doublet, Scan
-from .energy_calibration import (POINT_COLUMNS, EnergyCalibration, EnergyScale, MultiPointCalibration,
-                                 calibrated_wave, point_values, read_points)
+from .energy_calibration import (POINT_COLUMNS, EnergyCalibration, EnergyScale, EnergyTrace, MultiPointCalibration,
+                                 Timeline, calibrated_wave, point_values, read_points)
 from .epitaxy_refinement import (OPTICAL_FIELDS, ParameterSpace, StructureReport, optimize_stack, refinement_rows,
                                   update_stack)
 from .file_io import csv_text
 from .gixrd_optics import Layer, Stack, _fields, _index_offsets, _mean_exp, electron_density
 from .localization import tr
 from .xrr import XrrComparison, XrrFit, XrrInput, XrrProfile
-from .xray_dispersion import Dispersion, energy_nodes, line_energy
+from .xray_dispersion import Dispersion, energy_nodes, line_energy, scan_nodes
 
 
 class _NoReflection(ValueError):
@@ -53,6 +53,7 @@ class EpitaxialWave:
     order: np.ndarray
     coherent: np.ndarray
     independent: np.ndarray
+    trace: EnergyTrace | None = None
 
 
 @dataclass(frozen=True)
@@ -103,6 +104,11 @@ class ScanInput:
     energy_fwhm_ev: float = 0.
     calibration: EnergyScale | None = None
     time_min: float | None = None
+    timeline: Timeline | None = None
+
+    def __post_init__(self):
+        if self.timeline is not None:
+            object.__setattr__(self, "time_min", self.timeline.midpoint)
 
     def effective_wavelength(self, reference):
         return self.wavelength or self.scan.wavelength or reference
@@ -283,7 +289,8 @@ def _corrected_angles(x, stack, zero):
 
 
 def simulate_profile(x, stack, phases, model, wavelength, *, fwhm, eta, zero=0, wavelength2=None, ratio=0.5,
-                     resolution=None, primary=None, dispersion=None, reflections=None, energy_fwhm_ev=0., cancel=None):
+                     resolution=None, primary=None, dispersion=None, reflections=None, energy_fwhm_ev=0., cancel=None,
+                     traces=(None, None)):
     angles = _corrected_angles(x, stack, zero)
     grid, kernel = resolution if resolution is not None else _resolution_grid(angles, stack, model, fwhm, eta, wavelength)
     components = [(wavelength, 1.)]
@@ -302,7 +309,28 @@ def simulate_profile(x, stack, phases, model, wavelength, *, fwhm, eta, zero=0, 
         reflections = layer_reflections(stack, phases, model.hkl)
     if dispersion is not None:
         dispersion = dispersion.for_stack(stack)
-    for wave, share in components:
+    for k, (wave, share) in enumerate(components):
+        trace = traces[k]
+        if trace is not None:
+            coherent, independent, order = np.zeros((3, len(x)))
+            reflectivity = 0.
+            for sample, weight in scan_nodes(trace.energy, energy_fwhm_ev, dispersion):
+                if cancel is not None and cancel.is_set():
+                    raise ValueError("Уточнение остановлено. Исходная структура сохранена.")
+                raw = coherent_wave(stack, phases, model, grid, sample, primary or wavelength, dispersion,
+                                    reflections=reflections)
+                coherent += weight * broaden(raw.coherent, share)
+                independent += weight * broaden(raw.independent, share)
+                order += weight * project(raw.order)
+                reflectivity += float(np.mean(weight)) * raw.reflectivity
+            # Reciprocal coordinates follow the actual line centre at every detector point.
+            q = 2 * np.pi / xray_wavelength(trace.energy / 1000)
+            alpha = np.deg2rad(stack.incidence_deg)
+            beta = np.deg2rad(angles) - alpha
+            waves.append(EpitaxialWave(wave, reflectivity, q * (np.cos(alpha) - np.cos(beta)),
+                                       q * (np.sin(alpha) + np.sin(beta)), order,
+                                       np.maximum(0, coherent), np.maximum(0, independent), trace))
+            continue
         # Keep the reciprocal axes and satellite positions at the nominal line.
         center = coherent_wave(stack, phases, model, grid, wave, primary or wavelength, dispersion,
                                reflections=reflections)
@@ -326,9 +354,9 @@ def simulate_profile(x, stack, phases, model, wavelength, *, fwhm, eta, zero=0, 
 
 def fit_epitaxy(scan, phases, geometry, model, wavelength, *, fwhm, eta, zero=0,
                 wavelength2=None, ratio=0.5, poisson=True, limits=None, variables=(), progress=None, cancel=None,
-                dispersion=None, energy_fwhm_ev=0., calibration=None, time_min=None):
+                dispersion=None, energy_fwhm_ev=0., calibration=None, time_min=None, timeline=None):
     entry = ScanInput("", scan, geometry.incidence_deg, energy_fwhm_ev=energy_fwhm_ev, calibration=calibration,
-                      time_min=time_min)
+                      time_min=time_min, timeline=timeline)
     return fit_epitaxy_series((entry,), phases, geometry, model, wavelength,
                               fwhm=fwhm, eta=eta, zero=zero, wavelength2=wavelength2, ratio=ratio, poisson=poisson,
                               limits=limits, variables=variables, progress=progress, cancel=cancel, dispersion=dispersion)
@@ -387,9 +415,16 @@ def fit_epitaxy_series(scans, phases, geometry, model, wavelength, *, fwhm, eta,
                     dispersion.ratios(scan_wave2, wavelength)
             stack = replace(envelope, incidence_deg=entry.incidence_deg)
             x, y = entry.scan.angle, entry.scan.intensity
+            # Apply the fit window only after reconstructing the acquisition clock.
+            minutes = entry.timeline.sample(len(x)) if entry.timeline is not None else None
+            if minutes is not None:
+                for line in (raw, raw2):
+                    EnergyTrace.for_line(line, entry.calibration, minutes)
             if fit_limits is not None:
                 select = (x >= fit_limits[0]) & (x <= fit_limits[1])
                 x, y = x[select], y[select]
+                if minutes is not None:
+                    minutes = minutes[select]
             if len(x) < 40 or np.ptp(y) <= 0 or y.max() <= 0:
                 raise ValueError("Для уточнения нужен непостоянный скан минимум из 40 точек.")
             angles = _corrected_angles(x, stack, zero)
@@ -398,7 +433,7 @@ def fit_epitaxy_series(scans, phases, geometry, model, wavelength, *, fwhm, eta,
         except ValueError as exc:
             raise _scan_error(entry, exc) from exc
         weight = 1 / np.sqrt(np.maximum(y, 1)) if poisson else np.ones_like(y)
-        prepared.append((entry, x, y, weight, grid, raw, raw2, scan_ratio))
+        prepared.append((entry, x, y, weight, grid, raw, raw2, scan_ratio, minutes))
 
     xrr_profiles = []
     max_depth = model.repeats * sum(layer.thickness_nm for layer in envelope.layers)
@@ -421,14 +456,15 @@ def fit_epitaxy_series(scans, phases, geometry, model, wavelength, *, fwhm, eta,
             raise ValueError("Уточнение остановлено. Исходная структура сохранена.")
 
     def scan_profile(item, stack, reflections, optics, primary, perturbation=0.):
-        entry, x, y, weight, grid, raw, raw2, share = item
+        entry, x, y, weight, grid, raw, raw2, share, minutes = item
         wave = calibrated_wave(raw, entry.calibration, perturbation, minutes=entry.time_min)
         wave2 = calibrated_wave(raw2, entry.calibration, perturbation, minutes=entry.time_min)
         optical = replace(stack, incidence_deg=entry.incidence_deg)
+        traces = tuple(EnergyTrace.for_line(w, entry.calibration, minutes, perturbation) for w in (raw, raw2))
         waves = simulate_profile(x, optical, phases, model, wave, fwhm=fwhm, eta=eta, zero=zero,
                                  wavelength2=wave2, ratio=share, resolution=grid, primary=primary,
                                  dispersion=optics, reflections=reflections,
-                                 energy_fwhm_ev=entry.energy_fwhm_ev, cancel=cancel)
+                                 energy_fwhm_ev=entry.energy_fwhm_ev, cancel=cancel, traces=traces)
         fit = _project_profile(x, y, weight, waves, optical, model, zero, fwhm, eta, share)
         return replace(fit, energy_fwhm_ev=entry.energy_fwhm_ev, calibration=entry.calibration,
                        time_min=entry.time_min, raw_waves=(raw, raw2) if raw2 else (raw,))
@@ -594,11 +630,17 @@ def epitaxy_rows(result, phases, poisson):
             fit = entry.fit
             yield ()
             yield ("XRR", csv_text(entry.data.name))
+            extra = {}
+            wave = entry.wavelength
+            if fit.trace is not None:
+                extra = {"time_min": fit.trace.minutes, "energy_eV": fit.trace.energy,
+                         "energy_1sigma_eV": fit.trace.sigma}
+                wave = xray_wavelength(fit.trace.energy / 1000)
             yield ("alpha_deg", "qz_A-1", "observed", "sigma", "calculated", "initial_calculated", "obs_minus_calc",
-                   "instrument_reflectivity")
-            qz = 4 * np.pi * np.sin(np.deg2rad(fit.angle)) / entry.wavelength
+                   "instrument_reflectivity", *extra)
+            qz = 4 * np.pi * np.sin(np.deg2rad(fit.angle)) / wave
             yield from zip(fit.angle, qz, fit.observed, entry.sigma, fit.calculated, entry.initial_curve, fit.difference,
-                           fit.reflectivity)
+                           fit.reflectivity, *extra.values(), strict=True)
     if result.dispersion is not None:
         yield ()
         dispersion = result.dispersion
@@ -665,7 +707,8 @@ def _calibration_rows(cal, report):
                cal.reference_sigma_ev, cal.offset, cal.sigma, csv_text(cal.source))
         return
     yield ("energy_scale", csv_text(cal.name), "source", csv_text(cal.source), "chi2", cal.chi2,
-           "dof", len(cal.points)-len(cal.terms), "drift_eV_per_min", cal.rate, "quadratic_per_eV", cal.curvature)
+           "dof", len(cal.points)-len(cal.terms), "drift_eV_per_min", cal.rate, "quadratic_per_eV", cal.curvature,
+           "drift_quadratic_eV_per_min2", cal.time_curvature)
     yield ("center_eV", cal.center, "half_range_eV", cal.span, "center_min", cal.epoch, "half_range_min", cal.duration)
     yield (*POINT_COLUMNS, "residual_eV")
     for point, residual in zip(cal.points, cal.residuals, strict=True):
@@ -693,6 +736,10 @@ def _profile_rows(result, initial_curve):
         extra[f"q_normal_{k}_A-1"] = wave.q_normal
         extra[f"order_{k}"] = wave.order
         extra[f"signal_{k}"] = result.scale * wave.coherent
+        if wave.trace is not None:
+            extra["time_min"] = wave.trace.minutes
+            extra[f"energy_{k}_eV"] = wave.trace.energy
+            extra[f"energy_{k}_1sigma_eV"] = wave.trace.sigma
     yield ()
     if initial_curve is not None:
         extra["initial_calculated"] = initial_curve
@@ -762,7 +809,7 @@ def simulated_edge_series():
     return primary, phases, stack, model, tuple(detectors), tuple(xrr)
 
 
-def simulated_shift_series(seed=91):
+def simulated_shift_series(seed=91, *, timed=False):
     """Two distinct Ge environments, illuminated below, between and above their edges."""
     _, phases, stack, _ = simulated_superlattice()
     alloy = phases[1]
@@ -775,26 +822,51 @@ def simulated_shift_series(seed=91):
     dispersion = Dispersion.from_stack(stack, phases, "Si")
     rng = np.random.default_rng(seed)
 
-    def diffraction(x, angle, wave, width, doublet=None):
+    def diffraction(x, angle, wave, width, doublet=None, trace=None):
         waves = simulate_profile(x, replace(stack, incidence_deg=angle), phases, model, wave,
                                  fwhm=.045, eta=.15, wavelength2=doublet.alpha2 if doublet else None,
-                                 primary=CU_KA.alpha1, dispersion=dispersion, energy_fwhm_ev=width)
+                                 primary=CU_KA.alpha1, dispersion=dispersion, energy_fwhm_ev=width,
+                                 traces=(trace, None))
         intensity = sum(w.coherent for w in waves)
         y = rng.poisson(60 + 90000 * intensity / intensity.max()).astype(float)
         return Scan(x, y, wave, doublet, angle)
 
     primary = diffraction(np.linspace(51, 60, 601), 2.5, CU_KA.alpha1, 0, CU_KA)
     scans, xrr = [], []
-    for energy in (11101.8, 11103.1, 11104.9):
+    cal = None
+    if timed:
+        path = Path(__file__).resolve().parents[1] / "examples/diffraction/Ge-time-drift.csv"
+        cal = MultiPointCalibration("Ge · simulator", read_points(path), source=path.name, quadratic_drift=True)
+
+    def readings(energy, timeline, size):
+        # Generate the detector clock and true photon energies independently of the fitted scale.
+        if timeline is None:
+            return float(xray_wavelength(energy / 1000)), None
+        t = timeline.sample(size)
+        mid = timeline.midpoint - 20
+        delta = energy - 11103.6 - .012 * mid - .001 * mid**2
+        raw = 11103 + 2 * delta / (1.015 + np.sqrt(1.015**2 + .032 * delta))
+        actual = energy + .012 * (t - 20 - mid) + .001 * ((t - 20)**2 - mid**2)
+        return float(xray_wavelength(raw / 1000)), EnergyTrace(t, actual, np.zeros_like(t))
+
+    energies = (11101.8, 11104.9) if timed else (11101.8, 11103.1, 11104.9)
+    for i, energy in enumerate(energies):
         wave = float(xray_wavelength(energy / 1000))
         name = f"SiGe · Ge K · {energy:.1f} eV"
-        scan = diffraction(np.linspace(36, 40, 301), .24, wave, 1.6)
-        scans.append(ScanInput(name, scan, .24, energy_fwhm_ev=1.6))
-        data = XrrInput(name, Scan(np.linspace(.18, 3.4, 321), np.linspace(1., 0., 321), wave),
+        clock = Timeline(((1., 8.), (22., 30.))[i]) if timed else None
+        reading, trace = readings(energy, clock, 301)
+        scan = diffraction(np.linspace(36, 40, 301), .24, wave, 1.6, trace=trace)
+        scans.append(ScanInput(name, replace(scan, wavelength=reading), .24, energy_fwhm_ev=1.6,
+                               calibration=cal, timeline=clock))
+        clock = Timeline(((19., 9.), (31., 39.))[i]) if timed else None
+        reading, trace = readings(energy, clock, 321)
+        data = XrrInput(name, Scan(np.linspace(.18, 3.4, 321), np.linspace(1., 0., 321), reading),
                         footprint_deg=.15, energy_fwhm_ev=1.2)
-        signal = XrrProfile(data, CU_KA.alpha1, dispersion=dispersion).reflectivity(stack, model.repeats)
+        profile = XrrProfile(data, CU_KA.alpha1, dispersion=dispersion)
+        profile.trace = trace
+        signal = profile.reflectivity(stack, model.repeats)
         y = rng.poisson(3e6 * signal + 10).astype(float)
-        xrr.append(replace(data, scan=replace(data.scan, intensity=y)))
+        xrr.append(replace(data, scan=replace(data.scan, intensity=y), calibration=cal, timeline=clock))
     return primary, phases, stack, model, tuple(scans), tuple(xrr)
 
 

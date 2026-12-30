@@ -46,17 +46,7 @@ def _normal_interval(a, b):
     return nodes, weight.sum() * vectors[0]**2
 
 
-def energy_nodes(wavelength, fwhm_ev, dispersion):
-    """Incoherent photon distribution, split at shifted table knots near each edge."""
-    if not fwhm_ev:
-        return ((wavelength, 1.),)
-    if dispersion is None or not 0 < fwhm_ev <= 100:
-        raise ValueError("Для энергетического разрешения включите дисперсию и задайте FWHM от 0 до 100 эВ.")
-    center = line_energy(wavelength)
-    sigma = fwhm_ev / np.sqrt(8 * np.log(2))
-    lo, hi = center - 5 * sigma, center + 5 * sigma
-    if lo == hi:
-        return ((wavelength, 1.),)
+def _spectral_bounds(lo, hi, dispersion):
     if lo < MIN_EV or hi > MAX_EV:
         raise ValueError("Диапазон энергии ±5σ выходит за пределы таблицы.")
     cuts = {lo, hi}
@@ -74,9 +64,24 @@ def energy_nodes(wavelength, fwhm_ev, dispersion):
             for knots in tables:
                 left, right = np.searchsorted(knots, [lo - shift, hi - shift])
                 cuts.update(knots[left:right] + shift)
-    bounds = (np.array(sorted(cuts)) - center) / sigma
+    bounds = np.array(sorted(cuts))
     if len(bounds) > 257:
         raise ValueError("В полосе разрешения более 256 интервалов. Проредите таблицу поправок вне резких скачков.")
+    return bounds
+
+
+def energy_nodes(wavelength, fwhm_ev, dispersion):
+    """Incoherent photon distribution, split at shifted table knots near each edge."""
+    if not fwhm_ev:
+        return ((wavelength, 1.),)
+    if dispersion is None or not 0 < fwhm_ev <= 100:
+        raise ValueError("Для энергетического разрешения включите дисперсию и задайте FWHM от 0 до 100 эВ.")
+    center = line_energy(wavelength)
+    sigma = fwhm_ev / np.sqrt(8 * np.log(2))
+    lo, hi = center - 5 * sigma, center + 5 * sigma
+    if lo == hi:
+        return ((wavelength, 1.),)
+    bounds = (_spectral_bounds(lo, hi, dispersion) - center) / sigma
     nodes, weights = [], []
     for a, b in zip(bounds, bounds[1:]):
         if b - a > 1e-10:
@@ -85,6 +90,76 @@ def energy_nodes(wavelength, fwhm_ev, dispersion):
             weights.extend(w)
     waves = xray_wavelength((center + sigma * np.array(nodes)) / 1000)
     return tuple(zip(waves, np.array(weights) / sum(weights)))
+
+
+_GL_X, _GL_W = np.polynomial.legendre.leggauss(10)
+
+
+def scan_nodes(centers, fwhm_ev, dispersion):
+    """Yield scalar photons with one intensity weight per detector point.
+
+    Apply weights *after* angular resolution, so neighbouring acquisition
+    times never get mixed by the angular kernel. Stream vectors to bound RAM.
+    """
+    lo, hi = float(centers.min()), float(centers.max())
+    if dispersion is None or not 0 <= fwhm_ev <= 100:
+        raise ValueError("Для энергетического разрешения включите дисперсию и задайте FWHM от 0 до 100 эВ.")
+    if hi - lo < 1e-10:
+        yield from energy_nodes(float(xray_wavelength(lo / 1000)), fwhm_ev, dispersion)
+        return
+    sigma = fwhm_ev / np.sqrt(8 * np.log(2))
+    if sigma < 1e-10:
+        yield from _mono_nodes(centers, _spectral_bounds(lo, hi, dispersion))
+        return
+    bounds = _spectral_bounds(lo - 5 * sigma, hi + 5 * sigma, dispersion)
+    # The union covers at least ±5σ at every point, including a turning point.
+    grid = _subdivide(bounds, 5 * sigma)
+    half = .5 * np.diff(grid)[:, None]
+    nodes = (grid[:-1, None] + half * (1 + _GL_X)).ravel()
+    weights = (half * _GL_W).ravel()
+
+    def density(e, w):
+        return w * np.exp(-.5 * ((centers - e) / sigma)**2)
+
+    norm = sum(density(e, w) for e, w in zip(nodes, weights))
+    for e, w in zip(nodes, weights):
+        yield float(xray_wavelength(e / 1000)), density(e, w) / norm
+
+
+def _subdivide(bounds, step):
+    counts = np.ceil(np.diff(bounds) / step).astype(int)
+    if counts.sum() > 512:
+        raise ValueError("Слишком большой дрейф внутри скана. Разделите его на более короткие интервалы.")
+    return np.concatenate([*(np.linspace(a, b, n, endpoint=False)
+                             for a, b, n in zip(bounds, bounds[1:], counts)), bounds[-1:]])
+
+
+def _mono_nodes(centers, bounds):
+    # Interpolate profiles only within a smooth piece of the atomic tables.
+    # Use interior Chebyshev nodes to avoid sampling the opposite side of a jump.
+    grid = _subdivide(bounds, .12)
+    for a, b in zip(grid, grid[1:]):
+        mask = (centers >= a) & ((centers < b) if b < grid[-1] else (centers <= b))
+        values = centers[mask]
+        if not len(values):
+            continue
+        if values.max() - values.min() < 1e-8:
+            yield float(xray_wavelength(values.mean() / 1000)), mask.astype(float)
+            continue
+        if len(values) <= 6:
+            for e in np.unique(values):
+                yield float(xray_wavelength(e / 1000)), (centers == e).astype(float)
+            continue
+        x = (values - a) * (2 / (b - a)) - 1
+        nodes = np.cos(np.pi * (np.arange(6) + .5) / 6)
+        for u in nodes:
+            w = np.ones_like(values)
+            for v in nodes:
+                if u != v:
+                    w *= (x - v) / (u - v)
+            weight = np.zeros_like(centers, dtype=float)
+            weight[mask] = w
+            yield float(xray_wavelength((a + (u + 1) * (b - a) / 2) / 1000)), weight
 
 
 @dataclass(frozen=True, eq=False)
