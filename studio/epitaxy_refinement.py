@@ -1,5 +1,6 @@
 """Bounded structure refinement for the coherent GIXRD model."""
 from dataclasses import dataclass, replace
+from itertools import combinations
 
 import numpy as np
 from scipy.optimize import least_squares
@@ -35,6 +36,19 @@ class Estimate:
     status: str
     max_correlation: float | None
     partner: LayerVariable | None
+    statistical: float | None = None
+    calibration: float | None = None
+    sensitivity: float | None = None
+
+
+@dataclass(frozen=True)
+class ShiftDifference:
+    first: int
+    second: int
+    value: float
+    statistical: float
+    calibration: float
+    stderr: float
 
 
 @dataclass(frozen=True)
@@ -44,6 +58,7 @@ class StructureReport:
     final_rwp: float
     initial_curve: np.ndarray
     evaluations: int
+    differences: tuple[ShiftDifference, ...] = ()
 
     @property
     def warning(self):
@@ -147,24 +162,46 @@ class ParameterSpace:
         return update_stack(self.stack, self.variables, self.decode(unit), self.wavelength)
 
 
-def _estimates(space, fit, linear_count):
+def _estimates(space, fit, linear_count, calibration_derivative=None, calibration_sigma=0.):
     """Local covariance with scale and two background terms per scan."""
     values = space.decode(fit.x)
     edge = (fit.active_mask != 0) | (fit.x <= 1e-5) | (fit.x >= 1 - 1e-5)
     norms = np.linalg.norm(fit.jac, axis=0)
     errors = correlations = None
+    statistical = systematic = sensitivity = None
+    differences = []
     if np.all(norms > 1e-10) and not edge.any():
-        _, singular, vt = np.linalg.svd(fit.jac / norms, full_matrices=False)
+        u, singular, vt = np.linalg.svd(fit.jac / norms, full_matrices=False)
         if singular[-1] > singular[0] * 1e-7:
             factors = (vt.T / singular) / norms[:, None]
-            std = np.linalg.norm(factors, axis=1)
-            normalized = factors / std[:, None]
-            correlations = np.abs(normalized @ normalized.T)
-            np.fill_diagonal(correlations, 0)
             dof = fit.fun.size - len(values) - linear_count
             slope = space.span.copy()
             slope[space.rough] /= 2 * values[space.rough]
-            errors = std * slope * np.sqrt(2 * fit.cost / dof)
+            factors *= slope[:, None]
+            local = factors * np.sqrt(2 * fit.cost / dof)
+            statistical = np.linalg.norm(local, axis=1)
+            total = local
+            if calibration_derivative is not None:
+                # All selected scans see the SAME offset. Keep its signed response
+                # as one column so a layer contrast cancels the shared component.
+                sensitivity = -factors @ (u.T @ calibration_derivative())
+                common = sensitivity * calibration_sigma
+                systematic = np.abs(common)
+                total = np.column_stack((local, common))
+                shifts = [i for i, v in enumerate(space.variables) if v.field == "edge_shift_ev"]
+                for i, j in combinations(shifts, 2):
+                    if (space.stack.layers[space.variables[i].layer].edge_symbol !=
+                            space.stack.layers[space.variables[j].layer].edge_symbol):
+                        continue
+                    noise = float(np.linalg.norm(local[j] - local[i]))
+                    scale = abs(float(common[j] - common[i]))
+                    differences.append(ShiftDifference(space.variables[i].layer, space.variables[j].layer,
+                                                       float(values[j] - values[i]), noise, scale,
+                                                       float(np.hypot(noise, scale))))
+            errors = np.linalg.norm(total, axis=1)
+            normalized = total / np.where(errors > 0, errors, 1.)[:, None]
+            correlations = np.abs(normalized @ normalized.T)
+            np.fill_diagonal(correlations, 0)
     estimates = []
     for i, variable in enumerate(space.variables):
         partner = corr = None
@@ -185,11 +222,14 @@ def _estimates(space, fit, linear_count):
             status = "correlated"
         else:
             status = "ok"
-        estimates.append(Estimate(variable, float(space.start[i]), float(values[i]), stderr, status, corr, partner))
-    return tuple(estimates)
+        estimates.append(Estimate(variable, float(space.start[i]), float(values[i]), stderr, status, corr, partner,
+                                  float(statistical[i]) if statistical is not None else None,
+                                  float(systematic[i]) if systematic is not None else None,
+                                  float(sensitivity[i]) if sensitivity is not None else None))
+    return tuple(estimates), tuple(differences)
 
 
-def optimize_stack(space, evaluate, weight, progress, cancel, linear_count=3):
+def optimize_stack(space, evaluate, weight, progress, cancel, linear_count=3, calibration=None):
     """Search common strain/period offsets, then minimize projected residuals with bounds."""
     if len(weight) <= len(space.variables) + linear_count:
         raise ValueError("Для выбранных параметров недостаточно точек. Расширьте диапазон 2θ.")
@@ -235,14 +275,30 @@ def optimize_stack(space, evaluate, weight, progress, cancel, linear_count=3):
     final = trial(fit.x)
     if final.rwp > initial.rwp + 1e-9:
         raise ValueError("Уточнение ухудшило Rwp. Проверьте границы и исходные параметры.")
-    report = StructureReport(_estimates(space, fit, linear_count), initial.rwp, final.rwp, initial.calculated, calls)
+    def calibration_derivative():
+        nonlocal calls
+        # Differentiate the projected residual, including the re-fitted scale
+        # and background. The increment is in eV, independent of reference σ.
+        step = .001
+        stack = space.geometry(fit.x)
+        below = evaluate(stack, -step)
+        above = evaluate(stack, step)
+        calls += 2
+        return (below.difference - above.difference) * weight / (2 * step)
+
+    estimates, differences = _estimates(space, fit, linear_count,
+                                        calibration_derivative if calibration else None,
+                                        calibration.sigma if calibration else 0.)
+    report = StructureReport(estimates, initial.rwp, final.rwp, initial.calculated, calls, differences)
     return final, initial, report
 
 
 def refinement_rows(report):
     yield ("initial_Rwp", report.initial_rwp, "refined_Rwp", report.final_rwp,
            "profile_evaluations", report.evaluations)
-    yield ("layer_top_down", "variable", "initial", "lower", "upper", "refined", "local_1sigma",
+    calibrated = any(e.calibration is not None for e in report.estimates)
+    yield ("layer_top_down", "variable", "initial", "lower", "upper", "refined",
+           "combined_1sigma" if calibrated else "local_1sigma",
            "max_abs_correlation", "correlated_layer", "correlated_variable", "status")
     for e in report.estimates:
         v = e.variable
@@ -251,3 +307,15 @@ def refinement_rows(report):
                ("substrate" if e.partner.layer is None else e.partner.layer + 1) if e.partner else "",
                e.partner.field if e.partner else "",
                e.status)
+    if calibrated:
+        yield ("layer_top_down", "variable", "statistical_1sigma", "calibration_1sigma",
+               "combined_1sigma", "sensitivity_per_eV")
+        for e in report.estimates:
+            i = e.variable.layer
+            yield ("substrate" if i is None else i + 1, e.variable.field, e.statistical, e.calibration,
+                   e.stderr, e.sensitivity)
+    if report.differences:
+        yield ("layer_A", "layer_B", "shift_B_minus_A_eV", "statistical_1sigma_eV", "calibration_1sigma_eV",
+               "combined_1sigma_eV")
+        for d in report.differences:
+            yield (d.first + 1, d.second + 1, d.value, d.statistical, d.calibration, d.stderr)

@@ -7,6 +7,7 @@ from scipy.optimize import nnls
 from scipy.signal import fftconvolve
 
 from .diffraction_io import MAX_BYTES, Scan, _text, load_scan
+from .energy_calibration import EnergyCalibration, calibrated_wave
 from .gixrd_optics import _fields, _index_offsets
 from .xray_dispersion import energy_nodes
 
@@ -25,6 +26,7 @@ class XrrInput:
     footprint_deg: float = 0.0   # incidence angle where the beam first fits on the sample
     wavelength: float | None = None  # optional override of file metadata
     energy_fwhm_ev: float = 0.
+    calibration: EnergyCalibration | None = None
 
     def effective_wavelength(self, reference):
         return self.wavelength or self.scan.wavelength or reference
@@ -94,16 +96,18 @@ def load_xrr(path):
 
 
 class XrrProfile:
-    def __init__(self, data, primary, max_depth_nm=None, dispersion=None):
+    def __init__(self, data, primary, max_depth_nm=None, dispersion=None, *, nominal_primary=None, perturbation=0.):
         self.data = data
         self.primary = primary
-        self.wavelength = data.effective_wavelength(primary)
+        nominal = data.effective_wavelength(nominal_primary if nominal_primary is not None else primary)
+        self.wavelength = calibrated_wave(nominal, data.calibration, perturbation)
         if not 0 < self.wavelength <= 10:
             raise ValueError("Проверьте длину волны в ангстремах.")
         self.dispersion = dispersion
         if dispersion is not None:
             dispersion.ratios(self.wavelength, primary)
-        self.alpha = data.coordinates(self.wavelength)
+        # Qz files encode angles using the originally assigned energy.
+        self.alpha = data.coordinates(nominal)
         self.sigma = data.sigma()
         self.weight = 1 / self.sigma
         if not (0 <= data.resolution_deg <= 1 and 0 <= data.footprint_deg <= 10):

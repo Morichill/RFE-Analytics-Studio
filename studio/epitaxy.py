@@ -13,7 +13,9 @@ from scipy.signal import fftconvolve
 
 from .crystal import read_cif, strained_reflection
 from .diffraction_io import CU_KA, Doublet, Scan
-from .epitaxy_refinement import OPTICAL_FIELDS, ParameterSpace, StructureReport, optimize_stack, refinement_rows
+from .energy_calibration import EnergyCalibration, calibrated_wave
+from .epitaxy_refinement import (OPTICAL_FIELDS, ParameterSpace, StructureReport, optimize_stack, refinement_rows,
+                                  update_stack)
 from .file_io import csv_text
 from .gixrd_optics import Layer, Stack, _fields, _index_offsets, _mean_exp, electron_density
 from .localization import tr
@@ -76,6 +78,7 @@ class EpitaxialFit:
     ordinary_curve: np.ndarray | None = None
     ordinary_rwp: float | None = None
     energy_fwhm_ev: float = 0.
+    calibration: EnergyCalibration | None = None
 
     @property
     def difference(self):
@@ -95,6 +98,7 @@ class ScanInput:
     use_file_doublet: bool = False
     limits: tuple[float, float] | None = None
     energy_fwhm_ev: float = 0.
+    calibration: EnergyCalibration | None = None
 
     def effective_wavelength(self, reference):
         return self.wavelength or self.scan.wavelength or reference
@@ -318,8 +322,8 @@ def simulate_profile(x, stack, phases, model, wavelength, *, fwhm, eta, zero=0, 
 
 def fit_epitaxy(scan, phases, geometry, model, wavelength, *, fwhm, eta, zero=0,
                 wavelength2=None, ratio=0.5, poisson=True, limits=None, variables=(), progress=None, cancel=None,
-                dispersion=None, energy_fwhm_ev=0.):
-    entry = ScanInput("", scan, geometry.incidence_deg, energy_fwhm_ev=energy_fwhm_ev)
+                dispersion=None, energy_fwhm_ev=0., calibration=None):
+    entry = ScanInput("", scan, geometry.incidence_deg, energy_fwhm_ev=energy_fwhm_ev, calibration=calibration)
     return fit_epitaxy_series((entry,), phases, geometry, model, wavelength,
                               fwhm=fwhm, eta=eta, zero=zero, wavelength2=wavelength2, ratio=ratio, poisson=poisson,
                               limits=limits, variables=variables, progress=progress, cancel=cancel, dispersion=dispersion)
@@ -333,6 +337,14 @@ def fit_epitaxy_series(scans, phases, geometry, model, wavelength, *, fwhm, eta,
     xrr = tuple(xrr)
     if not scans:
         raise ValueError("Добавьте хотя бы один GIXRD-скан.")
+    references = {s.calibration for s in (*scans, *xrr) if s.calibration is not None}
+    if len(references) > 1:
+        raise ValueError("Для одной серии выберите один общий эталон.")
+    calibration = next(iter(references), None)
+    if calibration and dispersion is None:
+        raise ValueError("Для калибровки по эталону включите табличную дисперсию.")
+    nominal_primary = wavelength
+    wavelength = calibrated_wave(nominal_primary, scans[0].calibration)
     joint = len(scans) > 1 or bool(xrr)
     for entry in scans:
         if not 0 < entry.incidence_deg < 90:
@@ -353,15 +365,18 @@ def fit_epitaxy_series(scans, phases, geometry, model, wavelength, *, fwhm, eta,
     prepared = []
     for i, entry in enumerate(scans):
         try:
-            assigned = entry.effective_wavelength(wavelength)
+            assigned = entry.effective_wavelength(nominal_primary)
             if dispersion is None and i and not np.isclose(assigned, wavelength, rtol=0, atol=1e-8):
                 raise ValueError("Длина волны скана отличается от заданной λ₁.")
-            scan_wave, scan_wave2, scan_ratio = wavelength, wavelength2, ratio
+            raw, raw2, scan_ratio = nominal_primary, wavelength2, ratio
             fit_limits = limits
+            scan_wave = raw
             if dispersion is not None:
                 if i:
-                    scan_wave, scan_wave2, scan_ratio = entry.emission(wavelength)
+                    raw, raw2, scan_ratio = entry.emission(nominal_primary)
                     fit_limits = entry.limits
+                scan_wave = calibrated_wave(raw, entry.calibration)
+                scan_wave2 = calibrated_wave(raw2, entry.calibration)
                 dispersion.ratios(scan_wave, wavelength)
                 if scan_wave2 is not None:
                     dispersion.ratios(scan_wave2, wavelength)
@@ -378,14 +393,14 @@ def fit_epitaxy_series(scans, phases, geometry, model, wavelength, *, fwhm, eta,
         except ValueError as exc:
             raise _scan_error(entry, exc) from exc
         weight = 1 / np.sqrt(np.maximum(y, 1)) if poisson else np.ones_like(y)
-        prepared.append((entry, x, y, weight, grid, scan_wave, scan_wave2, scan_ratio))
+        prepared.append((entry, x, y, weight, grid, raw, raw2, scan_ratio))
 
     xrr_profiles = []
     max_depth = model.repeats * sum(layer.thickness_nm for layer in envelope.layers)
     fit_absorption = any(variable.field == "mu_cm" for variable in variables)
     for data in xrr:
         try:
-            profile = XrrProfile(data, wavelength, max_depth, dispersion)
+            profile = XrrProfile(data, wavelength, max_depth, dispersion, nominal_primary=nominal_primary)
             if dispersion is None and fit_absorption and not np.isclose(profile.wavelength, wavelength, rtol=0.01, atol=0):
                 raise ValueError("Для общего μ используйте близкие длины волн XRR и GIXRD. Допустимое отличие 1 %.")
             xrr_profiles.append(profile)
@@ -400,19 +415,27 @@ def fit_epitaxy_series(scans, phases, geometry, model, wavelength, *, fwhm, eta,
         if cancel is not None and cancel.is_set():
             raise ValueError("Уточнение остановлено. Исходная структура сохранена.")
 
-    def scan_profile(item, stack, reflections, optics):
-        entry, x, y, weight, grid, wave, wave2, share = item
+    def scan_profile(item, stack, reflections, optics, primary, perturbation=0.):
+        entry, x, y, weight, grid, raw, raw2, share = item
+        wave = calibrated_wave(raw, entry.calibration, perturbation)
+        wave2 = calibrated_wave(raw2, entry.calibration, perturbation)
         optical = replace(stack, incidence_deg=entry.incidence_deg)
         waves = simulate_profile(x, optical, phases, model, wave, fwhm=fwhm, eta=eta, zero=zero,
-                                 wavelength2=wave2, ratio=share, resolution=grid, primary=wavelength,
+                                 wavelength2=wave2, ratio=share, resolution=grid, primary=primary,
                                  dispersion=optics, reflections=reflections,
                                  energy_fwhm_ev=entry.energy_fwhm_ev, cancel=cancel)
         fit = _project_profile(x, y, weight, waves, optical, model, zero, fwhm, eta, share)
-        return replace(fit, energy_fwhm_ev=entry.energy_fwhm_ev)
+        return replace(fit, energy_fwhm_ev=entry.energy_fwhm_ev, calibration=entry.calibration)
 
-    def evaluate(stack):
+    def evaluate(stack, perturbation=0.):
         fits = []
         check_cancelled()
+        primary = wavelength
+        if perturbation and scans[0].calibration:
+            primary = calibrated_wave(nominal_primary, scans[0].calibration, perturbation)
+            density = [v for v in variables if v.field == "density_e_a3"]
+            if density:
+                stack = update_stack(stack, density, [v.value(stack, wavelength) for v in density], primary)
         # All incidence angles, doublet lines and energies share this set of
         # strained cells, including their site phases and Debye–Waller weights.
         reflections = layer_reflections(stack, phases, model.hkl)
@@ -420,12 +443,15 @@ def fit_epitaxy_series(scans, phases, geometry, model, wavelength, *, fwhm, eta,
         for item in prepared:
             check_cancelled()
             try:
-                fits.append(scan_profile(item, stack, reflections, optics))
+                fits.append(scan_profile(item, stack, reflections, optics, primary, perturbation))
             except ValueError as exc:
                 raise _scan_error(item[0], exc) from exc
         for profile in xrr_profiles:
             check_cancelled()
             try:
+                if perturbation:
+                    profile = XrrProfile(profile.data, primary, max_depth, optics, nominal_primary=nominal_primary,
+                                         perturbation=perturbation)
                 fits.append(profile.fit(stack, model.repeats, dispersion=optics, cancel=cancel))
             except ValueError as exc:
                 raise ValueError(f"{profile.data.name} · XRR · {tr(str(exc))}") from exc
@@ -434,7 +460,7 @@ def fit_epitaxy_series(scans, phases, geometry, model, wavelength, *, fwhm, eta,
 
     if space:
         linear_count = 3 * len(scans) + 2 * len(xrr)
-        final, initial, report = optimize_stack(space, evaluate, weights, progress, cancel, linear_count)
+        final, initial, report = optimize_stack(space, evaluate, weights, progress, cancel, linear_count, calibration)
     else:
         final = initial = evaluate(geometry)
         report = None
@@ -455,7 +481,7 @@ def fit_epitaxy_series(scans, phases, geometry, model, wavelength, *, fwhm, eta,
         for i, item in enumerate(prepared):
             check_cancelled()
             try:
-                ordinary = scan_profile(item, stack, cells, reference)
+                ordinary = scan_profile(item, stack, cells, reference, wavelength)
             except _NoReflection:
                 # An anomalous reflection can be extinct for ordinary scattering.
                 continue
@@ -576,16 +602,27 @@ def epitaxy_rows(result, phases, poisson):
         for i, layer in enumerate(stack.layers, 1):
             if layer.edge_symbol:
                 yield (i, layer.edge_symbol, layer.edge_shift_ev, "f(E-dE)")
-        yield ("spectrum", "scan_name", "component", "nominal_energy_eV", "energy_FWHM_eV", "distribution")
         profiles = [(s.name, s.fit) for s in result.scans] or [("", result)]
+        lines = []
         for name, fit in profiles:
             for k, component in enumerate(fit.waves, 1):
-                yield ("GIXRD", csv_text(name), k, line_energy(component.wavelength), fit.energy_fwhm_ev,
-                       "Gaussian" if fit.energy_fwhm_ev else "mono")
+                lines.append(("GIXRD", csv_text(name), k, component.wavelength, fit))
         for entry in result.xrr:
-            width = entry.data.energy_fwhm_ev
-            yield ("XRR", csv_text(entry.data.name), 1, line_energy(entry.wavelength), width,
-                   "Gaussian" if width else "mono")
+            lines.append(("XRR", csv_text(entry.data.name), 1, entry.wavelength, entry.data))
+        cal = next((data.calibration for *_, data in lines if data.calibration), None)
+        if cal:
+            yield ("energy_reference", "measured_eV", "reference_eV", "measured_1sigma_eV", "reference_1sigma_eV",
+                   "offset_eV", "offset_1sigma_eV", "source")
+            yield (csv_text(cal.name), cal.measured_ev, cal.reference_ev, cal.measured_sigma_ev,
+                   cal.reference_sigma_ev, cal.offset, cal.sigma, csv_text(cal.source))
+            yield ("calibration", "scan_name", "component", "raw_energy_eV", "corrected_energy_eV", "applied")
+            for kind, name, k, wave, data in lines:
+                energy = line_energy(wave)
+                yield (kind, name, k, energy - (cal.offset if data.calibration else 0.), energy, int(bool(data.calibration)))
+        yield ("spectrum", "scan_name", "component", "nominal_energy_eV", "energy_FWHM_eV", "distribution")
+        for kind, name, k, wave, data in lines:
+            width = data.energy_fwhm_ev
+            yield (kind, name, k, line_energy(wave), width, "Gaussian" if width else "mono")
         wavelengths = {w.wavelength for entry in result.scans for w in entry.fit.waves}
         wavelengths.update(w.wavelength for w in result.waves)
         yield ("GIXRD_atomic_factor", "f0+f_prime+i*f_double_prime" if dispersion.anomalous else "f0")
@@ -727,3 +764,16 @@ def simulated_shift_series(seed=91):
         y = rng.poisson(3e6 * signal + 10).astype(float)
         xrr.append(replace(data, scan=replace(data.scan, intensity=y)))
     return primary, phases, stack, model, tuple(scans), tuple(xrr)
+
+
+def simulated_calibration_series(seed=91):
+    """A monochromator reading 0.8 eV low. The independent Cu tube is excluded."""
+    primary, phases, stack, model, scans, xrr = simulated_shift_series(seed)
+    calibration = EnergyCalibration("Ge · simulator", 11102.3, 11103.1, .04, .03)
+
+    def raw(entry):
+        energy = line_energy(entry.scan.wavelength) - .8
+        scan = replace(entry.scan, wavelength=float(xray_wavelength(energy / 1000)))
+        return replace(entry, scan=scan, name=f"SiGe · Ge K · {energy:.1f} eV", calibration=calibration)
+
+    return primary, phases, stack, model, tuple(map(raw, scans)), tuple(map(raw, xrr))

@@ -12,9 +12,10 @@ from periodictable.xsf import xray_energy, xray_wavelength
 from studio.crystal import Crystal, strained_reflection, structure_amplitudes
 from studio.diffraction_io import CU_KA
 from studio.edge_scan import edge_spectrum, nearest_jump, series_lines
+from studio.energy_calibration import EnergyCalibration, calibrated_wave, locate_edge, read_reference
 from studio.epitaxy import (ScanInput, Superlattice, coherent_wave, epitaxy_rows, fit_epitaxy_series,
                             simulate_profile, simulated_edge_series)
-from studio.epitaxy_refinement import LayerVariable, optical_variables, update_stack
+from studio.epitaxy_refinement import LayerVariable, ParameterSpace, optical_variables, optimize_stack, update_stack
 from studio.gixrd_optics import Layer, Stack, _index_offsets
 from studio.xray_dispersion import CorrectionCurve, Dispersion, atomic_correction, energy_nodes, line_energy
 from studio.xrr import XrrProfile
@@ -25,6 +26,78 @@ class AnomalousTests(unittest.TestCase):
     def setUpClass(cls):
         cls.primary, cls.phases, cls.stack, cls.model, cls.detectors, cls.xrr = simulated_edge_series()
         cls.dispersion = Dispersion.from_stack(cls.stack, cls.phases, "Si")
+
+    def test_energy_reference_csv_and_windowed_inflection(self):
+        x = np.linspace(11090., 11120., 301)
+        y = np.tanh((x - 11102.3) / .7) + 2 * np.tanh((x - 11113.) / .5)
+        with TemporaryDirectory() as work:
+            path = Path(work) / "foil.csv"
+            rows = [f"{e / 1000:.7f};{v:.9f}".replace(".", ",") for e, v in zip(x, y)]
+            path.write_text("energy_keV;mu\n" + "\n".join(rows), encoding="utf-8-sig")
+            energy, mu = read_reference(path)
+            self.assertAlmostEqual(locate_edge(energy, mu, 11096, 11107), 11102.3, places=4)
+            self.assertAlmostEqual(locate_edge(energy, mu, 11090, 11120), 11113, places=4)
+            for bad in ("Energy,mu\n", "energy_eV,mu\n1,2\n",
+                        "energy_eV,mu\n" + "11103,1\n" * 10, "energy_eV,mu\n" + "NaN,2\n" * 10):
+                path.write_text(bad)
+                with self.assertRaises(ValueError):
+                    read_reference(path)
+        for signal in (x, -x, np.ones_like(x)):
+            with self.assertRaises(ValueError):
+                locate_edge(x, signal, x[0], x[-1])
+
+    def test_reference_calibrates_both_lines_and_preserves_input_qz_angles(self):
+        cal = EnergyCalibration("Ge", 11104, 11103.2, .03, .04)
+        self.assertAlmostEqual(cal.offset, -.8)
+        self.assertAlmostEqual(cal.sigma, .05)
+        raw = CU_KA.alpha1
+        primary = ScanInput("tube", self.primary, 2.5, calibration=cal)
+        xrr = replace(self.xrr[0], axis="qz", calibration=cal)
+        lines = list(series_lines((primary, self.detectors[0]), (xrr,), raw, CU_KA.alpha2))
+        for i, wave in enumerate((raw, CU_KA.alpha2)):
+            self.assertAlmostEqual(lines[i].energy, line_energy(wave) - .8)
+        self.assertAlmostEqual(lines[2].energy, 11101)
+        self.assertAlmostEqual(lines[3].energy, 11100.2)
+        profile = XrrProfile(xrr, calibrated_wave(raw, cal), nominal_primary=raw, dispersion=self.dispersion)
+        np.testing.assert_array_equal(profile.alpha, xrr.coordinates(xrr.effective_wavelength(raw)))
+        self.assertAlmostEqual(profile.wavelength, lines[3].wavelength)
+        fit = fit_epitaxy_series((primary, self.detectors[0]), self.phases, self.stack, self.model, raw,
+                                 fwhm=.045, eta=.15, wavelength2=CU_KA.alpha2, dispersion=self.dispersion)
+        self.assertEqual([w.wavelength for w in fit.waves], [v.wavelength for v in lines[:2]])
+        self.assertAlmostEqual(fit.scans[1].fit.waves[0].wavelength, lines[2].wavelength)
+        for invalid in (dict(name=""), dict(reference_ev=np.nan), dict(measured_sigma_ev=-1),
+                        dict(reference_sigma_ev=np.inf)):
+            with self.assertRaises(ValueError):
+                replace(cal, **invalid)
+        with self.assertRaises(ValueError):
+            calibrated_wave(10., cal)
+        with self.assertRaises(ValueError):
+            fit_epitaxy_series((primary,), self.phases, self.stack, self.model, raw, fwhm=.045, eta=.15,
+                               xrr=(replace(xrr, calibration=replace(cal, name="other")),),
+                               dispersion=self.dispersion)
+
+    def test_common_reference_covariance_cancels_in_equal_sensitivity_contrast(self):
+        from types import SimpleNamespace
+        stack = replace(self.stack, layers=tuple(replace(s, edge_symbol="Si") for s in self.stack.layers))
+        variables = [LayerVariable(i, "edge_shift_ev", -5., 5.) for i in range(2)]
+        space = ParameterSpace(stack, variables, self.model.repeats)
+        cal = EnergyCalibration("foil", 11102, 11103, .3, .4)
+        observed = np.repeat([-.5, 1.5], 4) + np.tile([-.03, .03], 4)
+
+        def evaluate(s, delta=0.):
+            calc = np.repeat([layer.edge_shift_ev - delta for layer in s.layers], 4)
+            return SimpleNamespace(calculated=calc, difference=observed-calc, rwp=np.linalg.norm(observed-calc),
+                                   has_signal=True)
+
+        _, _, report = optimize_stack(space, evaluate, np.ones(8), None, None, 0, cal)
+        for estimate in report.estimates:
+            self.assertAlmostEqual(estimate.sensitivity, 1.)
+            self.assertAlmostEqual(estimate.calibration, .5)
+            self.assertAlmostEqual(estimate.stderr**2, estimate.statistical**2 + .25)
+        contrast, = report.differences
+        self.assertAlmostEqual(contrast.value, 2.)
+        self.assertAlmostEqual(contrast.calibration, 0.)
+        self.assertAlmostEqual(contrast.stderr, np.sqrt(2) * report.estimates[0].statistical)
 
     def test_ge_k_edge_matches_published_forward_factors(self):
         # https://henke.lbl.gov/optical_constants/sf/ge.nff, in eV.

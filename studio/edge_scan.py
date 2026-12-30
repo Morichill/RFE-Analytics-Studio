@@ -5,6 +5,7 @@ import numpy as np
 from periodictable import elements
 from periodictable.xsf import xray_wavelength
 
+from .energy_calibration import calibrated_wave
 from .file_io import csv_text
 from .gixrd_optics import index_offset
 from .xray_dispersion import MAX_EV, MIN_EV, line_energy
@@ -16,6 +17,8 @@ class ScanLine:
     wavelength: float
     name: str
     energy_fwhm_ev: float = 0.
+    offset_ev: float = 0.
+    sigma_ev: float = 0.
 
     @property
     def energy(self):
@@ -24,13 +27,18 @@ class ScanLine:
 
 def series_lines(scans, xrr, wavelength, wavelength2):
     """Use exactly the same primary, detector and doublet choices as the solver."""
+    def line(label, wave, scan):
+        cal = scan.calibration
+        return ScanLine(label, calibrated_wave(wave, cal), scan.name, scan.energy_fwhm_ev,
+                        cal.offset if cal else 0., cal.sigma if cal else 0.)
+
     for i, scan in enumerate(scans, 1):
         a, b = (wavelength, wavelength2) if i == 1 else scan.emission(wavelength)[:2]
-        yield ScanLine(f"GIXRD {i}" + (" · λ₁" if b else ""), a, scan.name, scan.energy_fwhm_ev)
+        yield line(f"GIXRD {i}" + (" · λ₁" if b else ""), a, scan)
         if b:
-            yield ScanLine(f"GIXRD {i} · λ₂", b, scan.name, scan.energy_fwhm_ev)
+            yield line(f"GIXRD {i} · λ₂", b, scan)
     for i, scan in enumerate(xrr, 1):
-        yield ScanLine(f"XRR {i}", scan.effective_wavelength(wavelength), scan.name, scan.energy_fwhm_ev)
+        yield line(f"XRR {i}", scan.effective_wavelength(wavelength), scan)
 
 
 def _table(symbol):
@@ -96,7 +104,7 @@ class EdgeSpectrum:
         yield ("energy_eV", "wavelength_A", "element", "f_prime", "f_double_prime", "source",
                "layer", "h", "k", "l", "Re_F", "Im_F", "abs_F_squared", "phase_deg",
                "abs_F0_squared", "abs_F_minus_hkl_squared", "delta", "beta", "mu_cm-1",
-               "edge_shift_eV", "lookup_energy_eV", "line_FWHM_eV", "scan_lines")
+               "edge_shift_eV", "lookup_energy_eV", "line_FWHM_eV", "energy_offset_eV", "offset_1sigma_eV", "scan_lines")
         shift = dispersion.shift(symbol, layer - 1)
         markers = {}
         for line in lines:
@@ -107,6 +115,8 @@ class EdgeSpectrum:
                    layer, *hkl, amp.real, amp.imag, abs(amp)**2, np.angle(amp, deg=True) if abs(amp) > 1e-12 else "",
                    abs(cell.ordinary)**2, abs(opposite)**2, -n.real, n.imag, mu, shift, e - shift,
                    ", ".join(str(x.energy_fwhm_ev) for x in markers.get(e, ())),
+                   ", ".join(str(x.offset_ev) for x in markers.get(e, ())),
+                   ", ".join(str(x.sigma_ev) for x in markers.get(e, ())),
                    ", ".join(x.label for x in markers.get(e, ())))
 
 
