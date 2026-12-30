@@ -107,9 +107,17 @@ Wavelengths, zero shift, FWHM, η and the 2θ window are shared. Each scan keeps
 
 Open **Superlattice → Refine layers… → Add XRR…**. For the Si/SiGe tutorial, choose **Simulated XRR**. Select the first-column coordinate: 2θ, α or Qz in Å⁻¹. Plain text accepts intensity in the second column and optional positive intensity 1σ in the third. For data without uncertainties, counts use Poisson weights. For reflectivity as a fraction, select **Normalized R** to use an estimated error with 3% relative and 10⁻⁶ absolute terms.
 
-Enable multiple reflections in the period settings. Enter the calibrated **FWHM α** for Gaussian broadening and **Full footprint α** for the fraction of the beam intercepted by the sample. Zero disables the corresponding correction. Monochromatic XRR uses its header wavelength or the GIXRD λ₁. Optical constants remain fixed. Reflectivity uses [Parratt recursion with Névot–Croce roughness](https://journals.iucr.org/s/issues/2006/01/00/fh5363/).
+Enable multiple reflections in the period settings. Enter the calibrated **FWHM α** for Gaussian broadening and **Full footprint α** for the fraction of the beam intercepted by the sample. Zero disables the corresponding correction. Monochromatic XRR uses its header wavelength or the GIXRD λ₁. Reflectivity uses [Parratt recursion with Névot–Croce roughness](https://journals.iucr.org/s/issues/2006/01/00/fh5363/).
 
 Refine thicknesses, interface roughness and normal strain in the common period. Each XRR scan has its own positive scale and nonnegative constant background. The objective combines weighted residuals from both methods. Measurements with smaller errors carry more weight. Select any XRR scan to see its logarithmic profile and Rwp. After applying the result, export the two kinds of profiles, XRR uncertainties and Qz coordinates to CSV.
+
+#### Layer electron density and absorption
+
+Add XRR and enable **Refine electron density and absorption**. Choose **ρₑ, e/Å³** and **μ, cm⁻¹** per layer and enter the starting values and bounds. Initial values come from the layer's αc and μ. In the tutorial, **Offset start** also changes the optical starting values when enabled. Use **Simulated scans** to add more GIXRD incidence angles.
+
+The optical model uses `δ = rₑ λ² ρₑ / (2π)`, `β = μλ/(4π)` in consistent units, and `δ₁ = 1 − cos(αc)`. Effective electron density and μ determine the optical fields. CIF supplies the crystal structure factors. A shared μ requires XRR and GIXRD wavelengths within 1% in this approximation, away from absorption edges. The substrate uses its specified optical constants. [Optical constants, electron density and absorption](https://journals.iucr.org/s/issues/2026/03/00/ye5076/).
+
+The result table gives local 1σ, status and correlations. Weak absorption and narrow angular coverage can leave μ poorly constrained. Bound solutions suppress symmetric 1σ. **Apply result** updates the layer editor's αc and μ. The CSV includes ρₑ and μ for every layer, and bounds, estimates, 1σ and correlation for refined entries.
 
 #### Mass fraction uncertainties
 

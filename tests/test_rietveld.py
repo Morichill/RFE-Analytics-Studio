@@ -335,8 +335,9 @@ C 0.1 0.2 0.3 0.5 0.01
             self.assertFalse(editor.timer.isActive(), editor.status.text())
 
         def apply(editor):
-            self.assertEqual(len(editor.inputs), 7)
-            self.assertFalse(editor.inputs[-1][1].isChecked())
+            self.assertEqual(sum(not editor.grid.isRowHidden(i) for i in range(len(editor.inputs))), 7)
+            self.assertFalse(editor.inputs[6][1].isChecked())
+            self.assertFalse(editor.optical.isEnabled())
             editor.select(False)
             self.assertFalse(editor.run_button.isEnabled())
             editor.offset.click()
@@ -509,6 +510,14 @@ C 0.1 0.2 0.3 0.5 0.01
             editor.xrr_resolution.setValue(.012)
             editor.xrr_footprint.setValue(.15)
             editor.select(False)
+            self.assertTrue(editor.optical.isEnabled())
+            editor.optical.click()
+            density, use_density, density_start, *_ = editor.inputs[7]
+            use_density.setChecked(True)
+            density_start.setValue(.67)
+            absorption, use_absorption, absorption_start, *_ = editor.inputs[8]
+            use_absorption.setChecked(True)
+            absorption_start.setValue(170)
             _, enabled, start, *_ = editor.inputs[0]
             enabled.setChecked(True)
             start.setValue(4.93)
@@ -520,6 +529,10 @@ C 0.1 0.2 0.3 0.5 0.01
             self.assertIn("points 601", editor.scan_metrics.text())
             self.assertEqual(len(editor.curve.listDataItems()), 3)
             self.assertLess(editor.fit.xrr[0].fit.rwp, .007)
+            self.assertEqual(density.field, "density_e_a3")
+            self.assertEqual(absorption.field, "mu_cm")
+            self.assertGreater(float(editor.grid.item(7, 6).text()), 0)
+            self.assertGreater(float(editor.grid.item(8, 6).text()), 0)
             editor.scan_picker.setCurrentIndex(0)
             self.assertFalse(editor.curve.getAxis("left").logMode)
             editor.apply.click()
@@ -530,6 +543,8 @@ C 0.1 0.2 0.3 0.5 0.01
         result = dialog.refinement
         self.assertIn("GIXRD 1 + XRR 1", dialog.status.text())
         self.assertAlmostEqual(result.geometry.layers[0].thickness_nm, 5, delta=.01)
+        self.assertAlmostEqual(result.geometry.layers[0].critical_deg, .22, delta=.001)
+        self.assertAlmostEqual(result.geometry.layers[0].mu_cm, 150, delta=12)
         self.assertEqual(dialog.xrr_scans[0].axis, "qz")
         target = root / "joint_xrr.csv"
         with patch("studio.rietveld_dialog.QFileDialog.getSaveFileName", return_value=(str(target), "")):
@@ -547,6 +562,8 @@ C 0.1 0.2 0.3 0.5 0.01
             self.assertEqual(editor.xrr_axis.currentIndex(), 2)
             editor.remove_scan.click()
             self.assertEqual(editor.scan_picker.count(), 1)
+            self.assertFalse(editor.optical.isChecked())
+            self.assertTrue(editor.grid.isRowHidden(7))
             editor.reject()
             return editor.result()
 

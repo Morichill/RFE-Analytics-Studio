@@ -12,14 +12,15 @@ from PySide6.QtWidgets import QAbstractSpinBox, QHBoxLayout, QHeaderView, QTable
 from .diffraction_dialog import CalculationDialog, action, field, table
 from .diffraction_io import load_scan
 from .epitaxy import ScanInput, fit_epitaxy_series, simulated_superlattice, simulated_xrr
-from .epitaxy_refinement import ParameterSpace, suggested_variables, update_stack
+from .epitaxy_refinement import OPTICAL_FIELDS, ParameterSpace, optical_variables, suggested_variables, update_stack
 from .localization import tr
 from .localized_widgets import PlotWidget, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog
 from .widgets import label
 from .xrr import AXES, load_xrr
 
 
-_NAMES = {"thickness_nm": "t, нм", "roughness_nm": "σ, нм", "strain_pct": "ε⊥, %"}
+_NAMES = {"thickness_nm": "t, нм", "roughness_nm": "σ, нм", "strain_pct": "ε⊥, %",
+          "density_e_a3": "ρₑ, e/Å³", "mu_cm": "μ, см⁻¹"}
 _STATUS = {
     "ok": "Уточнено",
     "weak": "Слабая чувствительность",
@@ -54,6 +55,7 @@ class StructureFitDialog(CalculationDialog):
                       *parent.extra_gixrd_scans]
         self.xrr = list(parent.xrr_scans)
         self.params = params
+        self.wavelength = params["wavelength"]
         self.stop_event = Event()
         self.progress = None
         self.fit = None
@@ -111,6 +113,12 @@ class StructureFitDialog(CalculationDialog):
         action(tools, "Выбрать все", lambda: self.select(True))
         action(tools, "Снять выбор", lambda: self.select(False))
         layout.addLayout(tools)
+        optical = QHBoxLayout()
+        self.optical = QCheckBox("Уточнять электронную плотность и поглощение")
+        optical.addWidget(self.optical)
+        optical.addStretch()
+        optical.addWidget(label(f"λ₁ = {self.wavelength:g} Å", "secondary"))
+        layout.addLayout(optical)
         self.grid = table(("Слой", "Параметр", "Старт", "Мин.", "Макс.", "Результат", "1σ", "Оценка"))
         self.grid.setMinimumHeight(202)
         self.grid.setAccessibleName(tr("Параметры одного периода"))
@@ -118,7 +126,8 @@ class StructureFitDialog(CalculationDialog):
         self.grid.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         for col, width in enumerate((154, 96, 114, 114, 114, 100, 84)):
             self.grid.setColumnWidth(col, width)
-        variables = suggested_variables(self.geometry, self.model.repeats)
+        variables = suggested_variables(self.geometry, self.model.repeats) + optical_variables(self.geometry, self.wavelength)
+        self.optical.setChecked(any(field in OPTICAL_FIELDS for _, field in saved))
         self.grid.setRowCount(len(variables))
         for i, v in enumerate(variables):
             estimate = saved.get((v.layer, v.field))
@@ -126,12 +135,16 @@ class StructureFitDialog(CalculationDialog):
                 v = estimate.variable
             name = self.identify(v)
             selected = QCheckBox(name)
-            selected.setChecked(estimate is not None if report else v.layer is not None)
+            selected.setChecked(estimate is not None if report else v.layer is not None and v.field not in OPTICAL_FIELDS)
             selected.setAccessibleName(name + " · " + tr(_NAMES[v.field]))
             selected.setToolTip(name)
             self.grid.setCellWidget(i, 0, selected)
             self.grid.setItem(i, 1, QTableWidgetItem(tr(_NAMES[v.field])))
-            start = estimate.initial if estimate is not None else v.value(self.geometry)
+            start = estimate.initial if estimate is not None else v.value(self.geometry, self.wavelength)
+            if v.field in OPTICAL_FIELDS:
+                tip = tr("Эффективная электронная плотность, эквивалентная αкр при λ₁."
+                         if v.field == "density_e_a3" else "Линейный коэффициент поглощения при λ₁.")
+                self.grid.item(i, 1).setToolTip(tip)
             boxes = tuple(_entry(value, v.field, name + " · " + tr(_NAMES[v.field]) + " · " + tr(title))
                           for title, value in (("Старт", start), ("Мин.", v.lower), ("Макс.", v.upper)))
             for col, box in enumerate(boxes, 2):
@@ -170,6 +183,7 @@ class StructureFitDialog(CalculationDialog):
         self.xrr_normalized.toggled.connect(self.edit_xrr)
         self.xrr_resolution.valueChanged.connect(self.edit_xrr)
         self.xrr_footprint.valueChanged.connect(self.edit_xrr)
+        self.optical.toggled.connect(self.invalidate)
         self.refresh_scans(0)
         self.invalidate()
         if report:
@@ -268,9 +282,9 @@ class StructureFitDialog(CalculationDialog):
             self.invalidate()
 
     def select(self, checked):
-        for _, selected, *_ in self.inputs:
+        for i, (_, selected, *_) in enumerate(self.inputs):
             with QSignalBlocker(selected):
-                selected.setChecked(checked)
+                selected.setChecked(checked and not self.grid.isRowHidden(i))
         self.invalidate()
 
     def offset_example(self):
@@ -279,13 +293,35 @@ class StructureFitDialog(CalculationDialog):
                 box.setValue(value)
             with QSignalBlocker(selected):
                 selected.setChecked(True)
+        if self.optical.isChecked():
+            for variable, selected, box, *_ in self.inputs:
+                if variable.field in OPTICAL_FIELDS:
+                    value = variable.value(self.geometry, self.wavelength)
+                    factors = (0.96, 1.04) if variable.field == "density_e_a3" else (1.27, 0.8)
+                    with QSignalBlocker(box), QSignalBlocker(selected):
+                        box.setValue(value * factors[variable.layer])
+                        selected.setChecked(True)
         self.invalidate()
 
     def invalidate(self):
         self.fit = None
         self.apply.setEnabled(False)
+        self.optical.setEnabled(bool(self.xrr))
+        self.optical.setToolTip("Добавляет ρₑ и μ для каждого слоя. Выберите параметры, для которых есть чувствительность."
+                                if self.xrr else "Для уточнения электронной плотности и поглощения добавьте скан XRR.")
+        if not self.xrr and self.optical.isChecked():
+            with QSignalBlocker(self.optical):
+                self.optical.setChecked(False)
+        optical = self.optical.isChecked()
         count = 0
+        visible = 0
         for i, (variable, selected, *boxes) in enumerate(self.inputs):
+            hidden = variable.field in OPTICAL_FIELDS and not optical
+            self.grid.setRowHidden(i, hidden)
+            if hidden:
+                with QSignalBlocker(selected):
+                    selected.setChecked(False)
+            visible += int(not hidden)
             active = selected.isChecked()
             count += int(active)
             for box in boxes:
@@ -295,9 +331,9 @@ class StructureFitDialog(CalculationDialog):
             self.grid.setItem(i, 7, QTableWidgetItem("—" if active else tr("Фиксировано")))
             if not active:
                 with QSignalBlocker(boxes[0]):
-                    boxes[0].setValue(variable.value(self.geometry))
+                    boxes[0].setValue(variable.value(self.geometry, self.wavelength))
         self.run_button.setEnabled(count > 0)
-        self.summary.setText(tr("Выбрано {0} из {1} · остальные параметры фиксированы.").format(count, len(self.inputs)))
+        self.summary.setText(tr("Выбрано {0} из {1} · остальные параметры фиксированы.").format(count, visible))
         self.status.setText("Укажите старт и границы. Изменения попадут в структуру после применения результата.")
         self.show_scan()
 
@@ -377,8 +413,8 @@ class StructureFitDialog(CalculationDialog):
                 variables.append(replace(v, lower=low.value(), upper=high.value()))
                 start.append(initial.value())
         try:
-            geometry = update_stack(self.geometry, variables, start)
-            ParameterSpace(geometry, variables, self.model.repeats)
+            geometry = update_stack(self.geometry, variables, start, self.wavelength)
+            ParameterSpace(geometry, variables, self.model.repeats, self.wavelength)
         except ValueError as exc:
             self.status.setText(str(exc))
             return
