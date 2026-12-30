@@ -40,6 +40,7 @@ class RietveldDialog(CalculationDialog):
         self.correction_curves = ()
         self.energy_fwhm_ev = 0.
         self.energy_calibration = None
+        self.scan_time_min = None
         self.phases = []
         self.textures = []
         root = QVBoxLayout(self)
@@ -206,6 +207,7 @@ class RietveldDialog(CalculationDialog):
         self.epitaxy.shift_example = False
         self.energy_fwhm_ev = 0.
         self.energy_calibration = None
+        self.scan_time_min = None
         self.extra_gixrd_scans = ()
         self.xrr_scans = ()
         self.dispersion_formula = None
@@ -268,8 +270,9 @@ class RietveldDialog(CalculationDialog):
             self.invalidate()
 
     def demo(self, film=False, gixrd=False, stack=False, epitaxy=False, energies=False, edge=False, shifts=False,
-             calibrated=False):
+             calibrated=False, drift=False):
         film = film or gixrd
+        calibrated = calibrated or drift
         shifts = shifts or calibrated
         edge = edge or shifts
         energies = energies or edge
@@ -279,6 +282,9 @@ class RietveldDialog(CalculationDialog):
             from .rietveld import simulated_gixrd, simulated_mixture, simulated_stack
             if epitaxy:
                 from .epitaxy import simulated_edge_series, simulated_energy_series, simulated_superlattice
+                if drift:
+                    from .epitaxy import simulated_drift_series
+                    return simulated_drift_series()
                 if calibrated:
                     from .epitaxy import simulated_calibration_series
                     return simulated_calibration_series()
@@ -315,6 +321,8 @@ class RietveldDialog(CalculationDialog):
                 name = "Симулятор · SiGe (113) · сдвиги Ge −1,35 и +1,75 эВ · старт с нуля"
             if calibrated:
                 name = "Симулятор · SiGe (113) · эталон Ge · независимый дублет Cu Kα"
+            if drift:
+                name = "Симулятор · SiGe (113) · дрейф шкалы · независимый дублет Cu Kα"
             self.set_scan(scan, name, scan.wavelength)
             if film or stack or epitaxy:
                 self.set_doublet(scan.doublet)
@@ -455,6 +463,7 @@ class RietveldDialog(CalculationDialog):
             self.extra_gixrd_scans = tuple(editor.scans[1:])
             self.energy_fwhm_ev = editor.scans[0].energy_fwhm_ev
             self.energy_calibration = editor.scans[0].calibration
+            self.scan_time_min = editor.scans[0].time_min
             self.xrr_scans = tuple(editor.xrr)
             dispersion = editor.fit.dispersion
             self.dispersion_formula = dispersion.substrate_formula if dispersion is not None else None
@@ -479,7 +488,7 @@ class RietveldDialog(CalculationDialog):
                                                     anomalous=self.anomalous, curves=self.correction_curves)
                               if self.dispersion_formula is not None else None)
                 return fit_epitaxy(scan, phases, **params, dispersion=dispersion, energy_fwhm_ev=self.energy_fwhm_ev,
-                                   calibration=self.energy_calibration)
+                                   calibration=self.energy_calibration, time_min=self.scan_time_min)
 
             self.start("Расчёт сверхрешётки…", work, self.present)
             return

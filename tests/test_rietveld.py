@@ -574,6 +574,104 @@ C 0.1 0.2 0.3 0.5 0.01
         dialog.set_scan(dialog.scan, "replacement", dialog.wave.value())
         self.assertEqual(dialog.xrr_scans, ())
 
+    def test_multipoint_drift_simulator_editor_and_export(self):
+        from studio.energy_calibration_dialog import CalibrationDialog, UncertaintyDialog
+        from studio.structure_fit_dialog import StructureFitDialog
+        dialog, root, wait = self.simulator_dialog("en")
+        dialog.epitaxy.drift_demo.click()
+        wait()
+        path = Path(__file__).resolve().parents[1] / "examples/diffraction/Ge-drift.csv"
+
+        def calibrate(window):
+            self.assertEqual(window.tabs.currentIndex(), 1)
+            self.assertEqual(window.points.grid.rowCount(), 9)
+            self.assertAlmostEqual(window.calibration.rate, .012)
+            self.assertIn("6 of 7", window.summary.text())
+            window.selected[0].setChecked(True)
+            self.assertFalse(window.apply.isEnabled())
+            window.selected[0].setChecked(False)
+            window.times[1].setValue(41)
+            self.assertFalse(window.apply.isEnabled())
+            window.times[1].setValue(4)
+            window.points.grid.item(0, 0).setText("bad")
+            self.assertFalse(window.apply.isEnabled())
+            window.points.remove_row()
+            window.points.append_row()
+            window.name.clear()
+            with patch("studio.energy_calibration_dialog.QFileDialog.getOpenFileName", return_value=(str(path), "")):
+                window.points.load.click()
+            self.assertEqual(window.name.text(), "Ge-drift")
+            self.assertEqual(window.points.metrics.text().count("±"), 2)
+            window.points.drift.click()
+            self.assertEqual(window.calibration.rate, 0)
+            window.points.drift.click()
+            window.points.quadratic.click()
+            self.assertEqual(len(window.calibration.terms), 3)
+            window.points.quadratic.click()
+            self.assertEqual(len(window.calibration.terms), 4)
+            self.assertAlmostEqual(float(window.grid.item(1, 2).text()), 11101.8)
+            self.assertAlmostEqual(float(window.grid.item(4, 2).text()), 11101.8)
+            self.assertNotEqual(window.grid.item(1, 1).text(), window.grid.item(4, 1).text())
+            self.assertTrue(window.apply.isEnabled(), window.status.text())
+            window.apply.click()
+            return window.result()
+
+        def inspect(window):
+            self.assertEqual(window.grid.columnCount(), 10)
+            self.assertEqual(window.pairs.rowCount(), 1)
+            window.accept()
+            return window.result()
+
+        def fit(editor):
+            with patch.object(CalibrationDialog, "exec", calibrate):
+                editor.edit_calibration()
+            self.assertIsNone(editor.scans[0].calibration)
+            self.assertEqual(editor.xrr[0].time_min, 10)
+            editor.run_button.click()
+            until = monotonic() + 420
+            while editor.timer.isActive() and monotonic() < until:
+                QApplication.processEvents()
+                sleep(.01)
+            self.assertTrue(editor.apply.isEnabled(), editor.status.text())
+            report = editor.fit.refinement
+            self.assertLess(report.final_rwp, .006)
+            for estimate, actual in zip(report.estimates, (-1.35, 1.75), strict=True):
+                self.assertAlmostEqual(estimate.value, actual, delta=.025)
+                self.assertEqual(len(estimate.sensitivities), 4)
+                self.assertGreater(estimate.calibration, 0)
+            a, b = report.estimates
+            direction = np.subtract(b.sensitivities, a.sensitivities)
+            pair, = report.differences
+            self.assertAlmostEqual(pair.calibration**2, direction @ editor.xrr[0].calibration.covariance @ direction)
+            self.assertAlmostEqual(pair.value, 3.1, delta=.03)
+            with patch.object(UncertaintyDialog, "exec", inspect):
+                editor.show_uncertainty()
+            editor.apply.click()
+            return editor.result()
+
+        with patch.object(StructureFitDialog, "exec", fit):
+            dialog.refine_structure()
+        saved = root / "drift.csv"
+        with patch("studio.rietveld_dialog.QFileDialog.getSaveFileName", return_value=(str(saved), "")):
+            dialog.export.click()
+        with saved.open(encoding="utf-8-sig", newline="") as stream:
+            rows = list(csv.reader(stream, delimiter=";"))
+        for field in ("drift_eV_per_min", "sensitivity_t_per_eV", "coefficient_covariance_eV2", "residual_eV"):
+            self.assertTrue(any(field in row for row in rows), field)
+        i = next(i for i, row in enumerate(rows) if "raw_energy_eV" in row)
+        self.assertEqual([float(r[6]) for r in rows[i+3:i+9]], [4, 16, 28, 10, 22, 36])
+        for row in rows[i+1:i+9]:
+            self.assertAlmostEqual(float(row[4]) - float(row[3]), float(row[7]))
+        editor = StructureFitDialog(dialog, dialog.profile_params())
+        self.addCleanup(editor.close)
+        window = CalibrationDialog(editor)
+        self.addCleanup(window.close)
+        self.assertAlmostEqual(window.calibration.curvature, .008)
+        self.assertEqual(window.scan_minutes(6), 36)
+        window.times[6].setValue(38)
+        window.reject()
+        self.assertEqual(dialog.xrr_scans[2].time_min, 36)
+
     def test_reference_calibration_joint_shifts_and_uncertainty_export(self):
         from studio.energy_calibration_dialog import CalibrationDialog, UncertaintyDialog
         from studio.structure_fit_dialog import StructureFitDialog

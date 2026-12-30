@@ -57,7 +57,8 @@ class StructureFitDialog(CalculationDialog):
         self.phases = tuple(parent.phases)
         self.model, self.geometry = params["model"], params["geometry"]
         self.scans = [ScanInput(parent.caption.text(), parent.scan, self.geometry.incidence_deg,
-                                energy_fwhm_ev=parent.energy_fwhm_ev, calibration=parent.energy_calibration),
+                                energy_fwhm_ev=parent.energy_fwhm_ev, calibration=parent.energy_calibration,
+                                time_min=parent.scan_time_min),
                       *parent.extra_gixrd_scans]
         self.xrr = list(parent.xrr_scans)
         self.params = params
@@ -295,7 +296,7 @@ class StructureFitDialog(CalculationDialog):
     @property
     def primary(self):
         try:
-            return calibrated_wave(self.wavelength, self.scans[0].calibration)
+            return calibrated_wave(self.wavelength, self.scans[0].calibration, minutes=self.scans[0].time_min)
         except ValueError:
             # Keep the editor accessible for removing a now-invalid calibration
             # after λ₁ changes. The solver still validates every selected line.
@@ -314,9 +315,11 @@ class StructureFitDialog(CalculationDialog):
             self.status.setText(str(exc))
             return
         if editor.exec():
-            entries = [replace(s, calibration=editor.calibration if check.isChecked() else None)
-                       for s, check in zip((*self.scans, *self.xrr), editor.selected, strict=True)]
-            if any(a.calibration != b.calibration for a, b in zip((*self.scans, *self.xrr), entries)):
+            entries = [replace(s, calibration=editor.calibration if check.isChecked() else None,
+                               time_min=editor.scan_minutes(i))
+                       for i, (s, check) in enumerate(zip((*self.scans, *self.xrr), editor.selected, strict=True))]
+            if any((a.calibration, a.time_min) != (b.calibration, b.time_min)
+                   for a, b in zip((*self.scans, *self.xrr), entries)):
                 self.scans, self.xrr = entries[:len(self.scans)], entries[len(self.scans):]
                 if editor.calibration:
                     with QSignalBlocker(self.energy_model):
@@ -585,8 +588,12 @@ class StructureFitDialog(CalculationDialog):
             self.bandwidth.setValue(data.energy_fwhm_ev)
         self.scan_energy.setText(f"{wave:.9g} Å")
         if data.calibration:
-            cal = data.calibration
-            self.scan_energy.setText(f"→ {energy + cal.offset:.4f} ± {cal.sigma:.3g} eV")
+            try:
+                offset, sigma = data.calibration.correction(energy, data.time_min)
+                self.scan_energy.setText(f"→ {energy + offset:.4f} ± {sigma:.3g} eV")
+            except ValueError as exc:
+                self.scan_energy.setText("⚠ " + tr("Калибровка…"))
+                self.status.setText(str(exc))
         self.incidence.setEnabled(0 < index < len(self.scans))
         self.incidence_box.setVisible(not is_xrr)
         self.xrr_controls.setVisible(is_xrr)
