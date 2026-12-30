@@ -20,6 +20,7 @@ class EpitaxyControls(QWidget):
         self.refine = action(top, "Уточнить слои…", dialog.refine_structure)
         top.addStretch()
         self.demo = action(top, "Пример Si / SiGe", lambda: dialog.demo(epitaxy=True))
+        self.energy_demo = action(top, "Пример разных λ", lambda: dialog.demo(energies=True))
         root.addLayout(top)
         row = QHBoxLayout()
         row.addWidget(label("Отражение"))

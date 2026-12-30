@@ -14,9 +14,10 @@ from .diffraction_io import load_scan
 from .epitaxy import ScanInput, fit_epitaxy_series, simulated_superlattice, simulated_xrr
 from .epitaxy_refinement import OPTICAL_FIELDS, ParameterSpace, optical_variables, suggested_variables, update_stack
 from .localization import tr
-from .localized_widgets import PlotWidget, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog
+from .localized_widgets import PlotWidget, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QLineEdit
 from .widgets import label
 from .xrr import AXES, load_xrr
+from .xray_dispersion import Dispersion, xray_energy
 
 
 _NAMES = {"thickness_nm": "t, нм", "roughness_nm": "σ, нм", "strain_pct": "ε⊥, %",
@@ -76,13 +77,43 @@ class StructureFitDialog(CalculationDialog):
         self.scan_picker.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.scan_picker.setMinimumContentsLength(18)
         scans.addWidget(self.scan_picker, 1)
-        self.incidence = field(scans, "α, °", 0, 89.9999, 0, 4)
+        self.incidence_box = QWidget()
+        incidence_layout = QHBoxLayout(self.incidence_box)
+        incidence_layout.setContentsMargins(0, 0, 0, 0)
+        self.incidence = field(incidence_layout, "α, °", 0, 89.9999, 0, 4)
+        scans.addWidget(self.incidence_box)
         self.incidence.setSpecialValueText(tr("Задайте α"))
         self.incidence.setToolTip("Угол основного скана задаётся в «Слои периода…». Угол добавленного скана можно изменить здесь.")
         action(scans, "Добавить сканы…", self.open_scans)
         action(scans, "Добавить XRR…", lambda: self.open_scans(xrr=True))
         self.remove_scan = action(scans, "Убрать скан", self.drop_scan)
         layout.addLayout(scans)
+        dispersion_row = QHBoxLayout()
+        self.energy_model = QCheckBox("Табличная дисперсия")
+        self.energy_model.setChecked(parent.dispersion_formula is not None)
+        self.energy_model.setToolTip("Пересчитывает δ и μ по табличным f₁ и f₂ на длину волны каждого скана.")
+        dispersion_row.addWidget(self.energy_model)
+        dispersion_row.addWidget(label("Формула подложки"))
+        self.substrate_formula = QLineEdit(parent.dispersion_formula or "")
+        self.substrate_formula.setPlaceholderText("Формула подложки, например Si")
+        self.substrate_formula.setAccessibleName("Формула подложки")
+        self.substrate_formula.setMaximumWidth(230)
+        dispersion_row.addWidget(self.substrate_formula)
+        self.scan_wave = field(dispersion_row, "λ скана, Å", 0, 10, 0, 6)
+        self.scan_wave.setSpecialValueText(tr("Из файла / λ₁"))
+        self.scan_energy = label("", "secondary")
+        dispersion_row.addWidget(self.scan_energy)
+        dispersion_row.addStretch()
+        layout.addLayout(dispersion_row)
+        self.detector_settings = QWidget()
+        detector_row = QHBoxLayout(self.detector_settings)
+        detector_row.setContentsMargins(0, 0, 0, 0)
+        self.low_angle = field(detector_row, "2θ min, °", 0, 180, 0, 4)
+        self.high_angle = field(detector_row, "2θ max, °", 0, 180, 180, 4)
+        self.file_doublet = QCheckBox("Дублет из файла")
+        detector_row.addWidget(self.file_doublet)
+        detector_row.addStretch()
+        layout.addWidget(self.detector_settings)
         self.xrr_controls = QWidget()
         settings = QHBoxLayout(self.xrr_controls)
         settings.setContentsMargins(0, 0, 0, 0)
@@ -183,6 +214,12 @@ class StructureFitDialog(CalculationDialog):
         self.xrr_normalized.toggled.connect(self.edit_xrr)
         self.xrr_resolution.valueChanged.connect(self.edit_xrr)
         self.xrr_footprint.valueChanged.connect(self.edit_xrr)
+        self.energy_model.toggled.connect(self.invalidate)
+        self.substrate_formula.textChanged.connect(self.invalidate)
+        self.scan_wave.valueChanged.connect(self.edit_wavelength)
+        self.low_angle.valueChanged.connect(self.edit_detector)
+        self.high_angle.valueChanged.connect(self.edit_detector)
+        self.file_doublet.toggled.connect(self.edit_detector)
         self.optical.toggled.connect(self.invalidate)
         self.refresh_scans(0)
         self.invalidate()
@@ -201,9 +238,11 @@ class StructureFitDialog(CalculationDialog):
             self.scan_picker.clear()
             for i, entry in enumerate(self.scans, 1):
                 angle = f"α {entry.incidence_deg:g}°" if entry.incidence_deg else tr("Задайте α")
-                self.scan_picker.addItem(f"{i} · {angle} · {entry.name}")
+                wave = self.wavelength if i == 1 else entry.effective_wavelength(self.wavelength)
+                self.scan_picker.addItem(f"{i} · {angle} · {wave:g} Å · {entry.name}")
             for entry in self.xrr:
-                self.scan_picker.addItem(f"XRR · {entry.name}")
+                wave = entry.effective_wavelength(self.wavelength)
+                self.scan_picker.addItem(f"XRR · {wave:g} Å · {entry.name}")
             self.scan_picker.setCurrentIndex(index)
 
     def edit_incidence(self, value):
@@ -245,11 +284,13 @@ class StructureFitDialog(CalculationDialog):
         self.start("Чтение измерения…", work, lambda entries: self.append_scans(entries, xrr=xrr))
 
     def load_demo_scans(self):
+        energy_model = self.energy_model.isChecked()
+
         def work():
             result = []
             for seed, angle in ((43, 0.24), (44, 0.38)):
-                scan, *_ = simulated_superlattice(seed, incidence_deg=angle)
-                result.append(ScanInput(tr("Симулятор Si / SiGe"), scan, angle))
+                scan, *_ = simulated_superlattice(seed, incidence_deg=angle, energy_model=energy_model)
+                result.append(ScanInput(tr("Симулятор Si / SiGe"), scan, angle, use_file_doublet=energy_model))
             return result
 
         self.start("Моделирование смеси…", work, self.append_scans)
@@ -269,8 +310,34 @@ class StructureFitDialog(CalculationDialog):
         if len(scans) == previous_count:
             self.status.setText("Эти сканы уже добавлены.")
             return
+        if any(not np.isclose(entry.effective_wavelength(self.wavelength), self.wavelength, rtol=0.001, atol=0)
+               for entry in scans[previous_count:]):
+            with QSignalBlocker(self.energy_model):
+                self.energy_model.setChecked(True)
         self.refresh_scans(previous_count + (len(self.scans) if xrr else 0))
         self.invalidate()
+
+    def edit_wavelength(self, value):
+        i = self.scan_picker.currentIndex()
+        if i >= len(self.scans):
+            position = i - len(self.scans)
+            self.xrr[position] = replace(self.xrr[position], wavelength=value or None)
+        elif i > 0:
+            self.scans[i] = replace(self.scans[i], wavelength=value or None, use_file_doublet=False)
+        else:
+            return
+        if value and not np.isclose(value, self.wavelength, rtol=0.001, atol=0):
+            with QSignalBlocker(self.energy_model):
+                self.energy_model.setChecked(True)
+        self.refresh_scans(i)
+        self.invalidate()
+
+    def edit_detector(self):
+        i = self.scan_picker.currentIndex()
+        if 0 < i < len(self.scans):
+            self.scans[i] = replace(self.scans[i], limits=(self.low_angle.value(), self.high_angle.value()),
+                                    use_file_doublet=self.file_doublet.isChecked())
+            self.invalidate()
 
     def edit_xrr(self):
         index = self.scan_picker.currentIndex() - len(self.scans)
@@ -343,7 +410,17 @@ class StructureFitDialog(CalculationDialog):
             return
         self.remove_scan.setEnabled(index > 0)
         is_xrr = index >= len(self.scans)
+        spectral = self.energy_model.isChecked()
+        self.substrate_formula.setEnabled(spectral)
+        self.detector_settings.setVisible(spectral and not is_xrr and index > 0)
+        data = self.xrr[index - len(self.scans)] if is_xrr else self.scans[index]
+        wave = data.effective_wavelength(self.wavelength) if index else self.wavelength
+        with QSignalBlocker(self.scan_wave):
+            self.scan_wave.setValue((data.wavelength or 0) if index else self.wavelength)
+        self.scan_wave.setEnabled(index > 0)
+        self.scan_energy.setText(f"{wave:.6g} Å · {xray_energy(wave):.4f} keV" if wave else "—")
         self.incidence.setEnabled(0 < index < len(self.scans))
+        self.incidence_box.setVisible(not is_xrr)
         self.xrr_controls.setVisible(is_xrr)
         self.curve.clear()
         if self.curve.getAxis("left").logMode != is_xrr:
@@ -359,9 +436,18 @@ class StructureFitDialog(CalculationDialog):
         entry = self.scans[index]
         with QSignalBlocker(self.incidence):
             self.incidence.setValue(entry.incidence_deg)
+        window = self.params["limits"]
+        if spectral and index:
+            window = entry.limits or (float(entry.scan.angle[0]), float(entry.scan.angle[-1]))
+            with QSignalBlocker(self.low_angle), QSignalBlocker(self.high_angle), QSignalBlocker(self.file_doublet):
+                self.low_angle.setValue(window[0])
+                self.high_angle.setValue(window[1])
+                self.file_doublet.setChecked(entry.use_file_doublet)
+            self.file_doublet.setEnabled(entry.scan.doublet is not None and
+                                         np.isclose(wave, entry.scan.doublet.alpha1, rtol=0, atol=1e-6))
         if self.fit is None:
             x = entry.scan.angle
-            lo, hi = self.params["limits"]
+            lo, hi = window
             keep = (x >= lo) & (x <= hi)
             self.curve.plot(x[keep], entry.scan.intensity[keep], pen="#56e0c3", name=tr("Измерение"))
             self.scan_metrics.setText(tr("Точек в интервале 2θ · {0}").format(np.count_nonzero(keep)))
@@ -384,7 +470,7 @@ class StructureFitDialog(CalculationDialog):
         self.xrr_normalized.setEnabled(entry.uncertainty is None)
         if self.fit is None:
             try:
-                alpha = entry.coordinates(entry.scan.wavelength or self.params["wavelength"])
+                alpha = entry.coordinates(entry.effective_wavelength(self.wavelength))
             except ValueError as exc:
                 self.scan_metrics.setText(str(exc))
                 return
@@ -415,6 +501,8 @@ class StructureFitDialog(CalculationDialog):
         try:
             geometry = update_stack(self.geometry, variables, start, self.wavelength)
             ParameterSpace(geometry, variables, self.model.repeats, self.wavelength)
+            dispersion = (Dispersion.from_stack(geometry, self.phases, self.substrate_formula.text())
+                          if self.energy_model.isChecked() else None)
         except ValueError as exc:
             self.status.setText(str(exc))
             return
@@ -424,7 +512,7 @@ class StructureFitDialog(CalculationDialog):
         self.stop.show()
         self.run_button.setEnabled(False)
         params = dict(self.params, geometry=geometry, variables=tuple(variables),
-                      cancel=self.stop_event, progress=self.record_progress, xrr=tuple(self.xrr))
+                      cancel=self.stop_event, progress=self.record_progress, xrr=tuple(self.xrr), dispersion=dispersion)
         scans = tuple(self.scans)
         self.start("Уточнение структуры…", lambda: fit_epitaxy_series(scans, self.phases, **params), self.present)
 

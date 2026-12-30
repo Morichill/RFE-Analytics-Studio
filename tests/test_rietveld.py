@@ -574,6 +574,65 @@ C 0.1 0.2 0.3 0.5 0.01
         dialog.set_scan(dialog.scan, "replacement", dialog.wave.value())
         self.assertEqual(dialog.xrr_scans, ())
 
+    def test_multi_wavelength_example_configures_and_applies_joint_fit(self):
+        from studio.structure_fit_dialog import StructureFitDialog
+        dialog, root, wait = self.simulator_dialog("en")
+        dialog.epitaxy.energy_demo.click()
+        wait()
+        self.assertEqual(len(dialog.extra_gixrd_scans), 1)
+        self.assertEqual(len(dialog.xrr_scans), 2)
+
+        def finish(editor):
+            until = monotonic() + 120
+            while editor.timer.isActive() and monotonic() < until:
+                QApplication.processEvents()
+                sleep(0.01)
+            self.assertFalse(editor.timer.isActive(), editor.status.text())
+
+        def apply(editor):
+            self.assertTrue(editor.energy_model.isChecked())
+            self.assertEqual(editor.scan_picker.count(), 4)
+            self.assertEqual(editor.substrate_formula.text(), "Si")
+            editor.select(False)
+            editor.optical.click()
+            variable, use, start, *_ = editor.inputs[10]
+            self.assertEqual(variable.field, "mu_cm")
+            use.setChecked(True)
+            start.setValue(245)
+            editor.substrate_formula.clear()
+            editor.run_button.click()
+            self.assertIn("substrate formula", editor.status.text())
+            editor.substrate_formula.setText("Si")
+            editor.scan_picker.setCurrentIndex(1)
+            self.assertIn("1.1 Å", editor.scan_energy.text())
+            self.assertLess(editor.high_angle.value(), 51)
+            editor.low_angle.setValue(34)
+            editor.high_angle.setValue(41)
+            editor.run_button.click()
+            finish(editor)
+            self.assertTrue(editor.apply.isEnabled(), editor.status.text())
+            self.assertLess(editor.fit.refinement.final_rwp, .017)
+            self.assertAlmostEqual(editor.fit.geometry.layers[1].mu_cm, 300, delta=8)
+            self.assertGreater(float(editor.grid.item(10, 6).text()), 0)
+            editor.apply.click()
+            return editor.result()
+
+        with patch.object(StructureFitDialog, "exec", apply):
+            dialog.refine_structure()
+        result = dialog.refinement
+        self.assertIsNotNone(result.dispersion)
+        self.assertEqual(dialog.dispersion_formula, "Si")
+        self.assertEqual(dialog.extra_gixrd_scans[0].limits, (34, 41))
+        target = root / "energies.csv"
+        with patch("studio.rietveld_dialog.QFileDialog.getSaveFileName", return_value=(str(target), "")):
+            dialog.export.click()
+        with target.open(encoding="utf-8-sig", newline="") as stream:
+            rows = list(csv.reader(stream, delimiter=";"))
+        self.assertIn(["optical_medium", "wavelength_A", "energy_keV", "delta", "beta", "mu_cm-1"], rows)
+        self.assertIn(["dispersion", "Henke", "reference_wavelength_A", "1.5406", "substrate_formula", "Si"], rows)
+        dialog.set_scan(dialog.scan, "replacement", dialog.wave.value())
+        self.assertIsNone(dialog.dispersion_formula)
+
     def test_epitaxial_demo_controls_positions_export_and_mode_switch(self):
         from studio.stack_editor import StackEditor
         dialog, root, wait = self.simulator_dialog("en")

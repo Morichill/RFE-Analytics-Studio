@@ -34,6 +34,7 @@ class RietveldDialog(CalculationDialog):
         self.scan = self.refinement = None
         self.extra_gixrd_scans = ()
         self.xrr_scans = ()
+        self.dispersion_formula = None
         self.phases = []
         self.textures = []
         root = QVBoxLayout(self)
@@ -176,6 +177,7 @@ class RietveldDialog(CalculationDialog):
         self.epitaxy.example = False
         self.extra_gixrd_scans = ()
         self.xrr_scans = ()
+        self.dispersion_formula = None
         self.scan = scan
         self.caption.setText(name)
         self.film.reset(scan.incidence_deg)
@@ -232,14 +234,15 @@ class RietveldDialog(CalculationDialog):
             self.film.phase_removed(index)
             self.invalidate()
 
-    def demo(self, film=False, gixrd=False, stack=False, epitaxy=False):
+    def demo(self, film=False, gixrd=False, stack=False, epitaxy=False, energies=False):
         film = film or gixrd
+        epitaxy = epitaxy or energies
 
         def work():
             from .rietveld import simulated_gixrd, simulated_mixture, simulated_stack
             if epitaxy:
-                from .epitaxy import simulated_superlattice
-                return simulated_superlattice()
+                from .epitaxy import simulated_energy_series, simulated_superlattice
+                return simulated_energy_series() if energies else simulated_superlattice()
             if stack:
                 return simulated_stack()
             return simulated_gixrd() if gixrd else simulated_mixture(film=film)
@@ -268,6 +271,10 @@ class RietveldDialog(CalculationDialog):
                 self.film.set_stack(data[2])
                 self.show_layers.setChecked(True)
             if epitaxy:
+                if energies:
+                    self.extra_gixrd_scans = (data[4],)
+                    self.xrr_scans = data[5]
+                    self.dispersion_formula = "Si"
                 self.epitaxy.example = True
                 self.epitaxy.set_model(data[3])
                 self.settings.setCurrentWidget(self.epitaxy)
@@ -391,6 +398,8 @@ class RietveldDialog(CalculationDialog):
         if editor.exec() and editor.fit is not None:
             self.extra_gixrd_scans = tuple(editor.scans[1:])
             self.xrr_scans = tuple(editor.xrr)
+            dispersion = editor.fit.dispersion
+            self.dispersion_formula = dispersion.substrate_formula if dispersion is not None else None
             self.film.set_stack(editor.fit.geometry)
             self.present(editor.fit)
         editor.deleteLater()
@@ -403,7 +412,14 @@ class RietveldDialog(CalculationDialog):
         scan, phases, textures = self.scan, tuple(self.phases), tuple(self.textures)
         if self.film.epitaxial:
             from .epitaxy import fit_epitaxy
-            self.start("Расчёт сверхрешётки…", lambda: fit_epitaxy(scan, phases, **params), self.present)
+
+            def work():
+                from .xray_dispersion import Dispersion
+                dispersion = (Dispersion.from_stack(params["geometry"], phases, self.dispersion_formula)
+                              if self.dispersion_formula is not None else None)
+                return fit_epitaxy(scan, phases, **params, dispersion=dispersion)
+
+            self.start("Расчёт сверхрешётки…", work, self.present)
             return
 
         def work():

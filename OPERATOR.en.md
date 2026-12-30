@@ -115,9 +115,19 @@ Refine thicknesses, interface roughness and normal strain in the common period. 
 
 Add XRR and enable **Refine electron density and absorption**. Choose **ρₑ, e/Å³** and **μ, cm⁻¹** per layer and enter the starting values and bounds. Initial values come from the layer's αc and μ. In the tutorial, **Offset start** also changes the optical starting values when enabled. Use **Simulated scans** to add more GIXRD incidence angles.
 
-The optical model uses `δ = rₑ λ² ρₑ / (2π)`, `β = μλ/(4π)` in consistent units, and `δ₁ = 1 − cos(αc)`. Effective electron density and μ determine the optical fields. CIF supplies the crystal structure factors. A shared μ requires XRR and GIXRD wavelengths within 1% in this approximation, away from absorption edges. The substrate uses its specified optical constants. [Optical constants, electron density and absorption](https://journals.iucr.org/s/issues/2026/03/00/ye5076/).
+The optical model uses `δ = rₑ λ² ρₑ / (2π)`, `β = μλ/(4π)` in consistent units, and `δ₁ = 1 − cos(αc)`. Effective electron density and μ determine the optical fields. CIF supplies the crystal structure factors. The constant-μ approximation requires wavelengths within 1%. Use tabulated dispersion for a wider range. [Optical constants, electron density and absorption](https://journals.iucr.org/s/issues/2026/03/00/ye5076/).
 
 The result table gives local 1σ, status and correlations. Weak absorption and narrow angular coverage can leave μ poorly constrained. Bound solutions suppress symmetric 1σ. **Apply result** updates the layer editor's αc and μ. The CSV includes ρₑ and μ for every layer, and bounds, estimates, 1σ and correlation for refined entries.
+
+#### Joint refinement at different wavelengths
+
+Choose **Superlattice → Multi-wavelength example → Refine layers…**. The example uses GIXRD at 1.5406 and 1.10 Å and XRR at 1.16 and 1.10 Å. Enable **Refine electron density and absorption**, then choose **Offset start → Refine**. The simulated SiGe absorption changes sharply between the two XRR energies across the Ge edge.
+
+For measured data, attach the scans and enable **Tabulated dispersion**. Enter the formula of an optically active substrate, such as `Si` or `Al2O3`. Layer compositions use CIF site occupancies. Select each added scan to verify its wavelength. Leaving it blank uses the file wavelength or the reference λ₁. Each added GIXRD scan has its own 2θ interval and can enable a doublet from file metadata. GIXRD shares the zero shift and resolution settings. XRR uses its own wavelength for Qz conversion.
+
+For each material, Studio normalizes tabulated sums of f₁ and f₂ at λ₁. In addition to these ratios, δ scales with λ² and μ with λ. Layer αc, ρₑ and μ refer to λ₁. Photon energy enters the optical fields. The diffraction structure factors use the existing CIF model. Tabulated factors extend to 30 keV within the supported wavelength range. Near absorption edges, elemental tables have limited resolution and omit compound-specific fine structure. [Henke tables and PeriodicTable interpolation](https://periodictable.readthedocs.io/en/latest/api/xsf.html).
+
+CSV includes reference parameters with local standard errors and each material's calculated δ, β and μ at the wavelengths used in the fit.
 
 #### Mass fraction uncertainties
 
