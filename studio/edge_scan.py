@@ -5,7 +5,7 @@ import numpy as np
 from periodictable import elements
 from periodictable.xsf import xray_wavelength
 
-from .energy_calibration import calibrated_wave
+from .energy_calibration import EnergyTrace, calibrated_wave
 from .file_io import csv_text
 from .gixrd_optics import index_offset
 from .xray_dispersion import MAX_EV, MIN_EV, line_energy
@@ -20,6 +20,7 @@ class ScanLine:
     offset_ev: float = 0.
     sigma_ev: float = 0.
     time_min: float | None = None
+    drift_band: tuple[float, float] | None = None
 
     @property
     def energy(self):
@@ -31,8 +32,12 @@ def series_lines(scans, xrr, wavelength, wavelength2):
     def line(label, wave, scan):
         cal = scan.calibration
         offset, sigma = cal.correction(line_energy(wave), scan.time_min) if cal else (0., 0.)
+        band = None
+        if scan.timeline and getattr(cal, "drift", False):
+            trace = EnergyTrace.for_line(wave, cal, scan.timeline.sample(len(scan.scan.angle)))
+            band = (float(trace.energy.min()), float(trace.energy.max()))
         return ScanLine(label, calibrated_wave(wave, cal, minutes=scan.time_min), scan.name, scan.energy_fwhm_ev,
-                        offset, sigma, scan.time_min)
+                        offset, sigma, scan.time_min, band)
 
     for i, scan in enumerate(scans, 1):
         a, b = (wavelength, wavelength2) if i == 1 else scan.emission(wavelength)[:2]
@@ -107,7 +112,7 @@ class EdgeSpectrum:
                "layer", "h", "k", "l", "Re_F", "Im_F", "abs_F_squared", "phase_deg",
                "abs_F0_squared", "abs_F_minus_hkl_squared", "delta", "beta", "mu_cm-1",
                "edge_shift_eV", "lookup_energy_eV", "line_FWHM_eV", "energy_offset_eV", "offset_1sigma_eV",
-               "time_min", "scan_lines")
+               "time_min", "scan_energy_min_eV", "scan_energy_max_eV", "scan_lines")
         shift = dispersion.shift(symbol, layer - 1)
         markers = {}
         for line in lines:
@@ -121,6 +126,8 @@ class EdgeSpectrum:
                    ", ".join(str(x.offset_ev) for x in markers.get(e, ())),
                    ", ".join(str(x.sigma_ev) for x in markers.get(e, ())),
                    ", ".join("" if x.time_min is None else str(x.time_min) for x in markers.get(e, ())),
+                   ", ".join(str(x.drift_band[0]) if x.drift_band else "" for x in markers.get(e, ())),
+                   ", ".join(str(x.drift_band[1]) if x.drift_band else "" for x in markers.get(e, ())),
                    ", ".join(x.label for x in markers.get(e, ())))
 
 

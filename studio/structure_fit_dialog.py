@@ -58,7 +58,7 @@ class StructureFitDialog(CalculationDialog):
         self.model, self.geometry = params["model"], params["geometry"]
         self.scans = [ScanInput(parent.caption.text(), parent.scan, self.geometry.incidence_deg,
                                 energy_fwhm_ev=parent.energy_fwhm_ev, calibration=parent.energy_calibration,
-                                time_min=parent.scan_time_min),
+                                time_min=parent.scan_time_min, timeline=parent.scan_timeline),
                       *parent.extra_gixrd_scans]
         self.xrr = list(parent.xrr_scans)
         self.params = params
@@ -316,9 +316,9 @@ class StructureFitDialog(CalculationDialog):
             return
         if editor.exec():
             entries = [replace(s, calibration=editor.calibration if check.isChecked() else None,
-                               time_min=editor.scan_minutes(i))
+                               time_min=editor.scan_minutes(i), timeline=editor.clocks[i])
                        for i, (s, check) in enumerate(zip((*self.scans, *self.xrr), editor.selected, strict=True))]
-            if any((a.calibration, a.time_min) != (b.calibration, b.time_min)
+            if any((a.calibration, a.time_min, a.timeline) != (b.calibration, b.time_min, b.timeline)
                    for a, b in zip((*self.scans, *self.xrr), entries)):
                 self.scans, self.xrr = entries[:len(self.scans)], entries[len(self.scans):]
                 if editor.calibration:
@@ -590,7 +590,9 @@ class StructureFitDialog(CalculationDialog):
         if data.calibration:
             try:
                 offset, sigma = data.calibration.correction(energy, data.time_min)
-                self.scan_energy.setText(f"→ {energy + offset:.4f} ± {sigma:.3g} eV")
+                clock = data.timeline if getattr(data.calibration, "drift", False) else None
+                stamp = f" · t = {data.time_min:g} min" if clock else ""
+                self.scan_energy.setText(f"→ {energy + offset:.4f} ± {sigma:.3g} eV{stamp}")
             except ValueError as exc:
                 self.scan_energy.setText("⚠ " + tr("Калибровка…"))
                 self.status.setText(str(exc))

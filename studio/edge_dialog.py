@@ -96,7 +96,9 @@ class EdgeDialog(QDialog):
         self.readout = label("")
         self.readout.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         root.addWidget(self.readout)
-        self.grid = table(("Скан", "E, эВ", "λ, Å", "f′", "f″", "|F|²", "Δ к |F₀|²", "Источник", "FWHM, эВ"))
+        self.has_drift = any(line.drift_band for line in self.lines)
+        columns = ("Скан", "E, эВ", "λ, Å", "f′", "f″", "|F|²", "Δ к |F₀|²", "Источник", "FWHM, эВ")
+        self.grid = table((*columns, "Диапазон E(t), эВ") if self.has_drift else columns)
         self.grid.setAccessibleName("Поправки для каждой линии")
         self.grid.setMinimumHeight(128)
         self.grid.setToolTip("Выберите строку, чтобы перейти к её энергии. Для XRR используются только оптические константы.")
@@ -188,10 +190,13 @@ class EdgeDialog(QDialog):
                 value = f"{intensity:.5g}"
                 if ordinary > 1e-20:
                     change = f"{intensity / ordinary - 1:+.2%}"
-            rows.append((line.label, f"{line.energy:.4f}", f"{line.wavelength:.9f}",
-                         f"{f.real:+.5f}", f"{f.imag:.5f}", value, change,
-                         self.dispersion.source(self.symbol, line.energy, self.layer.currentIndex()),
-                         f"{line.energy_fwhm_ev:g}"))
+            row = (line.label, f"{line.energy:.4f}", f"{line.wavelength:.9f}",
+                   f"{f.real:+.5f}", f"{f.imag:.5f}", value, change,
+                   self.dispersion.source(self.symbol, line.energy, self.layer.currentIndex()),
+                   f"{line.energy_fwhm_ev:g}")
+            if self.has_drift:
+                row += (" … ".join(f"{e:.5f}" for e in line.drift_band) if line.drift_band else "—",)
+            rows.append(row)
         with QSignalBlocker(self.grid):
             selected = self.grid.currentRow()
             in_view = selected >= 0 and abs(self.lines[selected].energy - self.center.value()) <= self.span.value()
@@ -201,9 +206,12 @@ class EdgeDialog(QDialog):
             for i, line in enumerate(self.lines):
                 self.grid.item(i, 0).setToolTip(line.name)
                 if line.offset_ev or line.sigma_ev:
-                    self.grid.item(i, 1).setToolTip(
-                        f"{line.energy - line.offset_ev:.5f} eV → {line.energy:.5f} eV\n"
-                        f"{line.offset_ev:+.5f} ± {line.sigma_ev:.4g} eV")
+                    tip = (f"{line.energy - line.offset_ev:.5f} eV → {line.energy:.5f} eV\n"
+                           f"{line.offset_ev:+.5f} ± {line.sigma_ev:.4g} eV")
+                    if line.drift_band:
+                        lo, hi = line.drift_band
+                        tip += f"\nE(t) · {lo:.5f} … {hi:.5f} eV"
+                    self.grid.item(i, 1).setToolTip(tip)
             if selected >= 0:
                 self.grid.setCurrentCell(selected, 0)
 
@@ -241,7 +249,10 @@ class EdgeDialog(QDialog):
             note += " " + tr("Предпросмотр с поправками. В уточнении GIXRD сейчас выбран только f₀.")
         if self.shift or any(line.energy_fwhm_ev for line in self.lines):
             self.origin.setText(f"{self.origin.text()} · ΔE {self.shift:+.4f} eV")
-            note += " " + tr("Полоса показывает FWHM выбранной линии. В таблице приведены значения в центре линии.")
+            if not self.has_drift:
+                note += " " + tr("Полоса показывает FWHM выбранной линии. В таблице приведены значения в центре линии.")
+        if self.has_drift:
+            note += " " + tr("Зелёная полоса показывает диапазон E(t), синяя — FWHM. Значения в таблице относятся к середине интервала времени.")
         self.note.setText(note)
 
     def draw(self):
@@ -279,6 +290,11 @@ class EdgeDialog(QDialog):
                                              pen=pg.mkPen("#6096cd"))
                 region.setZValue(-5)
                 plot.addItem(region, ignoreBounds=True)
+            if row >= 0 and self.lines[row].drift_band:
+                drift = pg.LinearRegionItem(self.lines[row].drift_band, movable=False,
+                                            brush=(86, 224, 195, 72), pen=pg.mkPen("#56e0c3"))
+                drift.setZValue(-4)
+                plot.addItem(drift, ignoreBounds=True)
             for e in sorted(markers):
                 plot.addLine(x=e, pen=pg.mkPen("#c0cad6", style=Qt.PenStyle.DashLine))
             line = pg.InfiniteLine(angle=90, movable=False, pen=pg.mkPen("#ffb960"))

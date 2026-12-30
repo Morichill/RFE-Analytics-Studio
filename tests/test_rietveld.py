@@ -574,6 +574,115 @@ C 0.1 0.2 0.3 0.5 0.01
         dialog.set_scan(dialog.scan, "replacement", dialog.wave.value())
         self.assertEqual(dialog.xrr_scans, ())
 
+    def test_within_scan_clock_edit_and_joint_fit(self):
+        from studio.edge_dialog import EdgeDialog
+        from studio.energy_calibration_dialog import CalibrationDialog, ScanClockDialog
+        from studio.structure_fit_dialog import StructureFitDialog
+        dialog, root, wait = self.simulator_dialog("en")
+        dialog.epitaxy.timed_demo.click()
+        wait()
+
+        def clock(window):
+            self.assertEqual(window.first.value(), 19)
+            self.assertEqual(window.last.value(), 9)
+            self.assertTrue(window.apply.isEnabled())
+            self.assertIn("321 points", window.status.text())
+            low, high = window.graph.viewRange()[1]
+            self.assertLess(high-low, .1)
+            self.assertTrue(low < 11101.8 < 11101.825 < high)
+            window.first.setValue(41)
+            self.assertFalse(window.apply.isEnabled())
+            window.first.setValue(19)
+            path = root / "times.csv"
+            with patch("studio.energy_calibration_dialog.QFileDialog.getOpenFileName", return_value=(str(path), "")):
+                path.write_text("time_min\n1\n2\n", encoding="utf-8")
+                window.load.click()
+                self.assertFalse(window.apply.isEnabled())
+                path.write_text("time_min\n" + "\n".join(map(str, np.linspace(19, 9, 321))), encoding="utf-8")
+                window.load.click()
+            self.assertEqual(len(window.timeline.times), 321)
+            self.assertFalse(window.first.isEnabled())
+            self.assertTrue(window.apply.isEnabled())
+            window.apply.click()
+            return window.result()
+
+        def calibrate(window):
+            self.assertEqual(window.points.grid.rowCount(), 15)
+            self.assertEqual(len(window.calibration.terms), 5)
+            self.assertAlmostEqual(window.calibration.time_curvature, .001)
+            window.points.time_squared.click()
+            self.assertEqual(window.calibration.time_curvature, 0)
+            window.points.time_squared.click()
+            self.assertFalse(window.clock_buttons[0].isEnabled())
+            self.assertTrue(window.clock_buttons[3].isEnabled())
+            with patch.object(ScanClockDialog, "exec", clock):
+                window.edit_clock(3)
+            self.assertEqual(window.scan_minutes(3), 14.)
+            self.assertFalse(window.times[3].isEnabled())
+            self.assertTrue(window.apply.isEnabled(), window.status.text())
+            window.apply.click()
+            return window.result()
+
+        def spectra(viewer):
+            viewer.grid.setCurrentCell(4, 0)
+            np.testing.assert_allclose(viewer.lines[4].drift_band, (11101.8, 11101.825), atol=1e-7, rtol=0)
+            self.assertIn("E(t)", viewer.note.text())
+            self.assertEqual(viewer.grid.item(4, 9).text(), "11101.80000 … 11101.82500")
+            self.assertIn("11101.82500", viewer.grid.item(4, 1).toolTip())
+            self.assertIsNone(viewer.lines[0].drift_band)
+            viewer.reject()
+            return viewer.result()
+
+        def fit(editor):
+            with patch.object(CalibrationDialog, "exec", calibrate):
+                editor.edit_calibration()
+            self.assertEqual(len(editor.xrr[0].timeline.times), 321)
+            with patch.object(EdgeDialog, "exec", spectra):
+                editor.open_spectra()
+            editor.run_button.click()
+            until = monotonic() + 480
+            while editor.timer.isActive() and monotonic() < until:
+                QApplication.processEvents()
+                sleep(.01)
+            self.assertTrue(editor.apply.isEnabled(), editor.status.text())
+            report = editor.fit.refinement
+            self.assertLess(report.final_rwp, .006)
+            for estimate, actual in zip(report.estimates, (-1.35, 1.75), strict=True):
+                self.assertAlmostEqual(estimate.value, actual, delta=.025)
+                self.assertEqual(len(estimate.sensitivities), 5)
+                self.assertGreater(estimate.calibration, 0)
+            self.assertAlmostEqual(report.differences[0].value, 3.1, delta=.03)
+            editor.apply.click()
+            return editor.result()
+
+        with patch.object(StructureFitDialog, "exec", fit):
+            dialog.refine_structure()
+        saved = root / "timed.csv"
+        with patch("studio.rietveld_dialog.QFileDialog.getSaveFileName", return_value=(str(saved), "")):
+            dialog.export.click()
+        with saved.open(encoding="utf-8-sig", newline="") as stream:
+            rows = list(csv.reader(stream, delimiter=";"))
+        for field in ("energy_1_1sigma_eV", "drift_quadratic_eV_per_min2", "sensitivity_t2_per_eV"):
+            self.assertTrue(any(field in row for row in rows), field)
+        i = next(i for i, row in enumerate(rows) if "energy_1sigma_eV" in row)
+        self.assertEqual(float(rows[i+1][-3]), 19)
+        self.assertEqual(float(rows[i+321][-3]), 9)
+        self.assertAlmostEqual(float(rows[i+1][-2]), float(rows[i+321][-2]), places=7)
+        self.assertAlmostEqual(float(rows[i+1][-2])-float(rows[i+161][-2]), .025)
+        editor = StructureFitDialog(dialog, dialog.profile_params())
+        self.addCleanup(editor.close)
+        window = CalibrationDialog(editor)
+        self.addCleanup(window.close)
+        self.assertEqual(window.clocks[3], dialog.xrr_scans[0].timeline)
+        local = ScanClockDialog(window, 3)
+        self.addCleanup(local.close)
+        local.manual.click()
+        self.assertEqual(local.timeline.times, (19, 9))
+        local.last.setValue(7)
+        local.reject()
+        self.assertEqual(len(window.clocks[3].times), 321)
+        self.assertEqual(dialog.xrr_scans[0].timeline.times[-1], 9)
+
     def test_multipoint_drift_simulator_editor_and_export(self):
         from studio.energy_calibration_dialog import CalibrationDialog, UncertaintyDialog
         from studio.structure_fit_dialog import StructureFitDialog

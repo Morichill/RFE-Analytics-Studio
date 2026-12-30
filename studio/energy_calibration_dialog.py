@@ -1,5 +1,5 @@
 """Preview the energy scale and its uncertainties without changing the source scans."""
-from math import sqrt
+from math import ceil, log10, sqrt
 from pathlib import Path
 
 import pyqtgraph as pg
@@ -7,11 +7,11 @@ from PySide6.QtCore import QSignalBlocker, Qt, Signal
 from PySide6.QtWidgets import QAbstractItemView, QHBoxLayout, QHeaderView, QTableWidgetItem, QVBoxLayout, QWidget
 
 from .diffraction_dialog import action, field, fill, table
-from .energy_calibration import (EnergyCalibration, MultiPointCalibration, ReferencePoint, calibrated_wave,
+from .energy_calibration import (EnergyCalibration, EnergyTrace, MultiPointCalibration, ReferencePoint, Timeline, calibrated_wave,
                                  locate_edge, point_values, read_points, read_reference)
 from .localization import tr
-from .localized_widgets import PlotWidget, QCheckBox, QDialog, QDoubleSpinBox, QFileDialog, QLineEdit, QTabWidget
-from .widgets import label
+from .localized_widgets import PlotWidget, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QLineEdit, QTabWidget
+from .widgets import button, label
 from .xray_dispersion import MAX_EV, line_energy
 
 
@@ -25,11 +25,17 @@ class PointEditor(QWidget):
         layout = QVBoxLayout(self)
         controls = QHBoxLayout()
         self.quadratic = QCheckBox("Квадратичная шкала")
-        self.drift = QCheckBox("Линейный дрейф")
+        self.drift = QCheckBox("Дрейф во времени")
+        self.time_squared = QCheckBox("Член t²")
+        self.time_squared.setToolTip("Квадратичный дрейф во времени. Измерьте эталоны минимум в три момента времени.")
         self.quadratic.setChecked(previous.quadratic if previous else False)
         self.drift.setChecked(previous.drift if previous else False)
+        self.time_squared.setChecked(previous.quadratic_drift if previous else False)
+        self.time_squared.setEnabled(self.drift.isChecked())
+        self.drift.toggled.connect(self.time_squared.setEnabled)
         controls.addWidget(self.quadratic)
         controls.addWidget(self.drift)
+        controls.addWidget(self.time_squared)
         controls.addStretch()
         self.load = action(controls, "Импорт точек…", self.load_csv)
         self.load.setToolTip("CSV · measured_eV,reference_eV,measured_1sigma_eV,reference_1sigma_eV,time_min")
@@ -56,6 +62,7 @@ class PointEditor(QWidget):
         self.grid.cellChanged.connect(self.edited)
         self.quadratic.toggled.connect(lambda: self.changed.emit())
         self.drift.toggled.connect(lambda: self.changed.emit())
+        self.time_squared.toggled.connect(lambda: self.changed.emit())
 
     def edited(self):
         self.source = ""
@@ -119,15 +126,23 @@ class PointEditor(QWidget):
                 raise ValueError(tr("Заполните все пять полей в строке {0}.").format(i+1)) from exc
             values.append(ReferencePoint(*row))
         cal = MultiPointCalibration(self.name.text().strip(), tuple(values), self.quadratic.isChecked(),
-                                    self.drift.isChecked(), self.source)
+                                    self.drift.isChecked(), self.source,
+                                    quadratic_drift=self.drift.isChecked() and self.time_squared.isChecked())
         with QSignalBlocker(self.grid):
             for i, residual in enumerate(cal.residuals):
                 item = self.grid.item(i, 5)
                 item.setText(f"{residual:+.6f}" if abs(residual) >= .5e-6 else "0")
         metrics = []
         if cal.drift:
-            sigma = sqrt(cal.covariance[-1, -1]) / cal.duration
-            metrics.append(tr("Дрейф {0} эВ/мин").format(f"{cal.rate:+.6g} ± {sigma:.2g}"))
+            idx = cal.terms.index("t")
+            sigma = sqrt(cal.covariance[idx, idx]) / cal.duration
+            rate = f"{cal.rate:+.6g} ± {sigma:.2g}"
+            if cal.quadratic_drift:
+                metrics.append(tr("Дрейф при t = {0} мин · {1} эВ/мин").format(f"{cal.epoch:g}", rate))
+                sigma = sqrt(cal.covariance[-1, -1]) / cal.duration**2
+                metrics.append(f"t² · {cal.time_curvature:+.6g} ± {sigma:.2g} eV/min²")
+            else:
+                metrics.append(tr("Дрейф {0} эВ/мин").format(rate))
         if cal.quadratic:
             sigma = sqrt(cal.covariance[2, 2]) / cal.span**2
             metrics.append(f"c₂/ΔE² = {cal.curvature:+.6g} ± {sigma:.2g} eV⁻¹")
@@ -139,12 +154,134 @@ class PointEditor(QWidget):
         return cal
 
 
+class _ClockAxis(pg.AxisItem):
+    def tickStrings(self, values, scale, spacing):
+        # A few meV of drift on a 10 keV axis exceed the default six significant figures.
+        decimals = min(10, max(0, ceil(-log10(spacing * scale)) + 1)) if spacing * scale > 0 else 5
+        return [f"{value * scale:.{decimals}f}" for value in values]
+
+
+class ScanClockDialog(QDialog):
+    """Edit a full scan's acquisition times without committing partial changes."""
+    def __init__(self, parent, index):
+        super().__init__(parent)
+        self.setWindowTitle("Дрейф внутри скана")
+        self.resize(790, 530)
+        self.count = parent.sizes[index]
+        self.scale = parent.model
+        self.waves = parent.waves[index]
+        current = parent.clocks[index]
+        self.imported = current if current and len(current.times) > 2 else None
+        box = QVBoxLayout(self)
+        caption = QHBoxLayout()
+        name = label(parent.selected[index].accessibleName())
+        name.setWordWrap(True)
+        caption.addWidget(name, 1)
+        self.component = QComboBox()
+        self.component.addItems(["λ₁", "λ₂"])
+        self.component.setVisible(len(self.waves) > 1 and self.waves[1] is not None)
+        caption.addWidget(self.component)
+        box.addLayout(caption)
+        note = label("Время первой и последней точки в файле. Для обратной съёмки укажите убывающее время. "
+                     "При паузах загрузите столбец time_min в порядке точек полного скана.", "secondary")
+        note.setWordWrap(True)
+        box.addWidget(note)
+        row = QHBoxLayout()
+        start = parent.scan_minutes(index)
+        self.first = field(row, "Первая, мин", 0, 1e7, current.times[0] if current else start or 0, 5)
+        self.last = field(row, "Последняя, мин", 0, 1e7, current.times[-1] if current else start or 0, 5)
+        self.load = action(row, "Метки CSV…", self.load_csv)
+        self.manual = action(row, "Равный шаг", self.reset_csv)
+        box.addLayout(row)
+        self.graph = PlotWidget(background="#101d2b", axisItems={"left": _ClockAxis("left"),
+                                                                 "bottom": _ClockAxis("bottom")})
+        self.graph.setMinimumHeight(190)
+        self.graph.setLabel("bottom", "Время, мин")
+        self.graph.setLabel("left", "Энергия, эВ")
+        self.graph.showGrid(x=True, y=True, alpha=.2)
+        box.addWidget(self.graph, 1)
+        self.status = label("", "secondary")
+        self.status.setWordWrap(True)
+        box.addWidget(self.status)
+        row = QHBoxLayout()
+        self.clear = action(row, "Одно время на скан", self.remove)
+        self.clear.setEnabled(current is not None)
+        row.addStretch()
+        action(row, "Отмена", self.reject)
+        self.apply = action(row, "Применить", self.accept, "primary")
+        box.addLayout(row)
+        self.first.valueChanged.connect(self.refresh)
+        self.last.valueChanged.connect(self.refresh)
+        self.component.currentIndexChanged.connect(self.refresh)
+        self.refresh()
+
+    def reset_csv(self):
+        self.imported = None
+        self.refresh()
+
+    def remove(self):
+        self.timeline = None
+        self.accept()
+
+    def load_csv(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Метки CSV…", "", "CSV (*.csv *.txt)")
+        if not path:
+            return
+        try:
+            self.imported = Timeline.from_csv(path, self.count)
+        except (ValueError, OSError) as exc:
+            self.status.setText(str(exc))
+            self.apply.setEnabled(False)
+            self.manual.setEnabled(True)
+            return
+        with QSignalBlocker(self.first), QSignalBlocker(self.last):
+            self.first.setValue(self.imported.times[0])
+            self.last.setValue(self.imported.times[-1])
+        self.refresh()
+
+    def refresh(self):
+        self.manual.setEnabled(self.imported is not None)
+        self.first.setEnabled(self.imported is None)
+        self.last.setEnabled(self.imported is None)
+        self.apply.setEnabled(False)
+        self.graph.clear()
+        self.timeline = None
+        try:
+            clock = self.imported or Timeline((self.first.value(), self.last.value()))
+            minutes = clock.sample(self.count)
+            info = [tr("Точек {0} · время от начала серии, мин").format(self.count)]
+            for i, wave in enumerate(self.waves):
+                if wave is None:
+                    continue
+                trace = EnergyTrace.for_line(wave, self.scale, minutes)
+                if i != self.component.currentIndex():
+                    continue
+                color = (86, 224, 195) if i == 0 else (255, 193, 120)
+                y, u = trace.energy, trace.sigma
+                edge = pg.mkPen((*color, 125), width=1)
+                low = self.graph.plot(minutes, y-u, pen=edge)
+                high = self.graph.plot(minutes, y+u, pen=edge)
+                self.graph.addItem(pg.FillBetweenItem(low, high, brush=pg.mkBrush((*color, 52))), ignoreBounds=True)
+                self.graph.plot(minutes, y, pen=pg.mkPen(color, width=2))
+                self.graph.setRange(xRange=(minutes.min(), minutes.max()),
+                                    yRange=((y-u).min(), (y+u).max()), padding=.055)
+                info.append(f"λ{i+1} · {y.min():.5f} … {y.max():.5f} eV · ±1σ")
+            self.status.setText("   ·   ".join(info))
+            self.timeline = clock
+            self.apply.setEnabled(True)
+        except ValueError as exc:
+            self.status.setText(str(exc))
+
+
 class CalibrationDialog(QDialog):
     def __init__(self, parent):
         super().__init__(parent)
         self.setWindowTitle("Калибровка энергии по эталону")
-        self.resize(990, 785)
+        self.resize(1050, 785)
         entries = [*parent.scans, *parent.xrr]
+        self.sizes = [len(e.scan.angle) for e in entries]
+        self.clocks = [e.timeline for e in entries]
+        self.clock_buttons = []
         previous = next((e.calibration for e in entries if e.calibration), None)
         multi = previous if isinstance(previous, MultiPointCalibration) else None
         single = previous if isinstance(previous, EnergyCalibration) else None
@@ -217,7 +354,8 @@ class CalibrationDialog(QDialog):
         action(toolbar, "Выбрать все", lambda: self.select(True))
         action(toolbar, "Снять выбор", lambda: self.select(False))
         layout.addLayout(toolbar)
-        self.grid = table(("Применить", "E₁ до, эВ", "E₁ после, эВ", "Время, мин", "1σ шкалы", "Измерение"))
+        self.grid = table(("Применить", "E₁ до, эВ", "E₁ после, эВ", "Время, мин", "1σ шкалы",
+                           "Внутри скана", "Измерение"))
         self.times = []
         self.grid.setMinimumHeight(155)
         rows = []
@@ -230,7 +368,7 @@ class CalibrationDialog(QDialog):
                 tag = f"XRR {i-len(parent.scans)+1}"
                 waves = (entry.effective_wavelength(parent.wavelength),)
             self.waves.append(waves)
-            rows.append(("", f"{line_energy(waves[0]):.5f}", "—", "", "—", entry.name))
+            rows.append(("", f"{line_energy(waves[0]):.5f}", "—", "", "—", "", entry.name))
             box = QCheckBox(tag)
             box.setAccessibleName(tag + " · " + entry.name)
             box.setChecked(bool(entry.calibration) if previous else True)
@@ -248,12 +386,19 @@ class CalibrationDialog(QDialog):
             minutes.setValue(entries[i].time_min if entries[i].time_min is not None else -1)
             self.times.append(minutes)
             self.grid.setCellWidget(i, 3, minutes)
-            self.grid.setRowHeight(i, max(34, minutes.sizeHint().height()))
+            clock = button("Задать…")
+            clock.setAutoDefault(False)
+            clock.setAccessibleName(box.text() + " · " + tr("Дрейф внутри скана"))
+            clock.clicked.connect(lambda checked=False, row=i: self.edit_clock(row))
+            self.clock_buttons.append(clock)
+            self.grid.setCellWidget(i, 5, clock)
+            self.grid.setRowHeight(i, max(34, minutes.sizeHint().height(), clock.sizeHint().height()))
             minutes.valueChanged.connect(self.refresh)
         self.grid.setColumnWidth(0, 122)
         self.grid.setColumnWidth(2, 140)
         self.grid.setColumnWidth(3, 134)
         self.grid.setColumnWidth(4, 108)
+        self.grid.setColumnWidth(5, 152)
         layout.addWidget(self.grid, 3)
         self.status = label("", "secondary")
         self.status.setWordWrap(True)
@@ -274,8 +419,20 @@ class CalibrationDialog(QDialog):
         self.refresh()
 
     def scan_minutes(self, index):
+        if self.clocks[index] is not None:
+            return self.clocks[index].midpoint
         value = self.times[index].value()
         return value if value >= 0 else None
+
+    def edit_clock(self, index):
+        window = ScanClockDialog(self, index)
+        if window.exec():
+            self.clocks[index] = window.timeline
+            if window.timeline is not None:
+                with QSignalBlocker(self.times[index]):
+                    self.times[index].setValue(window.timeline.midpoint)
+            self.refresh()
+        window.deleteLater()
 
     def select(self, on):
         for box in self.selected:
@@ -331,13 +488,25 @@ class CalibrationDialog(QDialog):
             self.marker.setVisible(self.measured.value() > 0)
         self.apply.setEnabled(False)
         self.calibration = None
+        self.model = None
         self.summary.clear()
         multi = self.tabs.currentIndex() == 1
+        drifting = multi and self.points.drift.isChecked()
         self.grid.setColumnHidden(3, not multi)
+        self.grid.setColumnHidden(5, not drifting)
         for i in range(len(self.selected)):
             self.grid.item(i, 2).setText("—")
             self.grid.item(i, 4).setText("—")
-            self.times[i].setEnabled(self.selected[i].isChecked())
+            clock = self.clocks[i]
+            self.times[i].setEnabled(self.selected[i].isChecked() and clock is None)
+            btn = self.clock_buttons[i]
+            btn.setEnabled(False)
+            if clock:
+                prefix = "CSV · " if len(clock.times) > 2 else ""
+                btn.setText(f"{prefix}{clock.times[0]:g} → {clock.times[-1]:g}")
+            else:
+                btn.setText("Задать…")
+            btn.setToolTip(tr("Дрейф внутри скана") + (f" · {clock.times[0]} → {clock.times[-1]} min" if clock else ""))
         try:
             name = self.name.text().strip()
             if multi:
@@ -345,15 +514,21 @@ class CalibrationDialog(QDialog):
             else:
                 cal = EnergyCalibration(name, self.measured.value(), self.reference.value(),
                                         self.measured_sigma.value(), self.reference_sigma.value(), self.source)
+            self.model = cal
             count = sum(box.isChecked() for box in self.selected)
             if not count:
                 raise ValueError("Отметьте сканы, снятые на одной энергетической шкале.")
             problems = []
             for i, box in enumerate(self.selected):
                 if box.isChecked():
+                    self.clock_buttons[i].setEnabled(drifting)
                     t = self.scan_minutes(i)
                     try:
                         corrected = [calibrated_wave(wave, cal, minutes=t) for wave in self.waves[i]]
+                        if drifting and self.clocks[i] is not None:
+                            for minute in (self.clocks[i].times[0], self.clocks[i].times[-1]):
+                                for wave in self.waves[i]:
+                                    calibrated_wave(wave, cal, minutes=minute)
                         sigma = cal.correction(line_energy(self.waves[i][0]), t)[1]
                     except ValueError as exc:
                         self.grid.item(i, 2).setText("⚠")
@@ -366,6 +541,8 @@ class CalibrationDialog(QDialog):
             if multi:
                 self.summary.setText(tr("Точек {0} · сканов {1} из {2}").format(len(cal.points), count, len(self.selected)))
                 self.status.setText("Время эталонов и сканов отсчитывается от одного начала серии.")
+                if drifting:
+                    self.status.setText("Для интервала показаны энергия и 1σ в середине скана. Нажмите на интервал для графика E(t).")
             else:
                 self.summary.setText(tr("Поправка {0} ± {1} эВ · сканов {2} из {3}").format(
                     f"{cal.offset:+.5f}", f"{cal.sigma:.4g}", count, len(self.selected)))
