@@ -15,6 +15,7 @@ class ScanLine:
     label: str
     wavelength: float
     name: str
+    energy_fwhm_ev: float = 0.
 
     @property
     def energy(self):
@@ -25,11 +26,11 @@ def series_lines(scans, xrr, wavelength, wavelength2):
     """Use exactly the same primary, detector and doublet choices as the solver."""
     for i, scan in enumerate(scans, 1):
         a, b = (wavelength, wavelength2) if i == 1 else scan.emission(wavelength)[:2]
-        yield ScanLine(f"GIXRD {i}" + (" · λ₁" if b else ""), a, scan.name)
+        yield ScanLine(f"GIXRD {i}" + (" · λ₁" if b else ""), a, scan.name, scan.energy_fwhm_ev)
         if b:
-            yield ScanLine(f"GIXRD {i} · λ₂", b, scan.name)
+            yield ScanLine(f"GIXRD {i} · λ₂", b, scan.name, scan.energy_fwhm_ev)
     for i, scan in enumerate(xrr, 1):
-        yield ScanLine(f"XRR {i}", scan.effective_wavelength(wavelength), scan.name)
+        yield ScanLine(f"XRR {i}", scan.effective_wavelength(wavelength), scan.name, scan.energy_fwhm_ev)
 
 
 def _table(symbol):
@@ -62,11 +63,15 @@ def _grid(symbols, dispersion, lines, center, half_width, layer):
     # even if a wide plot has a much coarser uniform grid.
     points = [np.linspace(lo, hi, 1201), [center], [line.energy for line in lines]]
     for symbol in symbols:
-        points.append(_table(symbol)[0])
+        shift = dispersion.shift(symbol, layer)
+        hi = min(hi, MAX_EV + shift)
+        points.append(_table(symbol)[0] + shift)
         for key in (None, layer):
             curve = dispersion.curve(symbol, key)
             if curve is not None:
-                points.append(curve.energy)
+                points.append(curve.energy + shift)
+    if hi <= lo:
+        raise ValueError("Проверьте диапазон энергий.")
     grid = np.unique(np.concatenate(points))
     return grid[(grid >= lo) & (grid <= hi)]
 
@@ -90,15 +95,19 @@ class EdgeSpectrum:
     def rows(self, dispersion, symbol, layer, hkl, cell, lines):
         yield ("energy_eV", "wavelength_A", "element", "f_prime", "f_double_prime", "source",
                "layer", "h", "k", "l", "Re_F", "Im_F", "abs_F_squared", "phase_deg",
-               "abs_F0_squared", "abs_F_minus_hkl_squared", "delta", "beta", "mu_cm-1", "scan_lines")
+               "abs_F0_squared", "abs_F_minus_hkl_squared", "delta", "beta", "mu_cm-1",
+               "edge_shift_eV", "lookup_energy_eV", "line_FWHM_eV", "scan_lines")
+        shift = dispersion.shift(symbol, layer - 1)
         markers = {}
         for line in lines:
-            markers.setdefault(line.energy, []).append(line.label)
+            markers.setdefault(line.energy, []).append(line)
         for e, f, amp, opposite, n, mu in zip(self.energy, self.correction, self.amplitude, self.opposite,
                                              self.index, self.mu, strict=True):
             yield (e, xray_wavelength(e / 1000), symbol, f.real, f.imag, csv_text(dispersion.source(symbol, e, layer-1)),
                    layer, *hkl, amp.real, amp.imag, abs(amp)**2, np.angle(amp, deg=True) if abs(amp) > 1e-12 else "",
-                   abs(cell.ordinary)**2, abs(opposite)**2, -n.real, n.imag, mu, ", ".join(markers.get(e, ())))
+                   abs(cell.ordinary)**2, abs(opposite)**2, -n.real, n.imag, mu, shift, e - shift,
+                   ", ".join(str(x.energy_fwhm_ev) for x in markers.get(e, ())),
+                   ", ".join(x.label for x in markers.get(e, ())))
 
 
 def edge_spectrum(cell, dispersion, symbol, lines, center, half_width, geometry, layer):

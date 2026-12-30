@@ -13,7 +13,8 @@ from PySide6.QtWidgets import QAbstractSpinBox, QHBoxLayout, QHeaderView, QTable
 from .diffraction_dialog import CalculationDialog, action, field, table
 from .diffraction_io import load_scan
 from .epitaxy import ScanInput, fit_epitaxy_series, simulated_superlattice, simulated_xrr
-from .epitaxy_refinement import OPTICAL_FIELDS, ParameterSpace, optical_variables, suggested_variables, update_stack
+from .epitaxy_refinement import (OPTICAL_FIELDS, LayerVariable, ParameterSpace, optical_variables,
+                                  suggested_variables, update_stack)
 from .localization import tr
 from .localized_widgets import PlotWidget, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QLineEdit
 from .widgets import label
@@ -22,7 +23,7 @@ from .xray_dispersion import Dispersion, xray_energy
 
 
 _NAMES = {"thickness_nm": "t, нм", "roughness_nm": "σ, нм", "strain_pct": "ε⊥, %",
-          "density_e_a3": "ρₑ, e/Å³", "mu_cm": "μ, см⁻¹"}
+          "density_e_a3": "ρₑ, e/Å³", "mu_cm": "μ, см⁻¹", "edge_shift_ev": "ΔE, эВ"}
 _STATUS = {
     "ok": "Уточнено",
     "weak": "Слабая чувствительность",
@@ -37,7 +38,8 @@ _STATUS = {
 def _entry(value, field, title):
     box = QDoubleSpinBox()
     box.setDecimals(6)
-    box.setRange(-20 if field == "strain_pct" else 0, 20 if field == "strain_pct" else 1e7)
+    limits = {"strain_pct": (-20, 20), "edge_shift_ev": (-100, 100)}
+    box.setRange(*limits.get(field, (0, 1e7)))
     box.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
     box.setSingleStep(0.01)
     box.setKeyboardTracking(False)
@@ -53,7 +55,8 @@ class StructureFitDialog(CalculationDialog):
         self.resize(1040, 770)
         self.phases = tuple(parent.phases)
         self.model, self.geometry = params["model"], params["geometry"]
-        self.scans = [ScanInput(parent.caption.text(), parent.scan, self.geometry.incidence_deg),
+        self.scans = [ScanInput(parent.caption.text(), parent.scan, self.geometry.incidence_deg,
+                                energy_fwhm_ev=parent.energy_fwhm_ev),
                       *parent.extra_gixrd_scans]
         self.xrr = list(parent.xrr_scans)
         self.params = params
@@ -112,6 +115,17 @@ class StructureFitDialog(CalculationDialog):
         dispersion_row.addWidget(self.scan_energy)
         dispersion_row.addStretch()
         layout.addLayout(dispersion_row)
+        band = QHBoxLayout()
+        self.bandwidth = field(band, "FWHM энергии, эВ", 0, 100, 0, 4)
+        self.bandwidth.setSingleStep(.1)
+        self.bandwidth.setToolTip("Полная ширина на полувысоте для текущего скана. Ноль задаёт монохроматические линии.")
+        self.shifts = QCheckBox("Сдвиги краёв по слоям")
+        self.shifts.setChecked(any(layer.edge_symbol for layer in self.geometry.layers))
+        band.addWidget(self.shifts)
+        self.shift_hint = label("ΔE > 0 сдвигает край к большей энергии. Без флажка строки сдвиг фиксирован.", "secondary")
+        self.shift_hint.setWordWrap(True)
+        band.addWidget(self.shift_hint, 1)
+        layout.addLayout(band)
         self.detector_settings = QWidget()
         detector_row = QHBoxLayout(self.detector_settings)
         detector_row.setContentsMargins(0, 0, 0, 0)
@@ -176,6 +190,9 @@ class StructureFitDialog(CalculationDialog):
         for col, width in enumerate((154, 96, 114, 114, 114, 100, 84)):
             self.grid.setColumnWidth(col, width)
         variables = suggested_variables(self.geometry, self.model.repeats) + optical_variables(self.geometry, self.wavelength)
+        self.edge_elements = {}
+        variables += tuple(LayerVariable(i, "edge_shift_ev", min(-5., layer.edge_shift_ev),
+                                         max(5., layer.edge_shift_ev)) for i, layer in enumerate(self.geometry.layers))
         self.optical.setChecked(any(field in OPTICAL_FIELDS for _, field in saved))
         self.grid.setRowCount(len(variables))
         for i, v in enumerate(variables):
@@ -184,11 +201,26 @@ class StructureFitDialog(CalculationDialog):
                 v = estimate.variable
             name = self.identify(v)
             selected = QCheckBox(name)
-            selected.setChecked(estimate is not None if report else v.layer is not None and v.field not in OPTICAL_FIELDS)
+            shift = v.field == "edge_shift_ev"
+            active = v.layer is not None and v.field not in OPTICAL_FIELDS and shift == parent.epitaxy.shift_example
+            selected.setChecked(estimate is not None if report else active)
             selected.setAccessibleName(name + " · " + tr(_NAMES[v.field]))
             selected.setToolTip(name)
             self.grid.setCellWidget(i, 0, selected)
             self.grid.setItem(i, 1, QTableWidgetItem(tr(_NAMES[v.field])))
+            if shift:
+                layer = self.geometry.layers[v.layer]
+                chooser = QComboBox()
+                chooser.setAccessibleName(name + " · " + tr("Элемент химического сдвига"))
+                chooser.setToolTip("Выберите элемент слоя. Значения ΔE и границы задаются в эВ.")
+                if layer.phase not in (None, -1) and layer.phase < len(self.phases):
+                    for symbol in sorted(set(self.phases[layer.phase].symbols)):
+                        chooser.addItem(f"ΔE · {symbol}", symbol)
+                    if layer.edge_symbol:
+                        chooser.setCurrentIndex(chooser.findData(layer.edge_symbol))
+                chooser.currentIndexChanged.connect(self.invalidate)
+                self.grid.setCellWidget(i, 1, chooser)
+                self.edge_elements[v.layer] = chooser
             start = estimate.initial if estimate is not None else v.value(self.geometry, self.wavelength)
             if v.field in OPTICAL_FIELDS:
                 tip = tr("Эффективная электронная плотность, эквивалентная αкр при λ₁."
@@ -232,20 +264,27 @@ class StructureFitDialog(CalculationDialog):
         self.xrr_normalized.toggled.connect(self.edit_xrr)
         self.xrr_resolution.valueChanged.connect(self.edit_xrr)
         self.xrr_footprint.valueChanged.connect(self.edit_xrr)
-        self.energy_model.toggled.connect(self.invalidate)
+        self.energy_model.toggled.connect(self.toggle_dispersion)
         self.substrate_formula.textChanged.connect(self.invalidate)
         self.scan_wave.valueChanged.connect(self.edit_wavelength)
         self.input_energy.valueChanged.connect(self.edit_energy)
+        self.bandwidth.valueChanged.connect(self.edit_bandwidth)
+        self.shifts.toggled.connect(self.toggle_shifts)
         self.anomalous.toggled.connect(self.invalidate)
         self.compare.toggled.connect(self.show_scan)
         self.low_angle.valueChanged.connect(self.edit_detector)
         self.high_angle.valueChanged.connect(self.edit_detector)
         self.file_doublet.toggled.connect(self.edit_detector)
         self.optical.toggled.connect(self.invalidate)
-        self.refresh_scans(0)
+        self.refresh_scans(1 if parent.epitaxy.shift_example and len(self.scans) > 1 else 0)
         self.invalidate()
         if report:
             self.present(previous)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self.shifts.isChecked():
+            self.grid.scrollToBottom()
 
     def identify(self, variable):
         if variable.layer is None:
@@ -338,6 +377,31 @@ class StructureFitDialog(CalculationDialog):
         self.refresh_scans(previous_count + (len(self.scans) if xrr else 0))
         self.invalidate()
 
+    def edit_bandwidth(self, value):
+        i = self.scan_picker.currentIndex()
+        data = self.scans if i < len(self.scans) else self.xrr
+        if data is self.xrr:
+            i -= len(self.scans)
+        data[i] = replace(data[i], energy_fwhm_ev=value)
+        if value:
+            with QSignalBlocker(self.energy_model):
+                self.energy_model.setChecked(True)
+        self.invalidate()
+
+    def toggle_shifts(self, enabled):
+        if enabled:
+            with QSignalBlocker(self.energy_model):
+                self.energy_model.setChecked(True)
+        self.invalidate()
+        if enabled:
+            self.grid.scrollToBottom()
+
+    def toggle_dispersion(self, enabled):
+        if not enabled:
+            with QSignalBlocker(self.shifts):
+                self.shifts.setChecked(False)
+        self.invalidate()
+
     def edit_energy(self, energy):
         if energy and xray_wavelength(energy / 1000) > 10:
             self.status.setText("Табличная дисперсия доступна до 30 кэВ при λ не более 10 Å.")
@@ -383,6 +447,15 @@ class StructureFitDialog(CalculationDialog):
         self.invalidate()
 
     def offset_example(self):
+        if self.parent().epitaxy.shift_example:
+            self.shifts.setChecked(True)
+            for variable, selected, box, *_ in self.inputs:
+                with QSignalBlocker(selected), QSignalBlocker(box):
+                    selected.setChecked(variable.field == "edge_shift_ev")
+                    if variable.field == "edge_shift_ev":
+                        box.setValue(0)
+            self.invalidate()
+            return
         for (_, selected, box, *_), value in zip(self.inputs, (5.16, 0.33, -0.12, 3.89, 0.44, 1.90, 0.13)):
             with QSignalBlocker(box):
                 box.setValue(value)
@@ -408,10 +481,13 @@ class StructureFitDialog(CalculationDialog):
             with QSignalBlocker(self.optical):
                 self.optical.setChecked(False)
         optical = self.optical.isChecked()
+        show_shifts = self.shifts.isChecked() and self.energy_model.isChecked()
+        self.shift_hint.setVisible(show_shifts)
         count = 0
         visible = 0
         for i, (variable, selected, *boxes) in enumerate(self.inputs):
-            hidden = variable.field in OPTICAL_FIELDS and not optical
+            shift = variable.field == "edge_shift_ev"
+            hidden = (variable.field in OPTICAL_FIELDS and not optical) or (shift and not show_shifts)
             self.grid.setRowHidden(i, hidden)
             if hidden:
                 with QSignalBlocker(selected):
@@ -420,11 +496,11 @@ class StructureFitDialog(CalculationDialog):
             active = selected.isChecked()
             count += int(active)
             for box in boxes:
-                box.setEnabled(active)
+                box.setEnabled(active or (shift and box is boxes[0]))
             for col in (5, 6):
                 self.grid.setItem(i, col, QTableWidgetItem("—"))
             self.grid.setItem(i, 7, QTableWidgetItem("—" if active else tr("Фиксировано")))
-            if not active:
+            if not active and not shift:
                 with QSignalBlocker(boxes[0]):
                     boxes[0].setValue(variable.value(self.geometry, self.wavelength))
         self.run_button.setEnabled(count > 0)
@@ -452,8 +528,10 @@ class StructureFitDialog(CalculationDialog):
         self.scan_wave.setEnabled(index > 0)
         energy = xray_energy(wave) * 1000
         with QSignalBlocker(self.input_energy):
-            self.input_energy.setValue(energy if energy <= 30000 else 0)
+            self.input_energy.setValue(energy if energy <= 30000.00005 else 0)
         self.input_energy.setEnabled(index > 0)
+        with QSignalBlocker(self.bandwidth):
+            self.bandwidth.setValue(data.energy_fwhm_ev)
         self.scan_energy.setText(f"{wave:.9g} Å")
         self.incidence.setEnabled(0 < index < len(self.scans))
         self.incidence_box.setVisible(not is_xrr)
@@ -535,11 +613,18 @@ class StructureFitDialog(CalculationDialog):
 
     def starting_point(self):
         variables, start = [], []
+        layers = list(self.geometry.layers)
+        enabled = self.shifts.isChecked() and self.energy_model.isChecked()
         for v, selected, initial, low, high in self.inputs:
+            if v.field == "edge_shift_ev":
+                symbol = self.edge_elements[v.layer].currentData() if enabled else ""
+                layers[v.layer] = replace(layers[v.layer], edge_symbol=symbol or "",
+                                          edge_shift_ev=initial.value() if enabled else 0.)
             if selected.isChecked():
                 variables.append(replace(v, lower=low.value(), upper=high.value()))
                 start.append(initial.value())
-        return update_stack(self.geometry, variables, start, self.wavelength), tuple(variables)
+        stack = replace(self.geometry, layers=tuple(layers))
+        return update_stack(stack, variables, start, self.wavelength), tuple(variables)
 
     def dispersion(self, geometry):
         return Dispersion.from_stack(geometry, self.phases, self.substrate_formula.text(),

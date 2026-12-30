@@ -574,6 +574,104 @@ C 0.1 0.2 0.3 0.5 0.01
         dialog.set_scan(dialog.scan, "replacement", dialog.wave.value())
         self.assertEqual(dialog.xrr_scans, ())
 
+    def test_joint_chemical_shifts_bandwidth_and_saved_result(self):
+        from studio.edge_dialog import EdgeDialog
+        from studio.structure_fit_dialog import StructureFitDialog
+        dialog, root, wait = self.simulator_dialog("en")
+        dialog.epitaxy.shift_demo.click()
+        wait()
+        self.assertEqual(len(dialog.extra_gixrd_scans), 3)
+        self.assertEqual(len(dialog.xrr_scans), 3)
+
+        def spectra(viewer):
+            self.assertEqual(viewer.grid.rowCount(), 8)
+            self.assertEqual(viewer.grid.item(2, 8).text(), "1.6")
+            self.assertEqual(viewer.grid.item(5, 8).text(), "1.2")
+            self.assertEqual(viewer.grid.currentRow(), 2)
+            self.assertAlmostEqual(viewer.center.value(), 11103.1 + viewer.shift, places=3)
+            viewer.layer.setCurrentIndex(1)
+            viewer.focus.click()
+            self.assertAlmostEqual(viewer.center.value(), 11104.85, delta=.04)
+            self.assertIn("FWHM", viewer.note.text())
+            viewer.reject()
+            return viewer.result()
+
+        def fit(editor):
+            self.assertTrue(editor.shifts.isChecked())
+            self.assertEqual(editor.bandwidth.value(), 1.6)
+            editor.scan_picker.setCurrentIndex(4)
+            self.assertEqual(editor.bandwidth.value(), 1.2)
+            editor.bandwidth.setValue(2.)
+            self.assertEqual(editor.xrr[0].energy_fwhm_ev, 2.)
+            self.assertEqual(editor.xrr[1].energy_fwhm_ev, 1.2)
+            editor.bandwidth.setValue(1.2)
+            editor.scan_picker.setCurrentIndex(0)
+            editor.bandwidth.setValue(.15)
+            self.assertEqual(editor.scans[0].energy_fwhm_ev, .15)
+            editor.bandwidth.setValue(0)
+            editor.scan_picker.setCurrentIndex(1)
+            editor.edge_elements[0].setCurrentIndex(editor.edge_elements[0].findData("Si"))
+            _, check, start, low, high = editor.inputs[-2]
+            check.setChecked(False)
+            start.setValue(-.75)
+            fixed, active = editor.starting_point()
+            self.assertEqual(fixed.layers[0].edge_symbol, "Si")
+            self.assertAlmostEqual(fixed.layers[0].edge_shift_ev, -.75)
+            self.assertEqual(len(active), 1)
+            self.assertFalse(low.isEnabled() or high.isEnabled())
+            editor.edge_elements[0].setCurrentIndex(editor.edge_elements[0].findData("Ge"))
+            editor.offset.click()
+            self.assertEqual(start.value(), 0.)
+            self.assertEqual(len(editor.starting_point()[1]), 2)
+            editor.run_button.click()
+            until = monotonic() + 240
+            while editor.timer.isActive() and monotonic() < until:
+                QApplication.processEvents()
+                sleep(.01)
+            self.assertTrue(editor.apply.isEnabled(), editor.status.text())
+            result = editor.fit
+            self.assertLess(result.refinement.final_rwp, .006)
+            self.assertGreater(result.refinement.initial_rwp, .03)
+            self.assertTrue(all(s.fit.rwp < s.initial_rwp for s in (*result.scans[1:], *result.xrr)))
+            for i, (estimate, truth) in enumerate(zip(result.refinement.estimates, (-1.35, 1.75), strict=True)):
+                self.assertEqual(estimate.variable.field, "edge_shift_ev")
+                self.assertEqual(estimate.initial, 0)
+                self.assertAlmostEqual(estimate.value, truth, delta=.035)
+                self.assertGreater(estimate.stderr, 0)
+                self.assertEqual(result.dispersion.shift("Ge", i), estimate.value)
+            with patch.object(EdgeDialog, "exec", spectra):
+                editor.open_spectra()
+            editor.apply.click()
+            return editor.result()
+
+        with patch.object(StructureFitDialog, "exec", fit):
+            dialog.refine_structure()
+        original = dialog.refinement
+        path = root / "chemical.csv"
+        with patch("studio.rietveld_dialog.QFileDialog.getSaveFileName", return_value=(str(path), "")):
+            dialog.export.click()
+        with path.open(encoding="utf-8-sig", newline="") as stream:
+            rows = list(csv.reader(stream, delimiter=";"))
+        self.assertEqual(sum(r[-1:] == ["f(E-dE)"] for r in rows), 2)
+        self.assertEqual(sum(r[-2:] == ["1.6", "Gaussian"] for r in rows), 3)
+        self.assertEqual(sum(r[-2:] == ["1.2", "Gaussian"] for r in rows), 3)
+
+        def discard(editor):
+            self.assertIs(editor.fit, original)
+            self.assertAlmostEqual(editor.geometry.layers[0].edge_shift_ev, -1.35, delta=.035)
+            editor.bandwidth.setValue(.9)
+            self.assertIsNone(editor.fit)
+            editor.reject()
+            return editor.result()
+
+        with patch.object(StructureFitDialog, "exec", discard):
+            dialog.refine_structure()
+        self.assertEqual(dialog.extra_gixrd_scans[0].energy_fwhm_ev, 1.6)
+        self.assertIs(original, dialog.refinement)
+        dialog.calculate.click()
+        wait()
+        self.assertEqual(dialog.refinement.dispersion.shifts, original.dispersion.shifts)
+
     def test_anomalous_preview_import_cancel_apply_and_export(self):
         from studio.edge_dialog import EdgeDialog
         from studio.structure_fit_dialog import StructureFitDialog

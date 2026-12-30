@@ -140,7 +140,20 @@ Each line uses `f₀(Q) + f′(E) + i f″(E)`, with f′ = f₁ − Z and f″ 
 
 Elemental tables can miss compound-specific fine structure. Select **Import f′, f″…** to load both corrections in electrons for the selected element. Supply UTF‑8 CSV up to 8 MiB with header `energy_eV,f_prime,f_double_prime` or `energy_keV,f_prime,f_double_prime`. Use increasing energies and positive f″. Semicolon-separated decimal commas are supported. Raw fluorescence requires external processing.
 
-**Layer-specific CSV** targets the selected layer number for imports and removals. Check assignments after reordering layers. Linear interpolation uses the layer table within its support, then shared element data, then Henke. **Reset CSV** removes all tables from the editor. Apply the preview, rerun the fit and apply the result to retain the tables until the primary scan changes. **Export spectrum…** includes the sampled curves and scan markers. The fit CSV lists the corrections, sources, complex F and control profiles. Lines are monochromatic. Local 1σ estimates exclude energy calibration and atomic table uncertainties.
+**Layer-specific CSV** targets the selected layer number for imports and removals. Check assignments after reordering layers. Linear interpolation uses the layer table within its support, then shared element data, then Henke. **Reset CSV** removes all tables from the editor. Apply the preview, rerun the fit and apply the result to retain the tables until the primary scan changes. **Export spectrum…** includes the sampled curves and scan markers. The fit CSV lists the corrections, sources, complex F and control profiles.
+
+#### Chemical shifts and energy resolution
+
+1. Open **Superlattice → Ge edge shifts → Refine layers…** and select **Refine**. The simulator sets Ge shifts of −1.35 and +1.75 eV in two SiGe layers. The fit starts at zero. A Cu Kα doublet GIXRD reference accompanies three GIXRD/XRR pairs at 11,101.8, 11,103.1 and 11,104.9 eV.
+2. For measured scans, enable **Tabulated dispersion**, **f′ and f″ in GIXRD** and **Layer edge shifts**. Select one element in each layer’s ΔE row. Enter the initial shift and bounds within ±100 eV. Check rows to refine. Unchecked shifts stay fixed. Use zero to keep a layer unchanged. All repeats share the same shift.
+3. Select each scan and set **Energy FWHM, eV**. The example uses 1.6 for near-edge GIXRD and 1.2 for XRR. Zero gives monochromatic lines. Both doublet components use the same width. Angular resolution is separate. If the CSV already includes instrumental broadening, enter only the additional contribution.
+4. Select a scan in the spectra window. The band shows its FWHM. The table gives line-center values. Check 1σ, bounds and correlations after refinement. Apply the result and export CSV. Sections `shift_layer` and `spectrum` record shifts, energies and widths. The spectrum CSV includes `lookup_energy_eV`.
+
+Positive ΔE moves an edge to higher energy. Studio evaluates the selected element’s f′ and f″ at E − ΔE in the structure factor and optical constants, including the reference wavelength. Photon wavelength follows E. The entire atomic response shifts rigidly. The substrate keeps its original table.
+
+Studio averages intensities over a Gaussian truncated at ±5σ with σ = FWHM / √(8 ln 2). FWHM can reach 100 eV. The entire band must fit within the model’s energy range. Integration splits at shifted table knots and allows up to 256 intervals per line. Spectral plots show the intrinsic shifted curves.
+
+Check energies against a reference and measure on both sides of the edge. [Energy resolution and stability](https://journals.iucr.org/s/issues/2001/03/00/sl2007/) affect the interpretation of ΔE. Local 1σ estimates exclude uncertainties in calibration, specified widths and atomic tables. A shift alone cannot identify an oxidation state.
 
 #### Mass fraction uncertainties
 

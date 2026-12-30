@@ -147,8 +147,12 @@ class StackEditor(QDialog):
     def edit_row(self):
         index = self.grid.currentRow()
         strain = self.strain.value() if self.repeats is not None else self.layers[index].strain_pct
-        self.layers[index] = Layer(self.depth.value(), self.critical.value(), self.mu.value(),
-                                   self.phase.currentData(), self.rough.value(), strain)
+        previous = self.layers[index]
+        self.layers[index] = replace(previous, thickness_nm=self.depth.value(), critical_deg=self.critical.value(),
+                                     mu_cm=self.mu.value(), phase=self.phase.currentData(),
+                                     roughness_nm=self.rough.value(), strain_pct=strain)
+        if previous.phase != self.phase.currentData():
+            self.layers[index] = replace(self.layers[index], edge_symbol="", edge_shift_ev=0.)
         self.refresh(index)
 
     def duplicate(self):

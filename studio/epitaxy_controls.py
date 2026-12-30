@@ -11,6 +11,7 @@ class EpitaxyControls(QWidget):
         super().__init__(dialog)
         self.dialog = dialog
         self.example = False
+        self.shift_example = False
         root = QVBoxLayout(self)
         top = QHBoxLayout()
         self.active = QCheckBox("Когерентный расчёт (001)")
@@ -32,6 +33,8 @@ class EpitaxyControls(QWidget):
         self.acceptance.setSingleStep(0.005)
         self.acceptance.setToolTip("Стандартное отклонение гауссова окна по Q∥ для интенсивности.")
         row.addStretch()
+        self.shift_demo = action(row, "Сдвиги краёв Ge", lambda: dialog.demo(shifts=True))
+        self.shift_demo.setToolTip("Два слоя SiGe, разные химические сдвиги и конечная ширина полосы пучка.")
         self.markers = QCheckBox("Порядки сателлитов")
         self.markers.setChecked(True)
         self.markers.toggled.connect(dialog.draw_profile)
