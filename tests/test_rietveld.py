@@ -574,6 +574,102 @@ C 0.1 0.2 0.3 0.5 0.01
         dialog.set_scan(dialog.scan, "replacement", dialog.wave.value())
         self.assertEqual(dialog.xrr_scans, ())
 
+    def test_anomalous_preview_import_cancel_apply_and_export(self):
+        from studio.edge_dialog import EdgeDialog
+        from studio.structure_fit_dialog import StructureFitDialog
+        dialog, root, wait = self.simulator_dialog("en")
+        dialog.epitaxy.edge_demo.click()
+        wait()
+        self.assertEqual(len(dialog.extra_gixrd_scans), 2)
+        self.assertEqual(len(dialog.xrr_scans), 2)
+        saved = root / "Ge-hkl.csv"
+        measured = root / "Ge-scan.csv"
+        header = "energy_eV,f_prime,f_double_prime\n"
+        measured.write_text(header + "11096,-9,.5\n11101,-10.606,.513\n11105,-11.616,3.896\n11109,-11,3.89\n")
+
+        def inspect(viewer):
+            self.assertEqual(viewer.symbol, "Ge")
+            self.assertEqual(viewer.layer.currentIndex(), 1)
+            self.assertEqual(viewer.grid.rowCount(), 6)
+            self.assertEqual(viewer.grid.item(4, 5).text(), "—")
+            self.assertEqual(viewer.center.value(), 11103.1)
+            viewer.grid.setCurrentCell(3, 0)
+            self.assertAlmostEqual(viewer.center.value(), 11105.)
+            viewer.mode.setCurrentIndex(1)
+            viewer.mode.setCurrentIndex(2)
+            viewer.focus.click()
+            self.assertAlmostEqual(viewer.center.value(), 11103.1)
+            with patch("studio.edge_dialog.QFileDialog.getOpenFileName", return_value=(str(measured), "")):
+                viewer.load.click()
+            self.assertEqual(viewer.grid.item(3, 7).text(), measured.name)
+            self.assertEqual(viewer.grid.item(0, 7).text(), "Henke")
+            self.assertIn("4 of 6", viewer.note.text())
+            viewer.reset.click()
+            self.assertFalse(viewer.dispersion.curves)
+            with patch("studio.edge_dialog.QFileDialog.getOpenFileName", return_value=(str(measured), "")):
+                viewer.load.click()
+            viewer.overview.click()
+            with patch("studio.edge_dialog.QFileDialog.getSaveFileName", return_value=(str(saved), "")):
+                viewer.export.click()
+            viewer.reject()
+            return viewer.result()
+
+        def apply_curve(viewer):
+            with patch("studio.edge_dialog.QFileDialog.getOpenFileName", return_value=(str(measured), "")):
+                viewer.load.click()
+            viewer.apply.click()
+            return viewer.result()
+
+        def apply_fit(editor):
+            editor.scan_picker.setCurrentIndex(1)
+            self.assertAlmostEqual(editor.input_energy.value(), 11101)
+            editor.input_energy.setValue(11101.23)
+            self.assertAlmostEqual(editor.input_energy.value(), 11101.23)
+            editor.input_energy.setValue(0)
+            self.assertIsNone(editor.scans[1].wavelength)
+            with patch.object(EdgeDialog, "exec", inspect):
+                editor.open_spectra()
+            self.assertEqual(editor.correction_curves, ())
+            with saved.open(encoding="utf-8-sig", newline="") as stream:
+                rows = list(csv.DictReader(stream, delimiter=";"))
+            point = next(row for row in rows if row["scan_lines"] == "GIXRD 3, XRR 2")
+            self.assertAlmostEqual(float(point["f_double_prime"]), 3.896)
+            with patch.object(EdgeDialog, "exec", apply_curve):
+                editor.open_spectra()
+            self.assertEqual(len(editor.correction_curves), 1)
+            editor.select(False)
+            editor.optical.click()
+            _, selected, start, *_ = editor.inputs[10]
+            selected.setChecked(True)
+            start.setValue(247)
+            editor.run_button.click()
+            until = monotonic() + 120
+            while editor.timer.isActive() and monotonic() < until:
+                QApplication.processEvents()
+                sleep(.01)
+            self.assertTrue(editor.apply.isEnabled(), editor.status.text())
+            editor.compare.click()
+            self.assertIn("Rwp (f₀)", editor.scan_metrics.text())
+            self.assertEqual(len(editor.curve.listDataItems()), 4)
+            editor.scan_picker.setCurrentIndex(4)
+            self.assertFalse(editor.compare.isEnabled())
+            editor.apply.click()
+            return editor.result()
+
+        with patch.object(StructureFitDialog, "exec", apply_fit):
+            dialog.refine_structure()
+        self.assertTrue(dialog.refinement.dispersion.anomalous)
+        self.assertAlmostEqual(dialog.refinement.geometry.layers[1].mu_cm, 300, delta=6)
+        self.assertEqual(dialog.correction_curves[0].name, measured.name)
+        dialog.calculate.click()
+        wait()
+        self.assertEqual(dialog.refinement.dispersion.curves, dialog.correction_curves)
+        dialog.set_scan(dialog.scan, "replacement", dialog.wave.value())
+        self.assertEqual(dialog.correction_curves, ())
+        dialog.energy.setValue(11103.2)
+        self.assertAlmostEqual(dialog.energy.value(), 11103.2)
+        self.assertAlmostEqual(dialog.wave.value(), 1.11665284, places=6)
+
     def test_multi_wavelength_example_configures_and_applies_joint_fit(self):
         from studio.structure_fit_dialog import StructureFitDialog
         dialog, root, wait = self.simulator_dialog("en")

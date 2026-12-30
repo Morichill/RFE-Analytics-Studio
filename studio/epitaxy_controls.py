@@ -21,6 +21,8 @@ class EpitaxyControls(QWidget):
         top.addStretch()
         self.demo = action(top, "Пример Si / SiGe", lambda: dialog.demo(epitaxy=True))
         self.energy_demo = action(top, "Пример разных λ", lambda: dialog.demo(energies=True))
+        self.edge_demo = action(top, "K-край Ge", lambda: dialog.demo(edge=True))
+        self.edge_demo.setToolTip("Три GIXRD и два XRR. Парные сканы по обе стороны K-края Ge.")
         root.addLayout(top)
         row = QHBoxLayout()
         row.addWidget(label("Отражение"))

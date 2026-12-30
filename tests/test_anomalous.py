@@ -11,11 +11,12 @@ from periodictable.xsf import xray_wavelength
 
 from studio.crystal import Crystal, strained_reflection, structure_amplitudes
 from studio.diffraction_io import CU_KA
+from studio.edge_scan import edge_spectrum, nearest_jump, series_lines
 from studio.epitaxy import (ScanInput, Superlattice, coherent_wave, epitaxy_rows, fit_epitaxy_series,
                             simulate_profile, simulated_edge_series)
 from studio.epitaxy_refinement import optical_variables, update_stack
 from studio.gixrd_optics import Layer, Stack, _index_offsets
-from studio.xray_dispersion import CorrectionCurve, Dispersion, atomic_correction
+from studio.xray_dispersion import CorrectionCurve, Dispersion, atomic_correction, line_energy
 from studio.xrr import XrrProfile
 
 
@@ -36,6 +37,43 @@ class AnomalousTests(unittest.TestCase):
             self.assertAlmostEqual(self.dispersion.corrections(line)["Ge"], value, places=8)
         with self.assertRaises(ValueError):
             atomic_correction("Ge", [10000, 31000])
+        endpoint = round(xray_wavelength(30), 9)
+        self.assertEqual(line_energy(endpoint), 30000.)
+        self.assertTrue(np.isfinite(self.dispersion.corrections(endpoint)["Si"]))
+        with self.assertRaises(ValueError):
+            line_energy(endpoint - 1e-6)
+
+    def test_spectral_preview_retains_edge_knots_and_exact_scan_lines(self):
+        scans = (ScanInput("Cu", self.primary, 2.5), *self.detectors)
+        lines = tuple(series_lines(scans, self.xrr, CU_KA.alpha1, CU_KA.alpha2))
+        self.assertEqual(len(lines), 6)
+        distance, element, center = nearest_jump(self.dispersion.symbols, lines)
+        self.assertEqual(element, "Ge")
+        self.assertAlmostEqual(center, 11103.1)
+        self.assertLess(distance, 2)
+        hkl = self.model.hkl
+        cell = strained_reflection(self.phases[1], hkl, 1.8)
+        scan = edge_spectrum(cell, self.dispersion, element, lines, 10000., 4000.)
+        for energy in (11103., 11103.2, 10000.):
+            self.assertLess(np.min(abs(scan.energy - energy)), 1e-8)
+        for line in lines:
+            i = np.searchsorted(scan.energy, line.energy)
+            self.assertEqual(scan.energy[i], line.energy)
+            self.assertAlmostEqual(scan.amplitude[i], cell.amplitude(self.dispersion.corrections(line.wavelength)))
+        np.testing.assert_allclose(scan.intensity, np.abs(scan.opposite)**2, rtol=1e-10)
+        rows = list(scan.rows(self.dispersion, element, 2, hkl, cell, lines))
+        self.assertIn("GIXRD 2, XRR 1", [row[-1] for row in rows])
+        self.assertEqual(rows[1][2], "Ge")
+        self.assertEqual(rows[1][6:10], (2, *hkl))
+        header_scan = replace(scans[0], use_file_doublet=True)
+        extra = tuple(series_lines((scans[0], header_scan), (), CU_KA.alpha1, None))
+        self.assertEqual([x.wavelength for x in extra], [CU_KA.alpha1, CU_KA.alpha1, CU_KA.alpha2])
+
+    def test_nearby_gixrd_energies_cannot_collapse_to_primary_wavelength(self):
+        a, b = self.detectors
+        with self.assertRaisesRegex(ValueError, "λ₁"):
+            fit_epitaxy_series((a, replace(b, incidence_deg=.33)), self.phases, self.stack, self.model,
+                               a.scan.wavelength, fwhm=.045, eta=.15)
 
     def test_friedel_pair_sign_occupancy_and_thermal_weights(self):
         # A non-centrosymmetric two-site P1 cell distinguishes +i f″ from -i f″.

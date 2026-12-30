@@ -35,6 +35,8 @@ class RietveldDialog(CalculationDialog):
         self.extra_gixrd_scans = ()
         self.xrr_scans = ()
         self.dispersion_formula = None
+        self.anomalous = True
+        self.correction_curves = ()
         self.phases = []
         self.textures = []
         root = QVBoxLayout(self)
@@ -66,11 +68,11 @@ class RietveldDialog(CalculationDialog):
         self.settings.addTab(self.epitaxy, "Сверхрешётка")
         layout.addWidget(self.settings)
         source = QHBoxLayout()
-        self.wave = field(source, "λ1, Å", 0.00001, 10, parent.wave.value(), 6)
+        self.wave = field(source, "λ1, Å", 0.00001, 10, parent.wave.value(), 9)
         self.doublet = QCheckBox("Дублет Kα1/Kα2")
         self.doublet.setToolTip("Отключите для монохроматического скана и после удаления Kα2.")
         source.addWidget(self.doublet)
-        self.wave2 = field(source, "λ2, Å", 0, 10, CU_KA.alpha2, 6)
+        self.wave2 = field(source, "λ2, Å", 0, 10, CU_KA.alpha2, 9)
         self.wave2.setSpecialValueText(tr("Задайте λ2"))
         self.ratio = field(source, "I2/I1", 0.0001, 1, CU_KA.ratio, 4)
         self.ratio.setToolTip("Отношение интегральных интенсивностей Kα2 и Kα1 источника.")
@@ -88,6 +90,13 @@ class RietveldDialog(CalculationDialog):
         self.width = field(params, "FWHM, °", 0.01, 3, 0.15, 4)
         self.zero = field(params, "Δ2θ, °", -1, 1, 0, 4)
         self.eta = field(params, "η", 0, 1, 0.5, 3)
+        self.energy = field(params, "E₁, эВ", 0, 30000, 0, 4)
+        self.energy.setSpecialValueText("—")
+        self.energy.setSingleStep(.1)
+        self.energy.setToolTip("Энергия λ₁ до 30 кэВ. Для дублета проверьте также λ₂.")
+        self.energy.valueChanged.connect(self.edit_energy)
+        self.wave.valueChanged.connect(self.show_energy)
+        self.show_energy()
         params.addStretch()
         profile_layout.addLayout(params)
         options = QHBoxLayout()
@@ -173,11 +182,29 @@ class RietveldDialog(CalculationDialog):
         else:
             self.invalidate()
 
+    def show_energy(self):
+        from periodictable.xsf import xray_energy
+        value = xray_energy(self.wave.value()) * 1000
+        with QSignalBlocker(self.energy):
+            self.energy.setValue(value if value <= 30000.0001 else 0)
+
+    def edit_energy(self, energy):
+        from periodictable.xsf import xray_wavelength
+        if energy > 0:
+            wave = xray_wavelength(energy / 1000)
+            if wave > 10:
+                self.status.setText("Табличная дисперсия доступна до 30 кэВ при λ не более 10 Å.")
+            else:
+                self.wave.setValue(wave)
+        self.show_energy()
+
     def set_scan(self, scan, name, wavelength):
         self.epitaxy.example = False
         self.extra_gixrd_scans = ()
         self.xrr_scans = ()
         self.dispersion_formula = None
+        self.anomalous = True
+        self.correction_curves = ()
         self.scan = scan
         self.caption.setText(name)
         self.film.reset(scan.incidence_deg)
@@ -234,14 +261,17 @@ class RietveldDialog(CalculationDialog):
             self.film.phase_removed(index)
             self.invalidate()
 
-    def demo(self, film=False, gixrd=False, stack=False, epitaxy=False, energies=False):
+    def demo(self, film=False, gixrd=False, stack=False, epitaxy=False, energies=False, edge=False):
         film = film or gixrd
+        energies = energies or edge
         epitaxy = epitaxy or energies
 
         def work():
             from .rietveld import simulated_gixrd, simulated_mixture, simulated_stack
             if epitaxy:
-                from .epitaxy import simulated_energy_series, simulated_superlattice
+                from .epitaxy import simulated_edge_series, simulated_energy_series, simulated_superlattice
+                if edge:
+                    return simulated_edge_series()
                 return simulated_energy_series() if energies else simulated_superlattice()
             if stack:
                 return simulated_stack()
@@ -264,6 +294,8 @@ class RietveldDialog(CalculationDialog):
                 name = "Волновой GIXRD · Si 62 % / 3C-SiC 38 % · прослойка 4 нм · Cu Kα"
             if epitaxy:
                 name = "Симулятор · Si / SiGe · 8 периодов по 9 нм · (113) · Cu Kα"
+            if edge:
+                name = "Симулятор · Si / SiGe (113) · Cu Kα и K-край Ge · 11 101 и 11 105 эВ"
             self.set_scan(scan, name, scan.wavelength)
             if film or stack or epitaxy:
                 self.set_doublet(scan.doublet)
@@ -272,7 +304,7 @@ class RietveldDialog(CalculationDialog):
                 self.show_layers.setChecked(True)
             if epitaxy:
                 if energies:
-                    self.extra_gixrd_scans = (data[4],)
+                    self.extra_gixrd_scans = data[4] if edge else (data[4],)
                     self.xrr_scans = data[5]
                     self.dispersion_formula = "Si"
                 self.epitaxy.example = True
@@ -400,6 +432,8 @@ class RietveldDialog(CalculationDialog):
             self.xrr_scans = tuple(editor.xrr)
             dispersion = editor.fit.dispersion
             self.dispersion_formula = dispersion.substrate_formula if dispersion is not None else None
+            self.anomalous = dispersion.anomalous if dispersion is not None else True
+            self.correction_curves = dispersion.curves if dispersion is not None else ()
             self.film.set_stack(editor.fit.geometry)
             self.present(editor.fit)
         editor.deleteLater()
@@ -415,7 +449,8 @@ class RietveldDialog(CalculationDialog):
 
             def work():
                 from .xray_dispersion import Dispersion
-                dispersion = (Dispersion.from_stack(params["geometry"], phases, self.dispersion_formula)
+                dispersion = (Dispersion.from_stack(params["geometry"], phases, self.dispersion_formula,
+                                                    anomalous=self.anomalous, curves=self.correction_curves)
                               if self.dispersion_formula is not None else None)
                 return fit_epitaxy(scan, phases, **params, dispersion=dispersion)
 
@@ -499,6 +534,9 @@ class RietveldDialog(CalculationDialog):
             self.metrics.setText(tr("Основной скан · {0}").format(self.metrics.text()))
             self.status.setText(tr("Совместное уточнение по {0} сканам · {1}").format(
                 len(result.scans), self.status.text()))
+        if result.dispersion is not None:
+            mode = "f₀ + f′ + i f″" if result.dispersion.anomalous else "f₀"
+            self.metrics.setText(f"{self.metrics.text()}   ·   {mode}")
 
     def present(self, result):
         self.refinement = result
