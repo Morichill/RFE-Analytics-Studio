@@ -5,15 +5,17 @@ from threading import Event
 import unittest
 
 import numpy as np
+from periodictable import Ge, Si
 
 from studio.crystal import read_cif
 from studio.diffraction_io import CU_KA, Scan
 from studio.epitaxy import (ScanInput, Superlattice, coherent_wave, epitaxy_rows, fit_epitaxy,
                             fit_epitaxy_series, satellite_positions, simulate_profile, simulated_superlattice,
-                            simulated_xrr)
+                            simulated_xrr, simulated_energy_series)
 from studio.gixrd_optics import Layer, Stack, _index_offsets, critical_from_density, electron_density, reflectivity
 from studio.epitaxy_refinement import LayerVariable, ParameterSpace, optical_variables, suggested_variables, update_stack
 from studio.xrr import XrrInput, XrrProfile, load_xrr
+from studio.xray_dispersion import Dispersion
 
 
 WAVE = CU_KA.alpha1
@@ -379,3 +381,50 @@ class StructureRefinementTests(unittest.TestCase):
         self.assertEqual(estimate.status, "upper_bound")
         self.assertIsNone(estimate.stderr)
         self.assertAlmostEqual(fit.geometry.layers[0].mu_cm, 120, places=3)
+
+    def test_tabulated_dispersion_preserves_reference_and_scales_both_terms(self):
+        optics = Dispersion.from_stack(self.truth, self.phases, "Si")
+        base = _index_offsets(self.truth, WAVE, WAVE, optics)
+        np.testing.assert_array_equal(base, _index_offsets(self.truth, WAVE, WAVE))
+        for wave in (1.16, 1.10):
+            reference = .65 * np.array(Si.xray.scattering_factors(wavelength=WAVE))
+            reference += .35 * np.array(Ge.xray.scattering_factors(wavelength=WAVE))
+            target = .65 * np.array(Si.xray.scattering_factors(wavelength=wave))
+            target += .35 * np.array(Ge.xray.scattering_factors(wavelength=wave))
+            index = _index_offsets(self.truth, wave, WAVE, optics)[1]
+            self.assertAlmostEqual(index.real / base[1].real, (wave / WAVE)**2 * target[0] / reference[0])
+            self.assertAlmostEqual(index.imag / base[1].imag, (wave / WAVE)**2 * target[1] / reference[1])
+        a = _index_offsets(self.truth, 1.16, WAVE, optics)[1].imag / 1.16
+        b = _index_offsets(self.truth, 1.10, WAVE, optics)[1].imag / 1.10
+        self.assertGreater(b / a, 4)
+        for bad in ("", "Si(", "Xx2"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                Dispersion.from_stack(self.truth, self.phases, bad)
+        with self.assertRaises(ValueError):
+            optics.ratios(.1, WAVE)
+
+    def test_multi_energy_refines_optics_on_disjoint_detector_windows(self):
+        primary, phases, stack, model, detector, xrr = simulated_energy_series()
+        dispersion = Dispersion.from_stack(stack, phases, "Si")
+        xrr = (xrr[0], replace(xrr[1], scan=replace(xrr[1].scan, wavelength=1.16), wavelength=1.10))
+        coarse = np.arange(len(detector.scan.angle)) % 2 == 0
+        smaller = replace(detector.scan, angle=detector.scan.angle[coarse], intensity=detector.scan.intensity[coarse])
+        detector = replace(detector, scan=smaller, limits=(34, 41))
+        variables = optical_variables(stack, WAVE)
+        initial = [v.value(stack, WAVE) * factor for v, factor in zip(variables, (.96, 1.27, 1.04, .8))]
+        start = update_stack(stack, variables, initial, WAVE)
+        fit = fit_epitaxy_series((ScanInput("Cu", primary, 2.5), detector), phases, start, model,
+                                 **self.kwargs, limits=(51, 60), xrr=xrr, variables=variables, dispersion=dispersion)
+        self.assertLess(fit.refinement.final_rwp, .017)
+        self.assertEqual(len(fit.scans[1].fit.waves), 1)
+        self.assertEqual(fit.scans[1].fit.waves[0].wavelength, 1.1)
+        self.assertTrue(np.all(fit.scans[1].fit.angle >= 34))
+        self.assertTrue(np.all(fit.scans[1].fit.angle <= 41))
+        self.assertEqual([x.wavelength for x in fit.xrr], [1.16, 1.1])
+        for e in fit.refinement.estimates:
+            self.assertGreater(e.stderr, 0)
+            self.assertAlmostEqual(e.value, e.variable.value(stack, WAVE), delta=4 * e.stderr)
+        rows = list(epitaxy_rows(fit, phases, True))
+        self.assertIn(("dispersion", "Henke", "reference_wavelength_A", WAVE, "substrate_formula", "Si"), rows)
+        constants = {r[1]: r[-1] for r in rows if len(r) == 6 and r[0] == 2 and r[1] in (1.10, 1.16)}
+        self.assertGreater(constants[1.10] / constants[1.16], 4)

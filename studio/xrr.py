@@ -22,6 +22,10 @@ class XrrInput:
     normalized: bool = False
     resolution_deg: float = 0.0  # FWHM in incidence angle
     footprint_deg: float = 0.0   # incidence angle where the beam first fits on the sample
+    wavelength: float | None = None  # optional override of file metadata
+
+    def effective_wavelength(self, reference):
+        return self.wavelength or self.scan.wavelength or reference
 
     def coordinates(self, wavelength):
         x = self.scan.angle
@@ -88,10 +92,15 @@ def load_xrr(path):
 
 
 class XrrProfile:
-    def __init__(self, data, primary, max_depth_nm=None):
+    def __init__(self, data, primary, max_depth_nm=None, dispersion=None):
         self.data = data
         self.primary = primary
-        self.wavelength = data.scan.wavelength or primary
+        self.wavelength = data.effective_wavelength(primary)
+        if not 0 < self.wavelength <= 10:
+            raise ValueError("Проверьте длину волны в ангстремах.")
+        self.dispersion = dispersion
+        if dispersion is not None:
+            dispersion.ratios(self.wavelength, primary)
         self.alpha = data.coordinates(self.wavelength)
         self.sigma = data.sigma()
         self.weight = 1 / self.sigma
@@ -123,7 +132,7 @@ class XrrProfile:
         if resolution is None and self.data.resolution_deg:
             resolution = self._grid(sum(layer.thickness_nm for layer in layers))
         angles = resolution[0] if resolution else self.alpha
-        offsets = _index_offsets(stack, self.wavelength, self.primary)
+        offsets = _index_offsets(stack, self.wavelength, self.primary, self.dispersion)
         k0 = 20 * np.pi / self.wavelength
         block = 200_000 // len(layers)
         signal = np.empty_like(angles)
