@@ -19,6 +19,7 @@ class ScanLine:
     energy_fwhm_ev: float = 0.
     offset_ev: float = 0.
     sigma_ev: float = 0.
+    time_min: float | None = None
 
     @property
     def energy(self):
@@ -29,8 +30,9 @@ def series_lines(scans, xrr, wavelength, wavelength2):
     """Use exactly the same primary, detector and doublet choices as the solver."""
     def line(label, wave, scan):
         cal = scan.calibration
-        return ScanLine(label, calibrated_wave(wave, cal), scan.name, scan.energy_fwhm_ev,
-                        cal.offset if cal else 0., cal.sigma if cal else 0.)
+        offset, sigma = cal.correction(line_energy(wave), scan.time_min) if cal else (0., 0.)
+        return ScanLine(label, calibrated_wave(wave, cal, minutes=scan.time_min), scan.name, scan.energy_fwhm_ev,
+                        offset, sigma, scan.time_min)
 
     for i, scan in enumerate(scans, 1):
         a, b = (wavelength, wavelength2) if i == 1 else scan.emission(wavelength)[:2]
@@ -104,7 +106,8 @@ class EdgeSpectrum:
         yield ("energy_eV", "wavelength_A", "element", "f_prime", "f_double_prime", "source",
                "layer", "h", "k", "l", "Re_F", "Im_F", "abs_F_squared", "phase_deg",
                "abs_F0_squared", "abs_F_minus_hkl_squared", "delta", "beta", "mu_cm-1",
-               "edge_shift_eV", "lookup_energy_eV", "line_FWHM_eV", "energy_offset_eV", "offset_1sigma_eV", "scan_lines")
+               "edge_shift_eV", "lookup_energy_eV", "line_FWHM_eV", "energy_offset_eV", "offset_1sigma_eV",
+               "time_min", "scan_lines")
         shift = dispersion.shift(symbol, layer - 1)
         markers = {}
         for line in lines:
@@ -117,6 +120,7 @@ class EdgeSpectrum:
                    ", ".join(str(x.energy_fwhm_ev) for x in markers.get(e, ())),
                    ", ".join(str(x.offset_ev) for x in markers.get(e, ())),
                    ", ".join(str(x.sigma_ev) for x in markers.get(e, ())),
+                   ", ".join("" if x.time_min is None else str(x.time_min) for x in markers.get(e, ())),
                    ", ".join(x.label for x in markers.get(e, ())))
 
 

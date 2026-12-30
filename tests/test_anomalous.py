@@ -12,7 +12,8 @@ from periodictable.xsf import xray_energy, xray_wavelength
 from studio.crystal import Crystal, strained_reflection, structure_amplitudes
 from studio.diffraction_io import CU_KA
 from studio.edge_scan import edge_spectrum, nearest_jump, series_lines
-from studio.energy_calibration import EnergyCalibration, calibrated_wave, locate_edge, read_reference
+from studio.energy_calibration import (EnergyCalibration, MultiPointCalibration, ReferencePoint, calibrated_wave,
+                                       locate_edge, read_points, read_reference)
 from studio.epitaxy import (ScanInput, Superlattice, coherent_wave, epitaxy_rows, fit_epitaxy_series,
                             simulate_profile, simulated_edge_series)
 from studio.epitaxy_refinement import LayerVariable, ParameterSpace, optical_variables, optimize_stack, update_stack
@@ -26,6 +27,53 @@ class AnomalousTests(unittest.TestCase):
     def setUpClass(cls):
         cls.primary, cls.phases, cls.stack, cls.model, cls.detectors, cls.xrr = simulated_edge_series()
         cls.dispersion = Dispersion.from_stack(cls.stack, cls.phases, "Si")
+
+    def test_multipoint_drift_nonlinearity_and_limits(self):
+        points = read_points(Path(__file__).resolve().parents[1] / "examples/diffraction/Ge-drift.csv")
+        cal = MultiPointCalibration("Ge", points)
+        self.assertAlmostEqual(cal.rate, .012)
+        self.assertAlmostEqual(cal.curvature, .008)
+        self.assertLess(np.max(np.abs(cal.residuals)), 1e-7)
+        for energy in (11098., 11101., 11105.):
+            for minutes in (0., 7., 40.):
+                offset, sigma = cal.correction(energy, minutes)
+                de = energy - 11103
+                self.assertAlmostEqual(offset, .6 + .015*de + .008*de**2 + .012*(minutes-20))
+                self.assertGreater(sigma, 0)
+                with_step = cal.correction(energy, minutes, (3, .001))[0]
+                self.assertAlmostEqual(with_step - offset, .001*(minutes-20)/20)
+        for e, t in [(11105., None), (11104., -1), (11103., 41), (11085., 0), (11108., 0)]:
+            with self.assertRaises(ValueError):
+                cal.correction(e, t)
+        with self.assertRaises(ValueError):
+            MultiPointCalibration("invalid", points[:3])
+        with self.assertRaises(ValueError):
+            MultiPointCalibration("invalid", tuple(replace(p, minutes=p.measured_ev) for p in points))
+        with self.assertRaises(ValueError):
+            MultiPointCalibration("invalid", tuple(replace(p, reference_ev=22206-p.reference_ev) for p in points))
+        with self.assertRaises(ValueError):
+            replace(points[0], measured_sigma_ev=0.)
+
+    def test_multipoint_reference_covariance_and_doublet(self):
+        energies = (8000., 8100.)
+        pair = tuple(ReferencePoint(e, e + .1 + .01*(e - 8050), .02, .05, 0.) for e in energies)
+        cal = MultiPointCalibration("linear", pair*4, quadratic=False, drift=False)
+        self.assertAlmostEqual(cal.correction(8000)[1]**2, .05**2 + (1.01*.02)**2 / 4)
+        self.assertAlmostEqual(cal.correction(8050)[1]**2, cal.correction(8000)[1]**2 / 2)
+        primary = ScanInput("Cu", self.primary, 2.5, calibration=cal)
+        lines = list(series_lines((primary,), (), CU_KA.alpha1, CU_KA.alpha2))
+        for line, wave in zip(lines, (CU_KA.alpha1, CU_KA.alpha2), strict=True):
+            raw = line_energy(wave)
+            self.assertAlmostEqual(line.energy, raw + .1 + .01*(raw-8050))
+        self.assertNotEqual(lines[0].offset_ev, lines[1].offset_ev)
+        with TemporaryDirectory() as work:
+            path = Path(work) / "standards.csv"
+            path.write_text("measured_eV;reference_eV;measured_1sigma_eV;reference_1sigma_eV;time_min\n"
+                            "8000;7999,6;0,02;0,05;0\n8100;8100,6;0,02;0,05;0\n")
+            self.assertEqual(read_points(path), pair)
+            path.write_text("energy_keV,mu\n8,1\n")
+            with self.assertRaises(ValueError):
+                read_points(path)
 
     def test_energy_reference_csv_and_windowed_inflection(self):
         x = np.linspace(11090., 11120., 301)

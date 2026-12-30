@@ -7,7 +7,7 @@ from scipy.optimize import nnls
 from scipy.signal import fftconvolve
 
 from .diffraction_io import MAX_BYTES, Scan, _text, load_scan
-from .energy_calibration import EnergyCalibration, calibrated_wave
+from .energy_calibration import EnergyScale, calibrated_wave
 from .gixrd_optics import _fields, _index_offsets
 from .xray_dispersion import energy_nodes
 
@@ -26,7 +26,8 @@ class XrrInput:
     footprint_deg: float = 0.0   # incidence angle where the beam first fits on the sample
     wavelength: float | None = None  # optional override of file metadata
     energy_fwhm_ev: float = 0.
-    calibration: EnergyCalibration | None = None
+    calibration: EnergyScale | None = None
+    time_min: float | None = None
 
     def effective_wavelength(self, reference):
         return self.wavelength or self.scan.wavelength or reference
@@ -83,6 +84,7 @@ class XrrComparison:
     sigma: np.ndarray
     initial_curve: np.ndarray
     initial_rwp: float
+    raw_wavelength: float | None = None
 
 
 def load_xrr(path):
@@ -100,7 +102,8 @@ class XrrProfile:
         self.data = data
         self.primary = primary
         nominal = data.effective_wavelength(nominal_primary if nominal_primary is not None else primary)
-        self.wavelength = calibrated_wave(nominal, data.calibration, perturbation)
+        self.raw_wavelength = nominal
+        self.wavelength = calibrated_wave(nominal, data.calibration, perturbation, minutes=data.time_min)
         if not 0 < self.wavelength <= 10:
             raise ValueError("Проверьте длину волны в ангстремах.")
         self.dispersion = dispersion

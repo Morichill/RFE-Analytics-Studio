@@ -1,6 +1,6 @@
 """An external energy reference shared by selected scans of a single series."""
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import hypot, isfinite
 from pathlib import Path
 
@@ -34,12 +34,173 @@ class EnergyCalibration:
     def sigma(self):
         return hypot(self.measured_sigma_ev, self.reference_sigma_ev)
 
+    @property
+    def covariance(self):
+        return np.array([[self.sigma**2]])
 
-def calibrated_wave(wave, calibration, perturbation=0.):
+    def correction(self, energy, minutes=None, perturbation=0.):
+        return self.offset + perturbation, self.sigma
+
+
+@dataclass(frozen=True)
+class ReferencePoint:
+    measured_ev: float
+    reference_ev: float
+    measured_sigma_ev: float
+    reference_sigma_ev: float
+    minutes: float
+
+    def __post_init__(self):
+        if not all(MIN_EV <= x <= MAX_EV for x in (self.measured_ev, self.reference_ev)):
+            raise ValueError("Проверьте энергии калибровочных точек.")
+        if not (0 < self.measured_sigma_ev <= MAX_EV and 0 <= self.reference_sigma_ev <= MAX_EV):
+            raise ValueError("Для каждой точки нужна положительная 1σ измерения и неотрицательная 1σ эталона.")
+        if not 0 <= self.minutes <= 1e7:
+            raise ValueError("Задайте время калибровочной точки в минутах от начала серии.")
+
+
+@dataclass(frozen=True)
+class MultiPointCalibration:
+    """Fit E_true − E_raw in a centered basis, with a common error per certified line."""
+    name: str
+    points: tuple[ReferencePoint, ...]
+    quadratic: bool = True
+    drift: bool = True
+    source: str = ""
+    center: float = field(init=False)
+    span: float = field(init=False)
+    epoch: float = field(init=False)
+    duration: float = field(init=False)
+    coefficients: np.ndarray = field(init=False, compare=False, repr=False)
+    covariance: np.ndarray = field(init=False, compare=False, repr=False)
+    residuals: np.ndarray = field(init=False, compare=False, repr=False)
+    chi2: float = field(init=False, compare=False)
+
+    @property
+    def terms(self):
+        return ("offset", "x") + (("x2",) if self.quadratic else ()) + (("t",) if self.drift else ())
+
+    @property
+    def rate(self):
+        return float(self.coefficients[-1] / self.duration) if self.drift else 0.
+
+    @property
+    def curvature(self):
+        return float(self.coefficients[2] / self.span**2) if self.quadratic else 0.
+
+    def __post_init__(self):
+        object.__setattr__(self, "points", tuple(self.points))
+        if not self.name.strip():
+            raise ValueError("Укажите название набора эталонов.")
+        if not len(self.terms) <= len(self.points) <= 256:
+            raise ValueError("Нужно не меньше точек, чем коэффициентов шкалы, и не больше 256.")
+        raw, ref, measured_u, ref_u, minutes = np.array([point_values(p) for p in self.points], dtype=float).T
+        if len(np.unique(ref)) < 2 + self.quadratic or np.ptp(raw) == 0:
+            raise ValueError("Для линейной шкалы нужны две разные эталонные энергии, для квадратичной — три.")
+        if self.drift and np.ptp(minutes) == 0:
+            raise ValueError("Для оценки дрейфа нужны эталоны в разные моменты времени.")
+        center = float((raw.max() + raw.min()) / 2)
+        span = float(np.ptp(raw) / 2)
+        epoch = float((minutes.max() + minutes.min()) / 2)
+        duration = float(np.ptp(minutes) / 2)
+        x = (raw - center) / span
+        cols = [np.ones_like(x), x]
+        if self.quadratic:
+            cols.append(x*x)
+        if self.drift:
+            cols.append((minutes - epoch) / duration)
+        design = np.column_stack(cols)
+        # Repeated observations of one certified energy share the reference
+        # error. Independent peak-location errors are in raw-energy units.
+        shared = np.equal.outer(ref, ref) * np.outer(ref_u, ref_u)
+        slope = np.ones_like(raw)
+        for _ in range(30):
+            try:
+                root = np.linalg.cholesky(shared + np.diag((measured_u * slope)**2))
+                weighted = np.linalg.solve(root, design)
+                target = np.linalg.solve(root, ref - raw)
+                u, s, vt = np.linalg.svd(weighted, full_matrices=False)
+            except np.linalg.LinAlgError as exc:
+                raise ValueError("Проверьте погрешности и набор калибровочных точек.") from exc
+            if s[-1] <= s[0] * 1e-8:
+                raise ValueError("Коэффициенты не разделяются. Повторите одну линию в разное время или упростите модель.")
+            inverse = vt.T / s
+            coeff = inverse @ (u.T @ target)
+            gradient = coeff[1] + (2 * x * coeff[2] if self.quadratic else 0.)
+            new_slope = 1 + gradient / span
+            if not np.all(np.isfinite(new_slope) & (new_slope > 0)):
+                raise ValueError("Калибровка нарушает порядок энергий. Проверьте точки или выключите квадратичный член.")
+            if np.allclose(slope, new_slope, rtol=1e-10, atol=1e-12):
+                break
+            slope = new_slope
+        else:
+            raise ValueError("Калибровка не сошлась. Проверьте точки и их погрешности.")
+        residuals = ref - raw - design @ coeff
+        chi2 = float(np.linalg.norm(target - weighted @ coeff)**2)
+        cov = inverse @ inverse.T
+        for array in (coeff, residuals, cov):
+            array.setflags(write=False)
+        for key, value in (("center", center), ("span", span), ("epoch", epoch), ("duration", duration),
+                           ("coefficients", coeff), ("covariance", cov), ("residuals", residuals), ("chi2", chi2)):
+            object.__setattr__(self, key, value)
+
+    def correction(self, energy, minutes=None, perturbation=0.):
+        if not abs(energy - self.center) <= self.span + .00005:
+            raise ValueError("Энергия скана вне диапазона эталонов. Добавьте точки или исключите скан.")
+        x = (energy - self.center) / self.span
+        basis = [1., x]
+        if self.quadratic:
+            basis.append(x*x)
+        if self.drift:
+            if minutes is None or not abs(minutes - self.epoch) <= self.duration + 1e-9:
+                raise ValueError("Задайте время скана внутри интервала измерений эталонов.")
+            basis.append((minutes - self.epoch) / self.duration)
+        b = np.asarray(basis)
+        offset = float(b @ self.coefficients)
+        if isinstance(perturbation, tuple):
+            index, step = perturbation
+            offset += b[index] * step
+        else:
+            offset += perturbation
+        return offset, float(np.sqrt(max(0., b @ self.covariance @ b)))
+
+
+EnergyScale = EnergyCalibration | MultiPointCalibration
+POINT_COLUMNS = ("measured_eV", "reference_eV", "measured_1sigma_eV", "reference_1sigma_eV", "time_min")
+
+
+def point_values(p):
+    return p.measured_ev, p.reference_ev, p.measured_sigma_ev, p.reference_sigma_ev, p.minutes
+
+
+def read_points(path):
+    path = Path(path)
+    if path.stat().st_size > 1024**2:
+        raise ValueError("Таблица эталонов превышает 1 МиБ.")
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        header = stream.readline()
+        sep = ";" if ";" in header else ","
+        if tuple(c.strip().lower() for c in header.split(sep)) != tuple(c.lower() for c in POINT_COLUMNS):
+            raise ValueError("Проверьте заголовок таблицы эталонов. Используйте образец CSV.")
+        points = []
+        try:
+            for row in csv.reader(stream, delimiter=sep, strict=True):
+                if len(row) != 5 or len(points) >= 256:
+                    raise ValueError
+                points.append(ReferencePoint(*(float(v.replace(",", ".")) for v in row)))
+        except (ValueError, csv.Error) as exc:
+            raise ValueError("Проверьте пять числовых столбцов, погрешности и число точек в CSV.") from exc
+    if not points:
+        raise ValueError("В таблице эталонов нет точек.")
+    return tuple(points)
+
+
+def calibrated_wave(wave, calibration, perturbation=0., *, minutes=None):
     """The photon energy changes, unlike a chemical shift of the atomic table."""
     if calibration is None or wave is None:
         return wave
-    energy = line_energy(wave) + calibration.offset + perturbation
+    raw = line_energy(wave)
+    energy = raw + calibration.correction(raw, minutes, perturbation)[0]
     if not MIN_EV <= energy <= MAX_EV:
         raise ValueError("После калибровки энергия выходит за пределы модели. Проверьте эталон и выбранные сканы.")
     return float(xray_wavelength(energy / 1000))

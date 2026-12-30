@@ -39,6 +39,7 @@ class Estimate:
     statistical: float | None = None
     calibration: float | None = None
     sensitivity: float | None = None
+    sensitivities: tuple[float, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -162,7 +163,7 @@ class ParameterSpace:
         return update_stack(self.stack, self.variables, self.decode(unit), self.wavelength)
 
 
-def _estimates(space, fit, linear_count, calibration_derivative=None, calibration_sigma=0.):
+def _estimates(space, fit, linear_count, calibration_derivative=None, calibration_covariance=None):
     """Local covariance with scale and two background terms per scan."""
     values = space.decode(fit.x)
     edge = (fit.active_mask != 0) | (fit.x <= 1e-5) | (fit.x >= 1 - 1e-5)
@@ -182,11 +183,13 @@ def _estimates(space, fit, linear_count, calibration_derivative=None, calibratio
             statistical = np.linalg.norm(local, axis=1)
             total = local
             if calibration_derivative is not None:
-                # All selected scans see the SAME offset. Keep its signed response
-                # as one column so a layer contrast cancels the shared component.
+                # Project the common coefficient covariance into parameter space.
+                # The signed columns must be retained for layer contrasts.
                 sensitivity = -factors @ (u.T @ calibration_derivative())
-                common = sensitivity * calibration_sigma
-                systematic = np.abs(common)
+                root = (np.sqrt(calibration_covariance) if len(calibration_covariance) == 1
+                        else np.linalg.cholesky(calibration_covariance))
+                common = sensitivity @ root
+                systematic = np.linalg.norm(common, axis=1)
                 total = np.column_stack((local, common))
                 shifts = [i for i, v in enumerate(space.variables) if v.field == "edge_shift_ev"]
                 for i, j in combinations(shifts, 2):
@@ -194,7 +197,7 @@ def _estimates(space, fit, linear_count, calibration_derivative=None, calibratio
                             space.stack.layers[space.variables[j].layer].edge_symbol):
                         continue
                     noise = float(np.linalg.norm(local[j] - local[i]))
-                    scale = abs(float(common[j] - common[i]))
+                    scale = float(np.linalg.norm(common[j] - common[i]))
                     differences.append(ShiftDifference(space.variables[i].layer, space.variables[j].layer,
                                                        float(values[j] - values[i]), noise, scale,
                                                        float(np.hypot(noise, scale))))
@@ -225,7 +228,8 @@ def _estimates(space, fit, linear_count, calibration_derivative=None, calibratio
         estimates.append(Estimate(variable, float(space.start[i]), float(values[i]), stderr, status, corr, partner,
                                   float(statistical[i]) if statistical is not None else None,
                                   float(systematic[i]) if systematic is not None else None,
-                                  float(sensitivity[i]) if sensitivity is not None else None))
+                                  float(sensitivity[i, 0]) if sensitivity is not None else None,
+                                  tuple(map(float, sensitivity[i])) if sensitivity is not None else ()))
     return tuple(estimates), tuple(differences)
 
 
@@ -281,14 +285,20 @@ def optimize_stack(space, evaluate, weight, progress, cancel, linear_count=3, ca
         # and background. The increment is in eV, independent of reference σ.
         step = .001
         stack = space.geometry(fit.x)
-        below = evaluate(stack, -step)
-        above = evaluate(stack, step)
-        calls += 2
-        return (below.difference - above.difference) * weight / (2 * step)
+        columns = []
+        count = len(calibration.covariance)
+        for i in range(count):
+            below = evaluate(stack, -step if count == 1 else (i, -step))
+            above = evaluate(stack, step if count == 1 else (i, step))
+            calls += 2
+            columns.append((below.difference - above.difference) * weight / (2 * step))
+            if progress is not None:
+                progress(calls, best_rwp)
+        return np.column_stack(columns)
 
     estimates, differences = _estimates(space, fit, linear_count,
                                         calibration_derivative if calibration else None,
-                                        calibration.sigma if calibration else 0.)
+                                        calibration.covariance if calibration else None)
     report = StructureReport(estimates, initial.rwp, final.rwp, initial.calculated, calls, differences)
     return final, initial, report
 
