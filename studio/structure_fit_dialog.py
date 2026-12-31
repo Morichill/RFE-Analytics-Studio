@@ -227,7 +227,7 @@ class StructureFitDialog(CalculationDialog):
                 chooser.currentIndexChanged.connect(self.invalidate)
                 self.grid.setCellWidget(i, 1, chooser)
                 self.edge_elements[v.layer] = chooser
-            start = estimate.initial if estimate is not None else v.value(self.geometry, self.primary)
+            start = estimate.value if estimate is not None else v.value(self.geometry, self.primary)
             if v.field in OPTICAL_FIELDS:
                 tip = tr("Эффективная электронная плотность, эквивалентная αкр при λ₁."
                          if v.field == "density_e_a3" else "Линейный коэффициент поглощения при λ₁.")
@@ -261,6 +261,8 @@ class StructureFitDialog(CalculationDialog):
         self.stop.hide()
         self.uncertainty = action(footer, "Вклады в 1σ…", self.show_uncertainty)
         self.uncertainty.hide()
+        self.diagnostics = action(footer, "Связи параметров…", self.show_diagnostics)
+        self.diagnostics.hide()
         footer.addStretch()
         self.run_button = action(footer, "Уточнить", self.run, "primary")
         self.apply = action(footer, "Применить результат", self.accept)
@@ -328,6 +330,12 @@ class StructureFitDialog(CalculationDialog):
                 self.refresh_scans(self.scan_picker.currentIndex())
                 self.invalidate()
         editor.deleteLater()
+
+    def show_diagnostics(self):
+        from .fit_diagnostics import FitDiagnosticsDialog
+        dialog = FitDiagnosticsDialog(self, self.fit.refinement)
+        dialog.exec()
+        dialog.deleteLater()
 
     def show_uncertainty(self):
         from .energy_calibration_dialog import UncertaintyDialog
@@ -525,6 +533,7 @@ class StructureFitDialog(CalculationDialog):
 
     def invalidate(self):
         self.uncertainty.hide()
+        self.diagnostics.hide()
         self.grid.horizontalHeaderItem(6).setText("1σ")
         self.reference_label.setText(f"λ₁ = {self.primary:.8g} Å")
         count_cal = sum(e.calibration is not None for e in (*self.scans, *self.xrr))
@@ -791,6 +800,7 @@ class StructureFitDialog(CalculationDialog):
         report = fit.refinement
         calibrated = any(e.calibration is not None for e in report.estimates)
         self.uncertainty.setVisible(calibrated)
+        self.diagnostics.setVisible(len(report.estimates) > 1 or report.clock is not None)
         self.grid.horizontalHeaderItem(6).setText(tr("1σ общая") if calibrated else "1σ")
         rows = [i for i, (_, selected, *_) in enumerate(self.inputs) if selected.isChecked()]
         layers = (item for item in report.estimates if item.variable.field != "clock_offset_s")

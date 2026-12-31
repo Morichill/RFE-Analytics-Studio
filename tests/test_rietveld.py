@@ -575,17 +575,33 @@ C 0.1 0.2 0.3 0.5 0.01
         self.assertEqual(dialog.xrr_scans, ())
 
     def test_joint_clock_offset_and_correlated_timestamps_on_simulator(self):
-        from studio.energy_calibration_dialog import CalibrationDialog, UncertaintyDialog
+        from studio.energy_calibration_dialog import CalibrationDialog, CorrelationDialog, UncertaintyDialog
+        from studio.fit_diagnostics import FitDiagnosticsDialog
         from studio.structure_fit_dialog import StructureFitDialog
         dialog, root, wait = self.simulator_dialog("en")
-        dialog.epitaxy.clock_demo.click()
+        dialog.epitaxy.decay_demo.click()
         wait()
         original = dialog.extra_gixrd_scans[0].timeline
+        self.assertGreater(np.diff(original.times).max(), 1.)
+
+        def explore(window):
+            self.assertEqual(window.tau.value(), 60.)
+            self.assertGreater(window.pairs.rowCount(), 4)
+            # Adjacent GIXRD and reverse-XRR scans are a minute apart.
+            self.assertAlmostEqual(float(window.pairs.item(1, 5).text()), .8/np.e, places=4)
+            window.scope.setCurrentIndex(1)
+            self.assertEqual(float(window.pairs.item(1, 5).text()), 0.)
+            window.tau.setValue(20.)
+            window.reject()
+            return window.result()
 
         def calibrate(window):
             controls = window.points
             self.assertTrue(controls.refine_clock.isChecked())
-            self.assertEqual(controls.rho.value(), .6)
+            self.assertEqual(controls.rho.value(), .8)
+            with patch.object(CorrelationDialog, "exec", explore):
+                controls.preview.click()
+            self.assertEqual(controls.tau.value(), 60.)
             self.assertEqual(controls.scope.currentText(), "Across the series")
             controls.scope.setCurrentIndex(1)
             self.assertTrue(window.calibration.clock.per_scan)
@@ -625,6 +641,15 @@ C 0.1 0.2 0.3 0.5 0.01
             self.assertGreater(report.clock.timing, 0.)
             self.assertLess(report.clock.stderr, 5.)
             self.assertLess(report.final_rwp, .001)
+            self.assertGreater(report.clock_information.fraction, 0)
+            self.assertLessEqual(report.clock_information.fraction, 1)
+            np.testing.assert_allclose(report.correlations.diagonal(), np.ones(3))
+            diagnostics = FitDiagnosticsDialog(editor, report)
+            self.assertEqual(diagnostics.grid.rowCount(), 3)
+            diagnostics.grid.setCurrentCell(0, 2)
+            self.assertIn("Clock offset", diagnostics.detail.text())
+            self.assertIn("Δt", diagnostics.score.text())
+            diagnostics.reject()
             for item, actual in zip(report.estimates[:2], (-1.35, 1.75), strict=True):
                 self.assertAlmostEqual(item.value, actual, delta=.01)
             for item in (*report.estimates, *report.differences):
@@ -642,7 +667,8 @@ C 0.1 0.2 0.3 0.5 0.01
         self.assertEqual(original, dialog.extra_gixrd_scans[0].timeline)
         for s in (*dialog.extra_gixrd_scans, *dialog.xrr_scans):
             self.assertEqual(s.calibration.clock.offset_s, report.clock.value)
-            self.assertEqual(s.calibration.clock.rho, .6)
+            self.assertEqual(s.calibration.clock.rho, .8)
+            self.assertEqual(s.calibration.clock.correlation_time_s, 60.)
         saved = root / "clock.csv"
         with patch("studio.rietveld_dialog.QFileDialog.getSaveFileName", return_value=(str(saved), "")):
             dialog.export.click()
@@ -651,7 +677,11 @@ C 0.1 0.2 0.3 0.5 0.01
         clock = next(row for row in rows if row[:1] == ["clock_offset_s"])
         self.assertEqual(float(clock[1]), report.clock.value)
         self.assertEqual(clock[clock.index("correlation_scope")+1], "series")
-        self.assertEqual(float(clock[clock.index("timestamp_correlation")+1]), .6)
+        self.assertEqual(float(clock[clock.index("timestamp_correlation")+1]), .8)
+        self.assertEqual(float(clock[clock.index("correlation_time_s")+1]), 60.)
+        self.assertEqual(clock[clock.index("correlation_model")+1], "exponential")
+        self.assertTrue(any("signed_correlation" in row for row in rows))
+        self.assertTrue(any("clock_information_fraction" in row for row in rows))
         headers = [i for i, row in enumerate(rows) if "corrected_time_min" in row and "observed" in row]
         self.assertEqual(len(headers), 4)
         for i in headers:
@@ -660,6 +690,9 @@ C 0.1 0.2 0.3 0.5 0.01
                                    report.clock.value)
         reopen = StructureFitDialog(dialog, dialog.profile_params())
         self.assertEqual(reopen.series_clock().offset_s, report.clock.value)
+        for variable, selected, initial, *_ in reopen.inputs:
+            if variable.field == "edge_shift_ev":
+                self.assertAlmostEqual(initial.value(), report.estimates[variable.layer].value, places=5)
         reopen.reject()
 
         # Redrawing just one calibrated scan must not re-estimate the shared offset.

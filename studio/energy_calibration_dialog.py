@@ -2,10 +2,12 @@
 from math import ceil, log10, sqrt
 from pathlib import Path
 
+import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import QSignalBlocker, Qt, Signal
 from PySide6.QtWidgets import QAbstractItemView, QHBoxLayout, QHeaderView, QTableWidgetItem, QVBoxLayout, QWidget
 
+from .clock_preview import CorrelationDialog, correlation_fields
 from .diffraction_dialog import action, field, fill, table
 from .energy_calibration import (ClockSettings, EnergyCalibration, EnergyTrace, MultiPointCalibration, ReferencePoint, Timeline, calibrated_wave,
                                  locate_edge, point_values, read_points, read_reference)
@@ -51,6 +53,9 @@ class PointEditor(QWidget):
         self.refine_clock.setChecked(settings.refine)
         row.addWidget(self.refine_clock)
         self.offset = field(row, "Δt, с", -6e8, 6e8, settings.offset_s, 4)
+        # A fitted offset has more precision than the editor displays. Merely
+        # opening and accepting a calibration must not perturb a previous fit.
+        self.initial_offset = self.offset.value(), settings.offset_s
         self.offset.setToolTip("К меткам выбранных сканов прибавляется Δt. Времена эталонов остаются исходными.")
         self.lower = field(row, "Мин., с", -6e8, 6e8, settings.lower_s, 4)
         self.upper = field(row, "Макс., с", -6e8, 6e8, settings.upper_s, 4)
@@ -61,24 +66,18 @@ class PointEditor(QWidget):
             self.refine_clock.toggled.connect(box.setEnabled)
         panel.addLayout(row)
         row = QHBoxLayout()
-        self.rho = field(row, "Корреляция меток ρ", 0., 1., settings.rho, 4)
-        self.rho.setSingleStep(.05)
-        self.scope = QComboBox()
-        self.scope.addItems(["Общая для серии", "Внутри каждого скана"])
-        self.scope.setAccessibleName("Область корреляции меток")
-        self.scope.setCurrentIndex(int(settings.per_scan))
-        self.scope.setEnabled(settings.rho > 0)
-        self.rho.valueChanged.connect(lambda value: self.scope.setEnabled(value > 0))
-        row.addWidget(self.scope)
-        row.addWidget(label("ρ = 0 для независимых меток. Задайте 1σ в интервале скана.", "secondary"))
-        row.addStretch()
+        self.rho, self.tau, self.scope = correlation_fields(row, settings)
+        self.preview = button("График ρ…")
+        self.preview.setAutoDefault(False)
+        self.preview.setToolTip("Проверьте корреляцию между точками выбранных сканов и настройте время убывания.")
+        row.addWidget(self.preview)
         panel.addLayout(row)
         layout.addWidget(self.clock_panel)
         self.clock_panel.setVisible(self.drift.isChecked())
         self.drift.toggled.connect(self.clock_panel.setVisible)
         self.refine_clock.toggled.connect(lambda: self.changed.emit())
         self.scope.currentIndexChanged.connect(lambda: self.changed.emit())
-        for box in (self.offset, self.lower, self.upper, self.rho):
+        for box in (self.offset, self.lower, self.upper, self.rho, self.tau):
             box.valueChanged.connect(lambda: self.changed.emit())
         self.grid = table(("Измерено, эВ", "По эталону, эВ", "1σ измерения, эВ", "1σ эталона, эВ",
                            "Время, мин", "Остаток, эВ"))
@@ -104,6 +103,17 @@ class PointEditor(QWidget):
 
     def edited(self):
         self.source = ""
+        self.changed.emit()
+
+    def correlation(self):
+        return ClockSettings(rho=self.rho.value(), per_scan=self.scope.currentIndex() == 1,
+                             correlation_time_s=self.tau.value())
+
+    def set_correlation(self, clock):
+        with QSignalBlocker(self):
+            self.rho.setValue(clock.rho)
+            self.scope.setCurrentIndex(int(clock.per_scan))
+            self.tau.setValue(clock.correlation_time_s)
         self.changed.emit()
 
     def insert(self, values):
@@ -165,8 +175,11 @@ class PointEditor(QWidget):
             values.append(ReferencePoint(*row))
         clock = ClockSettings()
         if self.drift.isChecked():
-            clock = ClockSettings(self.offset.value(), self.refine_clock.isChecked(), self.lower.value(),
-                                  self.upper.value(), self.rho.value(), self.scope.currentIndex() == 1)
+            displayed, original = self.initial_offset
+            offset = original if self.offset.value() == displayed else self.offset.value()
+            clock = ClockSettings(offset, self.refine_clock.isChecked(), self.lower.value(),
+                                  self.upper.value(), self.rho.value(), self.scope.currentIndex() == 1,
+                                  self.tau.value())
         cal = MultiPointCalibration(self.name.text().strip(), tuple(values), self.quadratic.isChecked(),
                                     self.drift.isChecked(), self.source,
                                     quadratic_drift=self.drift.isChecked() and self.time_squared.isChecked(), clock=clock)
@@ -360,9 +373,17 @@ class CalibrationDialog(QDialog):
     def __init__(self, parent):
         super().__init__(parent)
         self.setWindowTitle("Калибровка энергии по эталону")
-        self.resize(1080, 820)
+        self.resize(1080, min(820, self.screen().availableGeometry().height() - 52))
         entries = [*parent.scans, *parent.xrr]
         self.sizes = [len(e.scan.angle) for e in entries]
+        self.windows = [slice(None)] * len(entries)
+        for i, entry in enumerate(parent.scans):
+            limits = getattr(entry, "limits", None) if i else parent.params.get("limits")
+            if limits is not None:
+                # The full file defines the acquisition clock. Restrict its points
+                # to the same inclusive angular window used by the joint fit.
+                x = entry.scan.angle
+                self.windows[i] = slice(np.searchsorted(x, limits[0]), np.searchsorted(x, limits[1], side="right"))
         self.clocks = [e.timeline for e in entries]
         self.clock_buttons = []
         previous = next((e.calibration for e in entries if e.calibration), None)
@@ -385,6 +406,7 @@ class CalibrationDialog(QDialog):
         one = QWidget()
         layout = QVBoxLayout(one)
         self.points = PointEditor(multi, self.name)
+        self.points.preview.clicked.connect(self.preview_correlation)
         self.tabs.addTab(one, "Одна точка")
         self.tabs.addTab(self.points, "Несколько точек")
         self.tabs.setCurrentIndex(1 if multi else 0)
@@ -507,6 +529,16 @@ class CalibrationDialog(QDialog):
         value = self.times[index].value()
         return value if value >= 0 else None
 
+    def preview_correlation(self):
+        try:
+            window = CorrelationDialog(self)
+        except ValueError as exc:
+            self.status.setText(str(exc))
+            return
+        if window.exec():
+            self.points.set_correlation(window.clock)
+        window.deleteLater()
+
     def edit_clock(self, index):
         window = ScanClockDialog(self, index)
         if window.exec():
@@ -601,7 +633,7 @@ class CalibrationDialog(QDialog):
             count = sum(box.isChecked() for box in self.selected)
             if not count:
                 raise ValueError("Отметьте сканы, снятые на одной энергетической шкале.")
-            problems = []
+            problems, gates = [], []
             for i, box in enumerate(self.selected):
                 if box.isChecked():
                     self.clock_buttons[i].setEnabled(drifting)
@@ -609,7 +641,9 @@ class CalibrationDialog(QDialog):
                     try:
                         corrected = [calibrated_wave(wave, cal, minutes=t) for wave in self.waves[i]]
                         if drifting and self.clocks[i] is not None:
-                            self.clocks[i].acquisition(self.sizes[i]).check_range(cal)
+                            gate = self.clocks[i].acquisition(self.sizes[i])
+                            gate.check_range(cal)
+                            gates.append(gate[self.windows[i]])
                         elif drifting:
                             cal.clock.validate_times(cal, t)
                         sigma = cal.correction(line_energy(self.waves[i][0]), t)[1]
@@ -622,7 +656,7 @@ class CalibrationDialog(QDialog):
             if problems:
                 raise ValueError(problems[0])
             if multi:
-                cal.clock.check_uncertainties(t for t, box in zip(self.clocks, self.selected) if box.isChecked())
+                cal.clock.check_uncertainties(gates)
                 self.summary.setText(tr("Точек {0} · сканов {1} из {2}").format(len(cal.points), count, len(self.selected)))
                 self.status.setText("Время эталонов и сканов отсчитывается от одного начала серии.")
                 if drifting:
@@ -686,8 +720,13 @@ class UncertaintyDialog(QDialog):
             note.setText(tr("Вклад времени учитывает независимые ошибки меток точек. Обе линии дублета получают одну и ту же метку."))
             if multi and calibration.clock.rho:
                 scope = tr("Внутри каждого скана" if calibration.clock.per_scan else "Общая для серии")
-                note.setText(tr("Корреляция меток ρ = {0} · {1}. Вклад времени учитывает совместное изменение сигналов.").format(
-                    f"{calibration.clock.rho:g}", scope))
+                tau = calibration.clock.correlation_time_s
+                if tau:
+                    note.setText(tr("Корреляция меток ρ = {0} · τ = {1} с · {2}. Вклад времени учитывает убывание корреляции.").format(
+                        f"{calibration.clock.rho:g}", f"{tau:g}", scope))
+                else:
+                    note.setText(tr("Корреляция меток ρ = {0} · {1}. Вклад времени учитывает совместное изменение сигналов.").format(
+                        f"{calibration.clock.rho:g}", scope))
         note.setWordWrap(True)
         root.addWidget(note)
         footer = QHBoxLayout()
