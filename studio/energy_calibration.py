@@ -158,7 +158,7 @@ class MultiPointCalibration:
         offset, sigma = self.corrections(energy, minutes, perturbation)
         return float(offset), float(sigma)
 
-    def corrections(self, energy, minutes, perturbation=0.):
+    def corrections(self, energy, minutes, perturbation=0., *, time_variance=0.):
         """One raw reading, evaluated at one instant or a vector of acquisition times."""
         if not abs(energy - self.center) <= self.span + .00005:
             raise ValueError("Энергия скана вне диапазона эталонов. Добавьте точки или исключите скан.")
@@ -171,7 +171,8 @@ class MultiPointCalibration:
                 raise ValueError("Задайте время скана внутри интервала измерений эталонов.")
             basis.append((minutes - self.epoch) / self.duration)
             if self.quadratic_drift:
-                basis.append(basis[-1]**2)
+                # Average the basis first. All instants share the same fitted coefficients.
+                basis.append(basis[-1]**2 + time_variance / self.duration**2)
         b = np.stack(np.broadcast_arrays(*basis), axis=-1)
         offset = b @ self.coefficients
         if isinstance(perturbation, tuple):
@@ -191,6 +192,8 @@ POINT_COLUMNS = ("measured_eV", "reference_eV", "measured_1sigma_eV", "reference
 class Timeline:
     """Minutes in file order. Two endpoints imply equal time steps over the full scan."""
     times: tuple[float, ...]
+    exposure_s: float | tuple[float, ...] = 0.
+    time_sigma_s: float | tuple[float, ...] = 0.
 
     def __post_init__(self):
         object.__setattr__(self, "times", tuple(self.times))
@@ -198,6 +201,11 @@ class Timeline:
         if (len(t) < 2 or t.ndim != 1 or not np.all((0 <= t) & (t <= 1e7))
                 or not (np.all(np.diff(t) > 0) or np.all(np.diff(t) < 0))):
             raise ValueError("Метки времени должны строго возрастать или убывать и быть неотрицательными.")
+        for field in ("exposure_s", "time_sigma_s"):
+            values = np.asarray(getattr(self, field), dtype=float)
+            if (values.ndim and values.shape != t.shape) or not np.all((0 <= values) & (values <= 6e8)):
+                raise ValueError("Задайте неотрицательные экспозиции и 1σ времени для всех точек в секундах.")
+            object.__setattr__(self, field, tuple(values) if values.ndim else float(values))
 
     @property
     def midpoint(self):
@@ -210,25 +218,70 @@ class Timeline:
             raise ValueError("Число меток времени должно совпадать с числом точек полного скана.")
         return np.asarray(self.times, dtype=float)
 
+    def acquisition(self, size):
+        t = self.sample(size)
+        def seconds(value):
+            if isinstance(value, tuple) and len(value) != size:
+                raise ValueError("Число меток времени должно совпадать с числом точек полного скана.")
+            return np.broadcast_to(np.asarray(value, dtype=float), t.shape)
+        return Acquisition(t, seconds(self.exposure_s), seconds(self.time_sigma_s))
+
     @classmethod
     def from_csv(cls, path, size):
         path = Path(path)
         if path.stat().st_size > 16 * 1024**2:
             raise ValueError("Файл меток времени превышает 16 МиБ.")
         with path.open(encoding="utf-8-sig") as stream:
-            if stream.readline().strip().lower() != "time_min":
-                raise ValueError("Нужен один столбец time_min в порядке точек скана.")
+            header = stream.readline().strip().lower()
+            sep = "," if "," in header else ";"
+            columns = [s.strip() for s in header.split(sep)]
+            if columns not in (["time_min"], ["time_min", "exposure_s"], ["time_min", "time_1sigma_s"],
+                               ["time_min", "exposure_s", "time_1sigma_s"]):
+                raise ValueError("Используйте заголовок time_min,exposure_s,time_1sigma_s или один столбец time_min.")
             try:
-                times = []
-                for row in stream:
-                    if len(times) == size:
+                values = {name: [] for name in columns}
+                for row in csv.reader(stream, delimiter=sep, strict=True):
+                    if len(values["time_min"]) == size or len(row) != len(columns):
                         raise ValueError
-                    times.append(float(row.strip().replace(",", ".")))
-                if len(times) != size:
+                    for name, value in zip(columns, row):
+                        values[name].append(float(value.replace(",", ".")))
+                if len(values["time_min"]) != size:
                     raise ValueError
-            except ValueError as exc:
+            except (ValueError, csv.Error) as exc:
                 raise ValueError("Для каждой точки полного скана укажите одну метку времени в минутах.") from exc
-        return cls(tuple(times))
+        return cls(tuple(values["time_min"]), values.get("exposure_s", 0.), values.get("time_1sigma_s", 0.))
+
+
+_EXPOSURE_X, _EXPOSURE_W = np.polynomial.legendre.leggauss(5)
+_CLOCK_X, _CLOCK_W = np.polynomial.hermite_e.hermegauss(5)
+_CLOCK_W /= _CLOCK_W.sum()
+
+
+@dataclass(frozen=True)
+class Acquisition:
+    minutes: np.ndarray
+    exposure_s: np.ndarray
+    time_sigma_s: np.ndarray
+
+    def __getitem__(self, selection):
+        return Acquisition(self.minutes[selection], self.exposure_s[selection], self.time_sigma_s[selection])
+
+    @property
+    def active(self):
+        return self.exposure_s.any() or self.time_sigma_s.any()
+
+    def check_range(self, scale):
+        half = (self.exposure_s / 2 + 3 * self.time_sigma_s) / 60
+        if np.any(abs(self.minutes - scale.epoch) + half > scale.duration + 1e-9):
+            raise ValueError("Интервал экспозиции с запасом ±3σ времени выходит за диапазон эталонов.")
+
+    def offsets(self):
+        # Axis order: possible clock errors, times in the shutter interval, detector points.
+        clock = (_CLOCK_X[:, None, None] * (self.time_sigma_s / 60) if self.time_sigma_s.any()
+                 else np.zeros((1, 1, 1)))
+        shutter = (_EXPOSURE_X[None, :, None] * (self.exposure_s / 120) if self.exposure_s.any()
+                   else np.zeros((1, 1, 1)))
+        return clock + shutter
 
 
 @dataclass(frozen=True)
@@ -236,12 +289,66 @@ class EnergyTrace:
     minutes: np.ndarray
     energy: np.ndarray
     sigma: np.ndarray
+    acquisition: Acquisition | None = None
+    samples: np.ndarray | None = None
+    clock_sigma: np.ndarray | None = None
+    scale_sigma: np.ndarray | None = None
+
+    @property
+    def resolved(self):
+        return self.samples is not None
+
+    def photon_weights(self, fwhm, dispersion):
+        """Integrate exposure weights, retaining each clock realisation until after intensity summation."""
+        from .xray_dispersion import scan_nodes
+        if not self.resolved:
+            for wave, weight in scan_nodes(self.energy, fwhm, dispersion):
+                yield wave, weight, None
+            return
+        shape = self.samples.shape
+        for wave, weight in scan_nodes(self.samples.ravel(), fwhm, dispersion):
+            if np.isscalar(weight):
+                yield wave, weight, None
+                continue
+            w = weight.reshape(shape)
+            integrated = (np.einsum("ijk,j->ik", w, _EXPOSURE_W / 2) if shape[1] > 1 else w[:, 0])
+            if shape[0] == 1:
+                yield wave, integrated[0], None
+            else:
+                mean = _CLOCK_W @ integrated
+                yield wave, mean, np.sqrt(_CLOCK_W[:, None]) * (integrated - mean)
 
     @classmethod
     def for_line(cls, wave, calibration, minutes, perturbation=0.):
         if wave is None or minutes is None or not getattr(calibration, "drift", False):
             return None
         raw = line_energy(wave)
+        acquisition = minutes if isinstance(minutes, Acquisition) else None
+        if acquisition is not None:
+            minutes = acquisition.minutes
+        if acquisition is not None and acquisition.active:
+            acquisition.check_range(calibration)
+            u = acquisition.time_sigma_s / 60
+            variance = (acquisition.exposure_s / 60)**2 / 12 + u**2
+            delta, scale_sigma = calibration.corrections(raw, minutes, perturbation, time_variance=variance)
+            slope = calibration.rate + 2 * calibration.time_curvature * (minutes - calibration.epoch)
+            curvature = calibration.time_curvature
+            if isinstance(perturbation, tuple):
+                index, step = perturbation
+                if calibration.terms[index] == "t":
+                    slope = slope + step / calibration.duration
+                elif calibration.terms[index] == "t2":
+                    q = step / calibration.duration**2
+                    curvature += q
+                    slope = slope + 2 * q * (minutes - calibration.epoch)
+            # The quadratic variance term survives at a stationary point of the clock curve.
+            clock_sigma = np.hypot(slope * u, np.sqrt(2.) * curvature * u**2)
+            mean = raw + delta
+            dt = acquisition.offsets()
+            samples = mean + slope * dt + curvature * (dt**2 - variance)
+            if not np.all((MIN_EV <= samples) & (samples <= MAX_EV)):
+                raise ValueError("После калибровки энергия выходит за пределы модели. Проверьте эталон и выбранные сканы.")
+            return cls(minutes, mean, np.hypot(scale_sigma, clock_sigma), acquisition, samples, clock_sigma, scale_sigma)
         delta, sigma = calibration.corrections(raw, minutes, perturbation)
         energy = raw + delta
         if not np.all((MIN_EV <= energy) & (energy <= MAX_EV)):

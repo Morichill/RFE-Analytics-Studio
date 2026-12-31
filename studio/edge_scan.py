@@ -34,7 +34,7 @@ def series_lines(scans, xrr, wavelength, wavelength2):
         offset, sigma = cal.correction(line_energy(wave), scan.time_min) if cal else (0., 0.)
         band = None
         if scan.timeline and getattr(cal, "drift", False):
-            trace = EnergyTrace.for_line(wave, cal, scan.timeline.sample(len(scan.scan.angle)))
+            trace = EnergyTrace.for_line(wave, cal, scan.timeline.acquisition(len(scan.scan.angle)))
             band = (float(trace.energy.min()), float(trace.energy.max()))
         return ScanLine(label, calibrated_wave(wave, cal, minutes=scan.time_min), scan.name, scan.energy_fwhm_ev,
                         offset, sigma, scan.time_min, band)

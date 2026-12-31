@@ -33,6 +33,87 @@ class AnomalousTests(unittest.TestCase):
         path = Path(__file__).resolve().parents[1] / "examples/diffraction/Ge-time-drift.csv"
         return MultiPointCalibration("Ge", read_points(path), quadratic_drift=True)
 
+    def test_exposure_csv_and_full_interval_validation(self):
+        cal = self.time_scale()
+        wave = xray_wavelength(11.103)
+        with TemporaryDirectory() as work:
+            path = Path(work) / "clock.csv"
+            path.write_text("time_min;exposure_s;time_1sigma_s\n19;2;0,2\n14;4,5;0\n9;1;0,1\n")
+            clock = Timeline.from_csv(path, 3)
+            gate = clock.acquisition(3)
+            np.testing.assert_array_equal(gate.exposure_s, [2, 4.5, 1])
+            np.testing.assert_array_equal(gate[1:].time_sigma_s, [0, .1])
+            for bad in ("1,-1,0", "1,3,nan", "1,3", "1,inf,0"):
+                path.write_text(f"time_min,exposure_s,time_1sigma_s\n{bad}\n2,1,1\n3,2,3\n")
+                with self.assertRaises(ValueError):
+                    Timeline.from_csv(path, 3)
+        for clock in (Timeline((.1, 5), 13), Timeline((6, 39.9), 1, 2)):
+            with self.assertRaises(ValueError):
+                EnergyTrace.for_line(wave, cal, clock.acquisition(8))
+        instants = Timeline((1, 39)).acquisition(11)
+        old = EnergyTrace.for_line(wave, cal, instants.minutes)
+        new = EnergyTrace.for_line(wave, cal, instants)
+        np.testing.assert_array_equal(new.energy, old.energy)
+        np.testing.assert_array_equal(new.sigma, old.sigma)
+        self.assertFalse(new.resolved)
+
+    def test_exposure_exact_moments_and_stationary_clock(self):
+        cal = self.time_scale()
+        wave = xray_wavelength(11.103)
+        gate = Timeline((8., 14., 24.), (0., 120., 60.), (3., 12., 6.)).acquisition(3)
+        trace = EnergyTrace.for_line(wave, cal, gate)
+        z = gate.minutes - 20
+        u = gate.time_sigma_s / 60
+        v = (gate.exposure_s / 60)**2 / 12 + u**2
+        expected = 11103.6 + .012*z + .001*(z**2 + v)
+        np.testing.assert_allclose(trace.energy, expected, rtol=0, atol=1e-8)
+        np.testing.assert_allclose(trace.clock_sigma, np.hypot((.012+.002*z)*u, np.sqrt(2)*.001*u**2), rtol=1e-7)
+        self.assertGreater(trace.clock_sigma[1], 0)
+        np.testing.assert_allclose(trace.sigma, np.hypot(trace.scale_sigma, trace.clock_sigma))
+        perturb = EnergyTrace.for_line(wave, cal, gate, (4, .001))
+        np.testing.assert_allclose(perturb.energy-trace.energy, .001*(z**2+v)/400, atol=3e-12)
+        # Reconstruct first and second moments of the law of the uncertain exposure mean.
+        energies = np.zeros(3)
+        clock = np.zeros((5, 3))
+        for photon, weight, delta in trace.photon_weights(0, self.dispersion):
+            energies += line_energy(photon)*weight
+            clock += line_energy(photon)*delta
+        np.testing.assert_allclose(energies, expected, rtol=0, atol=1e-8)
+        np.testing.assert_allclose(np.linalg.norm(clock, axis=0), trace.clock_sigma, atol=1e-10)
+
+    def test_exposure_profiles_average_intensity_before_projection(self):
+        cal = self.time_scale()
+        wave = xray_wavelength(11.1026)
+        clock = Timeline((28., 37.), 100.)
+        gate = clock.acquisition(43)
+        trace = EnergyTrace.for_line(wave, cal, gate)
+        angles = np.linspace(37.4, 38.6, len(gate.minutes))
+        model = replace(self.model, repeats=2)
+        stack = replace(self.stack, incidence_deg=.24)
+        xrr = self.xrr[0]
+        scan = replace(xrr.scan, angle=np.linspace(.18, 2.8, len(angles)),
+                       intensity=np.arange(len(angles), dtype=float), wavelength=wave)
+        data = replace(xrr, scan=scan, resolution_deg=.02)
+        def detector(photon, curve=None):
+            return simulate_profile(angles, stack, self.phases, model, photon, primary=CU_KA.alpha1,
+                                    fwhm=.08, eta=.12, energy_fwhm_ev=.9, dispersion=self.dispersion,
+                                    traces=(curve,))[0].coherent
+        def reflection(entry):
+            return XrrProfile(entry, CU_KA.alpha1, dispersion=self.dispersion).reflectivity(stack, model.repeats)
+        actual = reflection(replace(data, calibration=cal, timeline=clock))
+        gi = detector(calibrated_wave(wave, cal, minutes=clock.midpoint), trace)
+        i = 27
+        # Independently integrate stationary profiles over the open shutter.
+        times = gate.minutes[i] + np.linspace(-.5, .5, 31) * 100 / 60
+        photons = [calibrated_wave(wave, cal, minutes=t) for t in times]
+        weights = np.ones(len(times))
+        weights[[0, -1]] = .5
+        direct = np.average([reflection(replace(data, wavelength=w))[i] for w in photons], weights=weights)
+        self.assertAlmostEqual(actual[i]/direct, 1., delta=2e-5)
+        direct = np.average([detector(w)[i] for w in photons], weights=weights)
+        self.assertAlmostEqual(gi[i]/direct, 1., delta=2e-5)
+        self.assertGreater(abs(gi[i]-detector(photons[15])[i]), abs(gi[i])*1e-6)
+
     def test_quadratic_time_drift_and_timestamps(self):
         cal = self.time_scale()
         self.assertAlmostEqual(cal.rate, .012)
@@ -111,6 +192,24 @@ class AnomalousTests(unittest.TestCase):
         np.testing.assert_allclose(trace.minutes, np.linspace(30., 39., len(angle))[100:-110])
         self.assertIsNone(fit.waves[0].trace)
         np.testing.assert_allclose(trace.sigma[0], data.calibration.correction(11101., trace.minutes[0])[1])
+
+    def test_exposure_window_preserves_per_point_parameters(self):
+        source = self.detectors[0]
+        angle = source.scan.angle
+        gate = Timeline(tuple(np.linspace(38., 30., len(angle))), np.linspace(1., 3., len(angle)),
+                        np.linspace(.1, .6, len(angle)))
+        window = slice(100, -110)
+        data = replace(source, calibration=self.time_scale(), timeline=gate, limits=(angle[100], angle[-111]))
+        fit = fit_epitaxy_series((ScanInput("Cu", self.primary, 2.5), data), self.phases, self.stack,
+                                 self.model, CU_KA.alpha1, fwhm=.045, eta=.15, wavelength2=CU_KA.alpha2,
+                                 dispersion=self.dispersion)
+        fitted = fit.scans[1].fit
+        cropped = fitted.waves[0].trace.acquisition
+        np.testing.assert_array_equal(cropped.minutes, gate.times[window])
+        np.testing.assert_array_equal(cropped.exposure_s, gate.exposure_s[window])
+        np.testing.assert_array_equal(cropped.time_sigma_s, gate.time_sigma_s[window])
+        self.assertGreater(fitted.timing_sigma.max(), 0.)
+        self.assertIsNone(fit.scans[0].fit.timing_sigma)
 
     def test_multipoint_drift_nonlinearity_and_limits(self):
         points = read_points(Path(__file__).resolve().parents[1] / "examples/diffraction/Ge-drift.csv")
@@ -230,6 +329,36 @@ class AnomalousTests(unittest.TestCase):
         self.assertAlmostEqual(contrast.value, 2.)
         self.assertAlmostEqual(contrast.calibration, 0.)
         self.assertAlmostEqual(contrast.stderr, np.sqrt(2) * report.estimates[0].statistical)
+
+    def test_timing_contribution_matches_independent_weighted_means(self):
+        from types import SimpleNamespace
+        stack = replace(self.stack, layers=tuple(replace(s, edge_symbol="Si") for s in self.stack.layers))
+        variables = [LayerVariable(i, "edge_shift_ev", -5., 5.) for i in range(2)]
+        space = ParameterSpace(stack, variables, self.model.repeats)
+        cal = EnergyCalibration("foil", 11102, 11103, .3, .4)
+        observed = np.repeat([-.5, 1.5], 4) + np.tile([-.03, -.03, .03, .03], 2)
+        weight = np.ones(8)
+        timing = np.tile([0., 0., np.sqrt(3), np.sqrt(3)], 2)
+
+        def reweight(result):
+            weight[:] = 1 / np.hypot(1., timing)
+            return timing * weight
+
+        def evaluate(s, delta=0.):
+            calc = np.repeat([layer.edge_shift_ev - delta for layer in s.layers], 4)
+            return SimpleNamespace(calculated=calc, difference=observed-calc, rwp=np.linalg.norm(weight*(observed-calc)),
+                                   has_signal=True)
+
+        _, _, report = optimize_stack(space, evaluate, weight, None, None, 0, cal, reweight)
+        # Per-layer normalized weights are 0.4, 0.4, 0.1, 0.1. Only the last two have clock noise.
+        for item, mean in zip(report.estimates, (-.518, 1.482), strict=True):
+            self.assertAlmostEqual(item.value, mean)
+            self.assertAlmostEqual(item.timing, np.sqrt(.06))
+            self.assertAlmostEqual(item.stderr**2, item.statistical**2 + .25 + .06)
+        contrast, = report.differences
+        self.assertAlmostEqual(contrast.calibration, 0.)
+        self.assertAlmostEqual(contrast.timing, np.sqrt(.12))
+        self.assertAlmostEqual(contrast.stderr**2, contrast.statistical**2 + .12)
 
     def test_ge_k_edge_matches_published_forward_factors(self):
         # https://henke.lbl.gov/optical_constants/sf/ge.nff, in eV.

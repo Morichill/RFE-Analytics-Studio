@@ -9,7 +9,7 @@ from scipy.signal import fftconvolve
 from .diffraction_io import MAX_BYTES, Scan, _text, load_scan
 from .energy_calibration import EnergyScale, EnergyTrace, Timeline, calibrated_wave
 from .gixrd_optics import _fields, _index_offsets
-from .xray_dispersion import energy_nodes, scan_nodes
+from .xray_dispersion import energy_nodes
 
 
 AXES = ("two_theta", "theta", "qz")
@@ -76,6 +76,8 @@ class XrrFit:
     background: float
     rwp: float
     trace: EnergyTrace | None = None
+    timing_sigma: np.ndarray | None = None
+    effective_sigma: np.ndarray | None = None
 
     @property
     def difference(self):
@@ -117,7 +119,7 @@ class XrrProfile:
             dispersion.ratios(self.wavelength, primary)
         # Qz files encode angles using the originally assigned energy.
         self.alpha = data.coordinates(nominal)
-        minutes = data.timeline.sample(len(self.alpha)) if data.timeline is not None else None
+        minutes = data.timeline.acquisition(len(self.alpha)) if data.timeline is not None else None
         self.trace = EnergyTrace.for_line(nominal, data.calibration, minutes, perturbation)
         self.sigma = data.sigma()
         self.weight = 1 / self.sigma
@@ -142,6 +144,9 @@ class XrrProfile:
         return angles, kernel, fftconvolve(np.ones_like(angles), kernel, mode="same")
 
     def reflectivity(self, stack, repeats, *, dispersion=None, cancel=None):
+        return self._response(stack, repeats, dispersion, cancel)[0]
+
+    def _response(self, stack, repeats, dispersion, cancel):
         if not stack.interference:
             raise ValueError("Для XRR включите многократные отражения в настройках слоёв.")
         layers = stack.repeated(repeats)
@@ -166,10 +171,11 @@ class XrrProfile:
             return values
 
         # Qz files specify the nominal angle. All photons see that same angle.
-        nodes = (scan_nodes(self.trace.energy, self.data.energy_fwhm_ev, optics) if self.trace is not None
-                 else energy_nodes(self.wavelength, self.data.energy_fwhm_ev, optics))
+        nodes = (self.trace.photon_weights(self.data.energy_fwhm_ev, optics) if self.trace is not None
+                 else ((w, p, None) for w, p in energy_nodes(self.wavelength, self.data.energy_fwhm_ev, optics)))
         signal = np.zeros_like(self.alpha if self.trace is not None else angles, dtype=float)
-        for wave, weight in nodes:
+        response = None
+        for wave, weight, clock in nodes:
             if cancel is not None and cancel.is_set():
                 raise ValueError("Уточнение остановлено. Исходная структура сохранена.")
             offsets = _index_offsets(stack, wave, self.primary, optics)
@@ -179,11 +185,17 @@ class XrrProfile:
                 part = slice(start, start + block)
                 fields = _fields(stack, angles[part], offsets, k0, repeats)
                 raw[part] = abs(fields.reflection)**2
-            signal += weight * (instrument(raw) if self.trace is not None else raw)
-        return np.maximum(0, signal) if self.trace is not None else instrument(signal)
+            part = instrument(raw) if self.trace is not None else raw
+            signal += weight * part
+            if clock is not None:
+                if response is None:
+                    response = np.zeros_like(clock)
+                response += clock * part
+        signal = np.maximum(0, signal) if self.trace is not None else instrument(signal)
+        return signal, np.linalg.norm(response, axis=0) if response is not None else None
 
     def fit(self, stack, repeats, *, dispersion=None, cancel=None):
-        reflectivity = self.reflectivity(stack, repeats, dispersion=dispersion, cancel=cancel)
+        reflectivity, timing = self._response(stack, repeats, dispersion, cancel)
         y = self.data.scan.intensity
         peak = reflectivity.max()
         if not np.isfinite(peak) or peak <= 1e-20:
@@ -192,4 +204,6 @@ class XrrProfile:
         scale, background = nnls(design * self.weight[:, None], y * self.weight)[0]
         calc = design @ [scale, background]
         rwp = np.linalg.norm((calc - y) * self.weight) / np.linalg.norm(y * self.weight)
-        return XrrFit(self.alpha, y, calc, reflectivity, float(scale / peak), float(background), float(rwp), self.trace)
+        return XrrFit(self.alpha, y, calc, reflectivity, float(scale / peak), float(background), float(rwp), self.trace,
+                      timing * (scale / peak) if timing is not None else None,
+                      1 / self.weight if timing is not None else None)

@@ -21,7 +21,7 @@ from .file_io import csv_text
 from .gixrd_optics import Layer, Stack, _fields, _index_offsets, _mean_exp, electron_density
 from .localization import tr
 from .xrr import XrrComparison, XrrFit, XrrInput, XrrProfile
-from .xray_dispersion import Dispersion, energy_nodes, line_energy, scan_nodes
+from .xray_dispersion import Dispersion, energy_nodes, line_energy
 
 
 class _NoReflection(ValueError):
@@ -54,6 +54,7 @@ class EpitaxialWave:
     coherent: np.ndarray
     independent: np.ndarray
     trace: EnergyTrace | None = None
+    clock_response: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -83,6 +84,8 @@ class EpitaxialFit:
     calibration: EnergyScale | None = None
     time_min: float | None = None
     raw_waves: tuple[float, ...] = ()
+    timing_sigma: np.ndarray | None = None
+    effective_sigma: np.ndarray | None = None
 
     @property
     def difference(self):
@@ -314,12 +317,18 @@ def simulate_profile(x, stack, phases, model, wavelength, *, fwhm, eta, zero=0, 
         if trace is not None:
             coherent, independent, order = np.zeros((3, len(x)))
             reflectivity = 0.
-            for sample, weight in scan_nodes(trace.energy, energy_fwhm_ev, dispersion):
+            response = None
+            for sample, weight, clock in trace.photon_weights(energy_fwhm_ev, dispersion):
                 if cancel is not None and cancel.is_set():
                     raise ValueError("Уточнение остановлено. Исходная структура сохранена.")
                 raw = coherent_wave(stack, phases, model, grid, sample, primary or wavelength, dispersion,
                                     reflections=reflections)
-                coherent += weight * broaden(raw.coherent, share)
+                signal = broaden(raw.coherent, share)
+                coherent += weight * signal
+                if clock is not None:
+                    if response is None:
+                        response = np.zeros_like(clock)
+                    response += clock * signal
                 independent += weight * broaden(raw.independent, share)
                 order += weight * project(raw.order)
                 reflectivity += float(np.mean(weight)) * raw.reflectivity
@@ -329,7 +338,7 @@ def simulate_profile(x, stack, phases, model, wavelength, *, fwhm, eta, zero=0, 
             beta = np.deg2rad(angles) - alpha
             waves.append(EpitaxialWave(wave, reflectivity, q * (np.cos(alpha) - np.cos(beta)),
                                        q * (np.sin(alpha) + np.sin(beta)), order,
-                                       np.maximum(0, coherent), np.maximum(0, independent), trace))
+                                       np.maximum(0, coherent), np.maximum(0, independent), trace, response))
             continue
         # Keep the reciprocal axes and satellite positions at the nominal line.
         center = coherent_wave(stack, phases, model, grid, wave, primary or wavelength, dispersion,
@@ -416,7 +425,7 @@ def fit_epitaxy_series(scans, phases, geometry, model, wavelength, *, fwhm, eta,
             stack = replace(envelope, incidence_deg=entry.incidence_deg)
             x, y = entry.scan.angle, entry.scan.intensity
             # Apply the fit window only after reconstructing the acquisition clock.
-            minutes = entry.timeline.sample(len(x)) if entry.timeline is not None else None
+            minutes = entry.timeline.acquisition(len(x)) if entry.timeline is not None else None
             if minutes is not None:
                 for line in (raw, raw2):
                     EnergyTrace.for_line(line, entry.calibration, minutes)
@@ -492,19 +501,40 @@ def fit_epitaxy_series(scans, phases, geometry, model, wavelength, *, fwhm, eta,
             check_cancelled()
             try:
                 if perturbation:
+                    fixed_weight = profile.weight
                     profile = XrrProfile(profile.data, primary, max_depth, optics, nominal_primary=nominal_primary,
                                          perturbation=perturbation)
+                    profile.weight = fixed_weight
                 fits.append(profile.fit(stack, model.repeats, dispersion=optics, cancel=cancel))
             except ValueError as exc:
                 raise ValueError(f"{profile.data.name} · XRR · {tr(str(exc))}") from exc
         combined = np.linalg.norm(np.concatenate([fit.difference for fit in fits]) * weights) / norm
         return _SeriesEvaluation(tuple(fits), float(combined))
 
+    def timing_weights(result):
+        # Freeze the predicted clock variance from the preliminary solution.
+        # This prevents the optimizer from improving the objective by inflating σ.
+        nonlocal norm
+        if not any(f.timing_sigma is not None for f in result.fits):
+            return None
+        sigma = np.concatenate([f.timing_sigma if f.timing_sigma is not None else np.zeros_like(f.observed)
+                                for f in result.fits])
+        weights[:] = 1 / np.hypot(1 / weights, sigma)
+        norm = np.linalg.norm(observations * weights)
+        start = 0
+        for w in [item[3] for item in prepared] + [p.weight for p in xrr_profiles]:
+            w[:] = weights[start:start+len(w)]
+            start += len(w)
+        return sigma * weights
+
     if space:
         linear_count = 3 * len(scans) + 2 * len(xrr)
-        final, initial, report = optimize_stack(space, evaluate, weights, progress, cancel, linear_count, calibration)
+        final, initial, report = optimize_stack(space, evaluate, weights, progress, cancel, linear_count, calibration,
+                                                timing_weights)
     else:
         final = initial = evaluate(geometry)
+        if timing_weights(final) is not None:
+            final = initial = evaluate(geometry)
         report = None
     n = len(scans)
     for entry, fit in zip(scans, final.fits[:n], strict=True):
@@ -565,8 +595,12 @@ def _project_profile(x, y, weight, waves, geometry, model, zero, fwhm, eta, rati
     independent = sum(w.independent for w in waves) * scale
     rwp = np.linalg.norm(weight * (calc - y)) / np.linalg.norm(weight * y)
     emission = np.array([w.coherent * scale for w in waves]) if len(waves) == 2 else None
+    # Both doublet components see the same timestamp error, so sum the signed responses first.
+    responses = [w.clock_response for w in waves if w.clock_response is not None]
+    timing = scale * np.linalg.norm(sum(responses), axis=0) if responses else None
     return EpitaxialFit(x, y, calc, background, independent, scale, rwp, geometry, model, waves,
-                        emission, zero, fwhm, eta, ratio if emission is not None else 0)
+                        emission, zero, fwhm, eta, ratio if emission is not None else 0,
+                        timing_sigma=timing, effective_sigma=1 / weight if timing is not None else None)
 
 
 def satellite_positions(x, order):
@@ -635,6 +669,7 @@ def epitaxy_rows(result, phases, poisson):
             if fit.trace is not None:
                 extra = {"time_min": fit.trace.minutes, "energy_eV": fit.trace.energy,
                          "energy_1sigma_eV": fit.trace.sigma}
+                extra.update(_exposure_columns(fit.trace, fit))
                 wave = xray_wavelength(fit.trace.energy / 1000)
             yield ("alpha_deg", "qz_A-1", "observed", "sigma", "calculated", "initial_calculated", "obs_minus_calc",
                    "instrument_reflectivity", *extra)
@@ -726,6 +761,18 @@ def _calibration_rows(cal, report):
             yield ("substrate" if i is None else i + 1, e.variable.field, *e.sensitivities)
 
 
+def _exposure_columns(trace, fit, prefix="energy"):
+    if not trace.resolved:
+        return {}
+    columns = {"exposure_s": trace.acquisition.exposure_s,
+               "time_1sigma_s": trace.acquisition.time_sigma_s,
+               f"{prefix}_scale_1sigma_eV": trace.scale_sigma,
+               f"{prefix}_timing_1sigma_eV": trace.clock_sigma}
+    if fit.timing_sigma is not None:
+        columns.update(signal_timing_1sigma=fit.timing_sigma, effective_1sigma=fit.effective_sigma)
+    return columns
+
+
 def _profile_rows(result, initial_curve):
     extra = {}
     for k, wave in enumerate(result.waves, 1):
@@ -740,6 +787,7 @@ def _profile_rows(result, initial_curve):
             extra["time_min"] = wave.trace.minutes
             extra[f"energy_{k}_eV"] = wave.trace.energy
             extra[f"energy_{k}_1sigma_eV"] = wave.trace.sigma
+            extra.update(_exposure_columns(wave.trace, result, f"energy_{k}"))
     yield ()
     if initial_curve is not None:
         extra["initial_calculated"] = initial_curve
@@ -809,8 +857,9 @@ def simulated_edge_series():
     return primary, phases, stack, model, tuple(detectors), tuple(xrr)
 
 
-def simulated_shift_series(seed=91, *, timed=False):
+def simulated_shift_series(seed=91, *, timed=False, exposure=False):
     """Two distinct Ge environments, illuminated below, between and above their edges."""
+    timed = timed or exposure
     _, phases, stack, _ = simulated_superlattice()
     alloy = phases[1]
     phases[0] = replace(alloy, label="SiGe · Si0.85Ge0.15",
@@ -847,6 +896,15 @@ def simulated_shift_series(seed=91, *, timed=False):
         delta = energy - 11103.6 - .012 * mid - .001 * mid**2
         raw = 11103 + 2 * delta / (1.015 + np.sqrt(1.015**2 + .032 * delta))
         actual = energy + .012 * (t - 20 - mid) + .001 * ((t - 20)**2 - mid**2)
+        if exposure:
+            # One random clock displacement per observation. Integrate the true
+            # exposure at that displacement, independently of the estimated scale.
+            gate = timeline.acquisition(size)
+            nodes, _ = np.polynomial.legendre.leggauss(5)
+            elapsed = (rng.normal(0., gate.time_sigma_s) + nodes[:, None] * gate.exposure_s / 2) / 60
+            energies = actual + (.012 + .002*(t-20)) * elapsed + .001 * elapsed**2
+            trace = EnergyTrace(t, actual, np.zeros_like(t), gate, energies[None, :, :])
+            return float(xray_wavelength(raw / 1000)), trace
         return float(xray_wavelength(raw / 1000)), EnergyTrace(t, actual, np.zeros_like(t))
 
     energies = (11101.8, 11104.9) if timed else (11101.8, 11103.1, 11104.9)
@@ -854,13 +912,19 @@ def simulated_shift_series(seed=91, *, timed=False):
         wave = float(xray_wavelength(energy / 1000))
         name = f"SiGe · Ge K · {energy:.1f} eV"
         clock = Timeline(((1., 8.), (22., 30.))[i]) if timed else None
-        reading, trace = readings(energy, clock, 301)
-        scan = diffraction(np.linspace(36, 40, 301), .24, wave, 1.6, trace=trace)
+        if exposure:
+            clock = replace(clock, exposure_s=2.4, time_sigma_s=.35)
+        x = np.linspace(36, 40, 121 if exposure else 301)
+        reading, trace = readings(energy, clock, len(x))
+        scan = diffraction(x, .24, wave, 1.6, trace=trace)
         scans.append(ScanInput(name, replace(scan, wavelength=reading), .24, energy_fwhm_ev=1.6,
                                calibration=cal, timeline=clock))
         clock = Timeline(((19., 9.), (31., 39.))[i]) if timed else None
-        reading, trace = readings(energy, clock, 321)
-        data = XrrInput(name, Scan(np.linspace(.18, 3.4, 321), np.linspace(1., 0., 321), reading),
+        if exposure:
+            clock = replace(clock, exposure_s=3., time_sigma_s=.4)
+        x = np.linspace(.18, 3.4, 121 if exposure else 321)
+        reading, trace = readings(energy, clock, len(x))
+        data = XrrInput(name, Scan(x, np.linspace(1., 0., len(x)), reading),
                         footprint_deg=.15, energy_fwhm_ev=1.2)
         profile = XrrProfile(data, CU_KA.alpha1, dispersion=dispersion)
         profile.trace = trace

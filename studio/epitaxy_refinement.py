@@ -40,6 +40,7 @@ class Estimate:
     calibration: float | None = None
     sensitivity: float | None = None
     sensitivities: tuple[float, ...] = ()
+    timing: float | None = None
 
 
 @dataclass(frozen=True)
@@ -50,6 +51,7 @@ class ShiftDifference:
     statistical: float
     calibration: float
     stderr: float
+    timing: float | None = None
 
 
 @dataclass(frozen=True)
@@ -163,13 +165,13 @@ class ParameterSpace:
         return update_stack(self.stack, self.variables, self.decode(unit), self.wavelength)
 
 
-def _estimates(space, fit, linear_count, calibration_derivative=None, calibration_covariance=None):
+def _estimates(space, fit, linear_count, calibration_derivative=None, calibration_covariance=None, clock_fraction=None):
     """Local covariance with scale and two background terms per scan."""
     values = space.decode(fit.x)
     edge = (fit.active_mask != 0) | (fit.x <= 1e-5) | (fit.x >= 1 - 1e-5)
     norms = np.linalg.norm(fit.jac, axis=0)
     errors = correlations = None
-    statistical = systematic = sensitivity = None
+    statistical = systematic = sensitivity = timing = None
     differences = []
     if np.all(norms > 1e-10) and not edge.any():
         u, singular, vt = np.linalg.svd(fit.jac / norms, full_matrices=False)
@@ -180,8 +182,14 @@ def _estimates(space, fit, linear_count, calibration_derivative=None, calibratio
             slope[space.rough] /= 2 * values[space.rough]
             factors *= slope[:, None]
             local = factors * np.sqrt(2 * fit.cost / dof)
+            if clock_fraction is not None:
+                # Independent point errors. Project the two parts of the whitened noise
+                # separately, preserving their signs for contrasts between layers.
+                influence = factors @ u.T
+                timing = influence * clock_fraction
+                local = influence * np.sqrt(np.maximum(0., 1 - clock_fraction**2) * (2 * fit.cost / dof))
             statistical = np.linalg.norm(local, axis=1)
-            total = local
+            total = local if timing is None else np.column_stack((local, timing))
             if calibration_derivative is not None:
                 # Project the common coefficient covariance into parameter space.
                 # The signed columns must be retained for layer contrasts.
@@ -190,7 +198,7 @@ def _estimates(space, fit, linear_count, calibration_derivative=None, calibratio
                         else np.linalg.cholesky(calibration_covariance))
                 common = sensitivity @ root
                 systematic = np.linalg.norm(common, axis=1)
-                total = np.column_stack((local, common))
+                total = np.column_stack((total, common))
                 shifts = [i for i, v in enumerate(space.variables) if v.field == "edge_shift_ev"]
                 for i, j in combinations(shifts, 2):
                     if (space.stack.layers[space.variables[i].layer].edge_symbol !=
@@ -198,9 +206,10 @@ def _estimates(space, fit, linear_count, calibration_derivative=None, calibratio
                         continue
                     noise = float(np.linalg.norm(local[j] - local[i]))
                     scale = float(np.linalg.norm(common[j] - common[i]))
+                    clock = float(np.linalg.norm(timing[j] - timing[i])) if timing is not None else None
                     differences.append(ShiftDifference(space.variables[i].layer, space.variables[j].layer,
                                                        float(values[j] - values[i]), noise, scale,
-                                                       float(np.hypot(noise, scale))))
+                                                       float(np.linalg.norm(total[j] - total[i])), clock))
             errors = np.linalg.norm(total, axis=1)
             normalized = total / np.where(errors > 0, errors, 1.)[:, None]
             correlations = np.abs(normalized @ normalized.T)
@@ -229,11 +238,12 @@ def _estimates(space, fit, linear_count, calibration_derivative=None, calibratio
                                   float(statistical[i]) if statistical is not None else None,
                                   float(systematic[i]) if systematic is not None else None,
                                   float(sensitivity[i, 0]) if sensitivity is not None else None,
-                                  tuple(map(float, sensitivity[i])) if sensitivity is not None else ()))
+                                  tuple(map(float, sensitivity[i])) if sensitivity is not None else (),
+                                  float(np.linalg.norm(timing[i])) if timing is not None else None))
     return tuple(estimates), tuple(differences)
 
 
-def optimize_stack(space, evaluate, weight, progress, cancel, linear_count=3, calibration=None):
+def optimize_stack(space, evaluate, weight, progress, cancel, linear_count=3, calibration=None, timing_weights=None):
     """Search common strain/period offsets, then minimize projected residuals with bounds."""
     if len(weight) <= len(space.variables) + linear_count:
         raise ValueError("Для выбранных параметров недостаточно точек. Расширьте диапазон 2θ.")
@@ -272,11 +282,20 @@ def optimize_stack(space, evaluate, weight, progress, cancel, linear_count=3, ca
         raise ValueError("Нет положительного вклада сверхрешётки. Проверьте период, hkl и положение пика.")
 
     # Centre the box so a smooth interface at σ=0 does not start with a vanishing trust radius.
-    fit = least_squares(residual, seed - 0.5, bounds=(-0.5, 0.5), max_nfev=60, xtol=1e-7, ftol=1e-8)
-    fit.x += 0.5
-    if not fit.success:
-        raise ValueError("Нет сходимости. Сузьте границы или зафиксируйте часть параметров.")
-    final = trial(fit.x)
+    def solve(start):
+        fit = least_squares(residual, start - 0.5, bounds=(-0.5, 0.5), max_nfev=60, xtol=1e-7, ftol=1e-8)
+        fit.x += 0.5
+        if not fit.success:
+            raise ValueError("Нет сходимости. Сузьте границы или зафиксируйте часть параметров.")
+        return fit, trial(fit.x)
+
+    fit, final = solve(seed)
+    clock_fraction = timing_weights(final) if timing_weights is not None else None
+    if clock_fraction is not None:
+        # Compare both Rwp values using exactly the same new weights.
+        best_rwp = np.inf
+        initial = trial(space.initial)
+        fit, final = solve(fit.x)
     if final.rwp > initial.rwp + 1e-9:
         raise ValueError("Уточнение ухудшило Rwp. Проверьте границы и исходные параметры.")
     def calibration_derivative():
@@ -298,7 +317,7 @@ def optimize_stack(space, evaluate, weight, progress, cancel, linear_count=3, ca
 
     estimates, differences = _estimates(space, fit, linear_count,
                                         calibration_derivative if calibration else None,
-                                        calibration.covariance if calibration else None)
+                                        calibration.covariance if calibration else None, clock_fraction)
     report = StructureReport(estimates, initial.rwp, final.rwp, initial.calculated, calls, differences)
     return final, initial, report
 
@@ -318,14 +337,17 @@ def refinement_rows(report):
                e.partner.field if e.partner else "",
                e.status)
     if calibrated:
+        timed = any(e.timing is not None for e in report.estimates)
         yield ("layer_top_down", "variable", "statistical_1sigma", "calibration_1sigma",
-               "combined_1sigma", "sensitivity_per_eV")
+               "combined_1sigma", "sensitivity_per_eV", *(("timing_1sigma",) if timed else ()))
         for e in report.estimates:
             i = e.variable.layer
             yield ("substrate" if i is None else i + 1, e.variable.field, e.statistical, e.calibration,
-                   e.stderr, e.sensitivity)
+                   e.stderr, e.sensitivity, *((e.timing,) if timed else ()))
     if report.differences:
+        timed = any(d.timing is not None for d in report.differences)
         yield ("layer_A", "layer_B", "shift_B_minus_A_eV", "statistical_1sigma_eV", "calibration_1sigma_eV",
-               "combined_1sigma_eV")
+               "combined_1sigma_eV", *(("timing_1sigma_eV",) if timed else ()))
         for d in report.differences:
-            yield (d.first + 1, d.second + 1, d.value, d.statistical, d.calibration, d.stderr)
+            yield (d.first + 1, d.second + 1, d.value, d.statistical, d.calibration, d.stderr,
+                   *((d.timing,) if timed else ()))
