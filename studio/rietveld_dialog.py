@@ -272,8 +272,9 @@ class RietveldDialog(CalculationDialog):
             self.invalidate()
 
     def demo(self, film=False, gixrd=False, stack=False, epitaxy=False, energies=False, edge=False, shifts=False,
-             calibrated=False, drift=False, timed=False):
+             calibrated=False, drift=False, timed=False, exposure=False):
         film = film or gixrd
+        timed = timed or exposure
         drift = drift or timed
         calibrated = calibrated or drift
         shifts = shifts or calibrated
@@ -287,7 +288,7 @@ class RietveldDialog(CalculationDialog):
                 from .epitaxy import simulated_edge_series, simulated_energy_series, simulated_superlattice
                 if timed:
                     from .epitaxy import simulated_shift_series
-                    return simulated_shift_series(timed=True)
+                    return simulated_shift_series(timed=True, exposure=exposure)
                 if drift:
                     from .epitaxy import simulated_drift_series
                     return simulated_drift_series()
@@ -331,6 +332,8 @@ class RietveldDialog(CalculationDialog):
                 name = "Симулятор · SiGe (113) · дрейф шкалы · независимый дублет Cu Kα"
             if timed:
                 name = "Симулятор · SiGe (113) · дрейф внутри скана · независимый дублет Cu Kα"
+            if exposure:
+                name = "Симулятор · SiGe (113) · экспозиция и погрешность времени"
             self.set_scan(scan, name, scan.wavelength)
             if film or stack or epitaxy:
                 self.set_doublet(scan.doublet)

@@ -773,8 +773,10 @@ class StructureFitDialog(CalculationDialog):
             self.grid.setItem(i, 5, QTableWidgetItem(f"{e.value:.6g}"))
             self.grid.setItem(i, 6, QTableWidgetItem("—" if e.stderr is None else f"{e.stderr:.3g}"))
             if calibrated:
-                self.grid.item(i, 6).setToolTip(tr("Подгонка {0} · шкала {1}").format(
-                    f"{e.statistical:.4g}", f"{e.calibration:.4g}"))
+                hint = tr("Подгонка {0} · шкала {1}").format(f"{e.statistical:.4g}", f"{e.calibration:.4g}")
+                if e.timing is not None:
+                    hint += " · " + tr("1σ времени") + f" {e.timing:.4g}"
+                self.grid.item(i, 6).setToolTip(hint)
             title = tr(_STATUS[e.status])
             if e.status == "correlated":
                 title += f" · {e.max_correlation:.3f}"

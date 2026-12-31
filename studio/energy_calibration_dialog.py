@@ -166,7 +166,7 @@ class ScanClockDialog(QDialog):
     def __init__(self, parent, index):
         super().__init__(parent)
         self.setWindowTitle("Дрейф внутри скана")
-        self.resize(790, 530)
+        self.resize(855, 620)
         self.count = parent.sizes[index]
         self.scale = parent.model
         self.waves = parent.waves[index]
@@ -182,8 +182,8 @@ class ScanClockDialog(QDialog):
         self.component.setVisible(len(self.waves) > 1 and self.waves[1] is not None)
         caption.addWidget(self.component)
         box.addLayout(caption)
-        note = label("Время первой и последней точки в файле. Для обратной съёмки укажите убывающее время. "
-                     "При паузах загрузите столбец time_min в порядке точек полного скана.", "secondary")
+        note = label("Метка задаёт середину экспозиции. Время в минутах от начала серии, длительность и 1σ в секундах. "
+                     "Для обратной съёмки укажите убывающее время.", "secondary")
         note.setWordWrap(True)
         box.addWidget(note)
         row = QHBoxLayout()
@@ -191,8 +191,21 @@ class ScanClockDialog(QDialog):
         self.first = field(row, "Первая, мин", 0, 1e7, current.times[0] if current else start or 0, 5)
         self.last = field(row, "Последняя, мин", 0, 1e7, current.times[-1] if current else start or 0, 5)
         self.load = action(row, "Метки CSV…", self.load_csv)
+        self.load.setToolTip("CSV · time_min,exposure_s,time_1sigma_s")
         self.manual = action(row, "Равный шаг", self.reset_csv)
+        self.manual.setToolTip("Равномерное время и общие параметры первой точки для всего скана.")
         box.addLayout(row)
+        row = QHBoxLayout()
+        self.exposure = field(row, "Экспозиция, с", 0., 6e8, 0., 6)
+        self.time_sigma = field(row, "1σ метки, с", 0., 6e8, 0., 6)
+        for control in (self.exposure, self.time_sigma):
+            control.setSingleStep(.1)
+            control.setMinimumWidth(128)
+        self.clock_details = label("", "secondary")
+        self.clock_details.setWordWrap(True)
+        row.addWidget(self.clock_details, 1)
+        box.addLayout(row)
+        self.load_parameters(current)
         self.graph = PlotWidget(background="#101d2b", axisItems={"left": _ClockAxis("left"),
                                                                  "bottom": _ClockAxis("bottom")})
         self.graph.setMinimumHeight(190)
@@ -213,7 +226,17 @@ class ScanClockDialog(QDialog):
         self.first.valueChanged.connect(self.refresh)
         self.last.valueChanged.connect(self.refresh)
         self.component.currentIndexChanged.connect(self.refresh)
+        self.exposure.valueChanged.connect(self.refresh)
+        self.time_sigma.valueChanged.connect(self.refresh)
         self.refresh()
+
+    def load_parameters(self, clock, *, only_columns=False):
+        if clock is not None:
+            for control, value in ((self.exposure, clock.exposure_s), (self.time_sigma, clock.time_sigma_s)):
+                if only_columns and not isinstance(value, tuple):
+                    continue
+                with QSignalBlocker(control):
+                    control.setValue(value[0] if isinstance(value, tuple) else value)
 
     def reset_csv(self):
         self.imported = None
@@ -237,23 +260,37 @@ class ScanClockDialog(QDialog):
         with QSignalBlocker(self.first), QSignalBlocker(self.last):
             self.first.setValue(self.imported.times[0])
             self.last.setValue(self.imported.times[-1])
+        self.load_parameters(self.imported, only_columns=True)
         self.refresh()
 
     def refresh(self):
         self.manual.setEnabled(self.imported is not None)
         self.first.setEnabled(self.imported is None)
         self.last.setEnabled(self.imported is None)
+        per_point = []
+        parameters = {}
+        for control, name, key in ((self.exposure, "exposure_s", "T"), (self.time_sigma, "time_sigma_s", "σt")):
+            values = getattr(self.imported, name, None)
+            control.setEnabled(not isinstance(values, tuple))
+            if isinstance(values, tuple):
+                per_point.append(f"{key} {min(values):g} … {max(values):g} s")
+                parameters[name] = values
+            else:
+                parameters[name] = control.value()
+        self.clock_details.setText("CSV · " + " · ".join(per_point) if per_point else tr("Общие значения для всех точек"))
         self.apply.setEnabled(False)
         self.graph.clear()
         self.timeline = None
         try:
-            clock = self.imported or Timeline((self.first.value(), self.last.value()))
-            minutes = clock.sample(self.count)
+            times = self.imported.times if self.imported else (self.first.value(), self.last.value())
+            clock = Timeline(times, **parameters)
+            gate = clock.acquisition(self.count)
+            minutes = gate.minutes
             info = [tr("Точек {0} · время от начала серии, мин").format(self.count)]
             for i, wave in enumerate(self.waves):
                 if wave is None:
                     continue
-                trace = EnergyTrace.for_line(wave, self.scale, minutes)
+                trace = EnergyTrace.for_line(wave, self.scale, gate)
                 if i != self.component.currentIndex():
                     continue
                 color = (86, 224, 195) if i == 0 else (255, 193, 120)
@@ -266,6 +303,8 @@ class ScanClockDialog(QDialog):
                 self.graph.setRange(xRange=(minutes.min(), minutes.max()),
                                     yRange=((y-u).min(), (y+u).max()), padding=.055)
                 info.append(f"λ{i+1} · {y.min():.5f} … {y.max():.5f} eV · ±1σ")
+                if trace.resolved:
+                    info.append(tr("Макс. вклад времени в 1σ энергии {0} эВ").format(f"{trace.clock_sigma.max():.4g}"))
             self.status.setText("   ·   ".join(info))
             self.timeline = clock
             self.apply.setEnabled(True)
@@ -526,9 +565,7 @@ class CalibrationDialog(QDialog):
                     try:
                         corrected = [calibrated_wave(wave, cal, minutes=t) for wave in self.waves[i]]
                         if drifting and self.clocks[i] is not None:
-                            for minute in (self.clocks[i].times[0], self.clocks[i].times[-1]):
-                                for wave in self.waves[i]:
-                                    calibrated_wave(wave, cal, minutes=minute)
+                            self.clocks[i].acquisition(self.sizes[i]).check_range(cal)
                         sigma = cal.correction(line_energy(self.waves[i][0]), t)[1]
                     except ValueError as exc:
                         self.grid.item(i, 2).setText("⚠")
@@ -542,7 +579,7 @@ class CalibrationDialog(QDialog):
                 self.summary.setText(tr("Точек {0} · сканов {1} из {2}").format(len(cal.points), count, len(self.selected)))
                 self.status.setText("Время эталонов и сканов отсчитывается от одного начала серии.")
                 if drifting:
-                    self.status.setText("Для интервала показаны энергия и 1σ в середине скана. Нажмите на интервал для графика E(t).")
+                    self.status.setText("Здесь показана энергия в середине скана. Откройте интервал, чтобы задать экспозицию и 1σ метки.")
             else:
                 self.summary.setText(tr("Поправка {0} ± {1} эВ · сканов {2} из {3}").format(
                     f"{cal.offset:+.5f}", f"{cal.sigma:.4g}", count, len(self.selected)))
@@ -567,26 +604,37 @@ class UncertaintyDialog(QDialog):
         else:
             root.addWidget(label(f"{calibration.name} · {calibration.offset:+.5f} ± {calibration.sigma:.4g} eV"))
             sensitivity = ("∂p/∂E",)
-        self.grid = table(("Слой", "Параметр", "Значение", "1σ подгонки", "1σ шкалы", "1σ общая", *sensitivity))
+        timed = any(e.timing is not None for e in fit.refinement.estimates)
+        contributions = ("1σ подгонки", "1σ шкалы") + (("1σ времени",) if timed else ()) + ("1σ общая",)
+
+        def breakdown(item):
+            values = [item.statistical, item.calibration]
+            if timed:
+                values.append(item.timing)
+            return [f"{value:.4g}" for value in (*values, item.stderr)]
+
+        self.grid = table(("Слой", "Параметр", "Значение", *contributions, *sensitivity))
         self.grid.setMinimumHeight(106)
         rows = []
         for e in fit.refinement.estimates:
             v = e.variable
             field = parent.parameter_name(v)
-            rows.append((parent.identify(v), field, f"{e.value:.6g}", f"{e.statistical:.4g}",
-                         f"{e.calibration:.4g}", f"{e.stderr:.4g}", *(f"{v:+.5g}" for v in e.sensitivities)))
+            rows.append((parent.identify(v), field, f"{e.value:.6g}", *breakdown(e),
+                         *(f"{v:+.5g}" for v in e.sensitivities)))
         fill(self.grid, rows)
         root.addWidget(self.grid)
         if fit.refinement.differences:
-            self.pairs = table(("Слои B − A", "ΔEᵦ − ΔEₐ, эВ", "1σ подгонки", "1σ шкалы", "1σ общая"))
+            self.pairs = table(("Слои B − A", "ΔEᵦ − ΔEₐ, эВ", *contributions))
             root.addWidget(label("Разности химических сдвигов с учётом общей ошибки шкалы, эВ"))
-            fill(self.pairs, [(f"{d.second+1} − {d.first+1}", f"{d.value:+.6g}", f"{d.statistical:.4g}",
-                               f"{d.calibration:.4g}", f"{d.stderr:.4g}") for d in fit.refinement.differences])
+            fill(self.pairs, [(f"{d.second+1} − {d.first+1}", f"{d.value:+.6g}", *breakdown(d))
+                              for d in fit.refinement.differences])
             root.addWidget(self.pairs)
         note = label("∂p/∂E показывает, как меняется параметр при увеличении поправки на 1 эВ. "
                      "Общая ошибка может частично компенсироваться в разности сдвигов.", "secondary")
         if multi:
             note.setText("Вклад шкалы учитывает ковариацию коэффициентов. Чувствительности даны для нормированных координат энергии и времени.")
+        if timed:
+            note.setText(tr("Вклад времени учитывает независимые ошибки меток точек. Обе линии дублета получают одну и ту же метку."))
         note.setWordWrap(True)
         root.addWidget(note)
         footer = QHBoxLayout()

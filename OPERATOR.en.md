@@ -187,9 +187,22 @@ Let x denote the reading relative to the midpoint of the measured energy range d
 5. Select the scan in the edge preview. The green band shows the energy range over time and the blue band shows the line FWHM. The spectrum CSV gives the limits in `scan_energy_min_eV` and `scan_energy_max_eV`.
 6. In the fit CSV summary the energy and its 1σ refer to the midpoint of the time interval. The profile rows give time, energy and 1σ for each point and line. For Qz input Studio reconstructs XRR angles using the nominal wavelength, then exports Qz using the energy at each point.
 
-In the example the rate of change at minute 20 is +0.012 eV/min and the coefficient of squared time is +0.001 eV/min². Shift uncertainties include the shared covariance of all five coefficients. Each angular point has one timestamp, assumed exact. Drift during an individual exposure is excluded. Studio applies angular broadening at fixed photon energy before mixing photon contributions for each observation.
+In the example the rate of change at minute 20 is +0.012 eV/min and the coefficient of squared time is +0.001 eV/min². Shift uncertainties include the shared covariance of all five coefficients. Exposure and timestamp uncertainty default to zero. Studio applies angular broadening at fixed photon energy before mixing photon contributions for each observation.
 
 For nonzero FWHM Studio integrates the spectrum with Gaussian weights per point. For monochromatic lines it interpolates calculated profiles on six Chebyshev nodes per interval of up to 0.12 eV. Each shifted atomic table knot starts a new interval. Intervals with six or fewer observations use direct evaluation.
+
+#### Exposure and timestamp uncertainty
+
+1. Open **Superlattice → Exposure → Refine layers… → Calibration…**. For your own data select **Multiple points → Time drift** and enter the references. In **Within scan**, click **Set…** or open an existing interval. Try **19 → 9** for XRR 1 in the example.
+2. Enter the first and last **exposure midpoints** in minutes from the common series origin. Add half the duration if your instrument records start times. **Exposure, s** and **Time 1σ, s** set the duration and timestamp standard uncertainty in seconds for the entire scan. The XRR 1 example uses 3 s and 0.4 s.
+3. For variable durations click **Times CSV…**. The [XRR 1 example](examples/diffraction/Ge-exposure.csv) has 121 rows in original point order. The first point uses a shorter 2 s exposure and 0.2 s uncertainty. After the required `time_min` column, add `exposure_s`, `time_1sigma_s` or both in that order. Use semicolon delimiters for decimal commas. Missing columns retain the values entered in the dialog. **Equal steps** applies the first point’s settings throughout the scan.
+4. Inspect the mean energy curve and ±1σ band. Each exposure including a ±3σ timing margin must fit inside the reference time range. Click **Apply** in both dialogs and **Refine**. Open **1σ breakdown…** to see **Timing 1σ** for parameters and layer shift differences.
+
+Studio averages calculated intensity over a uniform shutter interval. For unequal durations normalize intensities and their uncertainties per unit time before import. With quadratic drift coefficient q, the mean energy differs from the midpoint energy by `q · (T²/12 + u²)` with duration T and timing uncertainty u in minutes. The intensity calculation follows the energy dependence of the profile over the interval, including both doublet components.
+
+Timestamp errors are independent Gaussian errors across points. The two lines of each point share a timestamp error. Reference times are assumed exact. Correct any common clock offset before import. After a preliminary fit Studio adds the timing contribution to the measurement variance and refines again with fixed weights. The shared scale calibration contributes separately to parameter uncertainty.
+
+The CSV summary reports the energy at the scan midpoint. For scans using exposure or timing uncertainty the profile rows include mean energy, `exposure_s`, `time_1sigma_s`, separate scale and timing terms, `signal_timing_1sigma` for the final model and `effective_1sigma` used for the second fit. Look for `timing_1sigma` and `timing_1sigma_eV` in the parameter and contrast tables.
 
 #### Mass fraction uncertainties
 

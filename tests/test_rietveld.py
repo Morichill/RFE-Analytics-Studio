@@ -574,6 +574,96 @@ C 0.1 0.2 0.3 0.5 0.01
         dialog.set_scan(dialog.scan, "replacement", dialog.wave.value())
         self.assertEqual(dialog.xrr_scans, ())
 
+    def test_exposure_timing_simulator_csv_and_uncertainty(self):
+        from studio.energy_calibration_dialog import CalibrationDialog, ScanClockDialog, UncertaintyDialog
+        from studio.structure_fit_dialog import StructureFitDialog
+        dialog, root, wait = self.simulator_dialog("en")
+        dialog.epitaxy.exposure_demo.click()
+        wait()
+
+        def clock(window):
+            self.assertAlmostEqual(window.exposure.value(), 3.)
+            self.assertAlmostEqual(window.time_sigma.value(), .4)
+            self.assertIn("timing contribution", window.status.text())
+            window.first.setValue(39.99)
+            self.assertFalse(window.apply.isEnabled())
+            self.assertIn("±3σ", window.status.text())
+            window.first.setValue(19)
+            path = root / "point-times.csv"
+            times = np.linspace(19, 9, 121)
+            path.write_text("time_min\n" + "".join(f"{t}\n" for t in times))
+            with patch("studio.energy_calibration_dialog.QFileDialog.getOpenFileName", return_value=(str(path), "")):
+                window.load.click()
+            self.assertTrue(window.exposure.isEnabled())
+            self.assertEqual(window.timeline.exposure_s, 3.)
+            self.assertEqual(window.timeline.time_sigma_s, .4)
+            path = CIF.with_name("Ge-exposure.csv")
+            with patch("studio.energy_calibration_dialog.QFileDialog.getOpenFileName", return_value=(str(path), "")):
+                window.load.click()
+            self.assertFalse(window.exposure.isEnabled())
+            self.assertFalse(window.time_sigma.isEnabled())
+            self.assertEqual(window.timeline.time_sigma_s[0], .2)
+            self.assertEqual(window.timeline.exposure_s[-1], 3.)
+            self.assertTrue(window.apply.isEnabled(), window.status.text())
+            window.apply.click()
+            return window.result()
+
+        def calibrate(window):
+            with patch.object(ScanClockDialog, "exec", clock):
+                window.edit_clock(3)
+            self.assertEqual(window.clocks[3].exposure_s[0], 2.)
+            self.assertTrue(window.apply.isEnabled(), window.status.text())
+            window.apply.click()
+            return window.result()
+
+        def inspect(window):
+            self.assertEqual(window.grid.horizontalHeaderItem(5).text(), "Timing 1σ")
+            self.assertGreater(float(window.grid.item(0, 5).text()), 0)
+            self.assertGreater(float(window.pairs.item(0, 4).text()), 0)
+            window.accept()
+            return window.result()
+
+        def fit(editor):
+            with patch.object(CalibrationDialog, "exec", calibrate):
+                editor.edit_calibration()
+            editor.run_button.click()
+            until = monotonic() + 600
+            while editor.timer.isActive() and monotonic() < until:
+                QApplication.processEvents()
+                sleep(.01)
+            self.assertTrue(editor.apply.isEnabled(), editor.status.text())
+            report = editor.fit.refinement
+            self.assertLess(report.final_rwp, .007)
+            for estimate, actual in zip(report.estimates, (-1.35, 1.75), strict=True):
+                self.assertAlmostEqual(estimate.value, actual, delta=.04)
+            for item in (*report.estimates, *report.differences):
+                self.assertGreater(item.timing, 0)
+                self.assertAlmostEqual(item.stderr**2, item.statistical**2+item.calibration**2+item.timing**2, places=12)
+            for result in (*editor.fit.scans[1:], *editor.fit.xrr):
+                self.assertGreater(result.fit.timing_sigma.max(), 0)
+                self.assertTrue(np.all(result.fit.effective_sigma > 0))
+            self.assertIsNone(editor.fit.scans[0].fit.timing_sigma)
+            with patch.object(UncertaintyDialog, "exec", inspect):
+                editor.show_uncertainty()
+            editor.apply.click()
+            return editor.result()
+
+        with patch.object(StructureFitDialog, "exec", fit):
+            dialog.refine_structure()
+        saved = root / "exposure.csv"
+        with patch("studio.rietveld_dialog.QFileDialog.getSaveFileName", return_value=(str(saved), "")):
+            dialog.export.click()
+        with saved.open(encoding="utf-8-sig", newline="") as stream:
+            rows = list(csv.reader(stream, delimiter=";"))
+        for field in ("energy_1_timing_1sigma_eV", "timing_1sigma", "timing_1sigma_eV", "signal_timing_1sigma"):
+            self.assertTrue(any(field in row for row in rows), field)
+        i = next(i for i, row in enumerate(rows) if "energy_timing_1sigma_eV" in row)
+        point = dict(zip(rows[i], rows[i+1], strict=True))
+        self.assertEqual(float(point["time_1sigma_s"]), .2)
+        self.assertEqual(float(point["exposure_s"]), 2.)
+        self.assertGreater(float(point["effective_1sigma"]), float(point["sigma"]))
+        self.assertEqual(dialog.xrr_scans[0].timeline.exposure_s[0], 2.)
+
     def test_within_scan_clock_edit_and_joint_fit(self):
         from studio.edge_dialog import EdgeDialog
         from studio.energy_calibration_dialog import CalibrationDialog, ScanClockDialog

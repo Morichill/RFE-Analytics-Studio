@@ -50,6 +50,8 @@ class EpitaxyControls(QWidget):
         self.drift_demo.setToolTip("Три эталонные линии, девять измерений за 40 минут и нелинейная шкала энергии.")
         self.timed_demo = action(examples, "Дрейф в скане", lambda: dialog.demo(timed=True))
         self.timed_demo.setToolTip("Нелинейный дрейф по 15 точкам, прямой и обратный ход скана.")
+        self.exposure_demo = action(examples, "Экспозиция", lambda: dialog.demo(exposure=True))
+        self.exposure_demo.setToolTip("Усреднение сигнала за время экспозиции и погрешность меток времени для GIXRD и XRR.")
         root.addLayout(examples)
         self.active.toggled.connect(self.toggle)
         dialog.film.mode.currentIndexChanged.connect(self.mode_changed)
