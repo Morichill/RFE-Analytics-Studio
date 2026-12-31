@@ -61,6 +61,32 @@ class ShiftDifference:
 
 
 @dataclass(frozen=True)
+class ClockInformation:
+    """Local time information in the weighted data, before calibration error propagation."""
+    fraction: float
+    conditional_sigma_s: float | None
+    profiled_sigma_s: float | None
+
+    @classmethod
+    def from_jacobian(cls, jacobian, span_s):
+        # The clock is the last coordinate. Remove changes that can also be
+        # explained by a combination of layer parameters, not just one partner.
+        clock = jacobian[:, -1] / span_s
+        norm = np.linalg.norm(clock)
+        if norm <= 1e-14:
+            return cls(0., None, None)
+        layers = jacobian[:, :-1]
+        lengths = np.linalg.norm(layers, axis=0)
+        columns = layers[:, lengths > 0] / lengths[lengths > 0]
+        independent = clock
+        if columns.shape[1]:
+            independent = clock - columns @ np.linalg.lstsq(columns, clock, rcond=1e-7)[0]
+        remaining = np.linalg.norm(independent)
+        fraction = min(1., (remaining / norm)**2)
+        return cls(float(fraction), float(1 / norm), float(1 / remaining) if fraction > 1e-14 else None)
+
+
+@dataclass(frozen=True)
 class StructureReport:
     estimates: tuple[Estimate, ...]
     initial_rwp: float
@@ -68,6 +94,8 @@ class StructureReport:
     initial_curve: np.ndarray
     evaluations: int
     differences: tuple[ShiftDifference, ...] = ()
+    correlations: np.ndarray | None = None
+    clock_information: ClockInformation | None = None
 
     @property
     def clock(self):
@@ -194,7 +222,7 @@ def _estimates(space, fit, linear_count, calibration_derivative=None, calibratio
     values = space.decode(fit.x)
     edge = (fit.active_mask != 0) | (fit.x <= 1e-5) | (fit.x >= 1 - 1e-5)
     norms = np.linalg.norm(fit.jac, axis=0)
-    errors = correlations = None
+    errors = correlations = signed = None
     statistical = systematic = sensitivity = timing = None
     differences = []
     if np.all(norms > 1e-10) and not edge.any():
@@ -239,7 +267,8 @@ def _estimates(space, fit, linear_count, calibration_derivative=None, calibratio
                                                        float(np.linalg.norm(total[j] - total[i])), clock))
             errors = np.linalg.norm(total, axis=1)
             normalized = total / np.where(errors > 0, errors, 1.)[:, None]
-            correlations = np.abs(normalized @ normalized.T)
+            signed = np.clip(normalized @ normalized.T, -1., 1.)
+            correlations = np.abs(signed)
             np.fill_diagonal(correlations, 0)
     estimates = []
     for i, variable in enumerate(space.variables):
@@ -267,7 +296,7 @@ def _estimates(space, fit, linear_count, calibration_derivative=None, calibratio
                                   float(sensitivity[i, 0]) if sensitivity is not None else None,
                                   tuple(map(float, sensitivity[i])) if sensitivity is not None else (),
                                   float(np.linalg.norm(timing[i])) if timing is not None else None))
-    return tuple(estimates), tuple(differences)
+    return tuple(estimates), tuple(differences), signed
 
 
 def optimize_stack(space, evaluate, weight, progress, cancel, linear_count=3, calibration=None, timing_weights=None):
@@ -317,7 +346,10 @@ def optimize_stack(space, evaluate, weight, progress, cancel, linear_count=3, ca
 
     # Centre the box so a smooth interface at σ=0 does not start with a vanishing trust radius.
     def solve(start):
-        fit = least_squares(residual, start - 0.5, bounds=(-0.5, 0.5), max_nfev=60, xtol=1e-7, ftol=1e-8)
+        # A two-point perturbation in a narrow time interval can round to
+        # exactly zero when added to a 10 keV photon energy.
+        fit = least_squares(residual, start - 0.5, bounds=(-0.5, 0.5), max_nfev=60,
+                            jac="3-point" if space.refine_clock else "2-point", xtol=1e-7, ftol=1e-8)
         fit.x += 0.5
         if not fit.success:
             raise ValueError("Нет сходимости. Сузьте границы или зафиксируйте часть параметров.")
@@ -348,16 +380,27 @@ def optimize_stack(space, evaluate, weight, progress, cancel, linear_count=3, ca
                 progress(calls, best_rwp)
         return np.column_stack(columns)
 
-    estimates, differences = _estimates(space, fit, linear_count,
-                                        calibration_derivative if calibration else None,
-                                        calibration.covariance if calibration else None, clock_fraction)
-    report = StructureReport(estimates, initial.rwp, final.rwp, initial.calculated, calls, differences)
+    estimates, differences, correlations = _estimates(
+        space, fit, linear_count, calibration_derivative if calibration else None,
+        calibration.covariance if calibration else None, clock_fraction)
+    info = ClockInformation.from_jacobian(fit.jac, space.span[-1]) if space.refine_clock else None
+    report = StructureReport(estimates, initial.rwp, final.rwp, initial.calculated, calls, differences,
+                             correlations, info)
     return final, initial, report
 
 
 def refinement_rows(report):
     yield ("initial_Rwp", report.initial_rwp, "refined_Rwp", report.final_rwp,
            "profile_evaluations", report.evaluations)
+    if report.clock_information:
+        info = report.clock_information
+        yield ("clock_information_fraction", info.fraction, "clock_fixed_layers_scale_s", info.conditional_sigma_s,
+               "clock_profiled_scale_s", info.profiled_sigma_s)
+    if report.correlations is not None and len(report.estimates) > 1:
+        yield ("target_a", "parameter_a", "target_b", "parameter_b", "signed_correlation")
+        for i, j in combinations(range(len(report.estimates)), 2):
+            a, b = report.estimates[i].variable, report.estimates[j].variable
+            yield (a.target, a.field, b.target, b.field, report.correlations[i, j])
     calibrated = any(e.calibration is not None for e in report.estimates)
     yield ("layer_top_down", "variable", "initial", "lower", "upper", "refined",
            "combined_1sigma" if calibrated else "local_1sigma",

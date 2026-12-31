@@ -390,7 +390,6 @@ def fit_epitaxy_series(scans, phases, geometry, model, wavelength, *, fwhm, eta,
         raise ValueError("Для одной серии выберите один общий эталон.")
     calibration = next(iter(references), None)
     clock = getattr(calibration, "clock", ClockSettings())
-    clock.check_uncertainties(e.timeline for e in (*scans, *xrr) if e.calibration)
     if clock.refine and max(abs(calibration.rate), abs(calibration.time_curvature)*calibration.duration) < 1e-12:
         raise ValueError("При нулевом дрейфе энергии сдвиг часов не определяется.")
     if clock.refine:
@@ -473,6 +472,15 @@ def fit_epitaxy_series(scans, phases, geometry, model, wavelength, *, fwhm, eta,
 
     weights = np.concatenate([item[3] for item in prepared] + [p.weight for p in xrr_profiles])
     observations = np.concatenate([item[2] for item in prepared] + [p.data.scan.intensity for p in xrr_profiles])
+    times_s = None
+    if clock.rho:
+        # Use the surviving original positions, not a resampled clock on the
+        # angular window. A common time origin and fitted offset cancel in lags.
+        gates = [(item[-1] if item[0].calibration else None, len(item[1])) for item in prepared]
+        gates.extend((p.trace.acquisition if p.trace else None, len(p.alpha)) for p in xrr_profiles)
+        clock.check_uncertainties(g for g, _ in gates)
+        if clock.correlation_time_s:
+            times_s = np.concatenate([g.minutes * 60 if g else np.zeros(n) for g, n in gates])
     norm = np.linalg.norm(observations * weights)
     covariance = None
 
@@ -525,11 +533,12 @@ def fit_epitaxy_series(scans, phases, geometry, model, wavelength, *, fwhm, eta,
             check_cancelled()
             try:
                 if perturbation or clock.refine:
-                    fixed_weight = profile.weight
+                    fixed_weight, resolution = profile.weight, profile.resolution
                     data = replace(profile.data, calibration=scale) if profile.data.calibration else profile.data
-                    profile = XrrProfile(data, primary, max_depth, optics, nominal_primary=nominal_primary,
+                    profile = XrrProfile(data, primary, dispersion=optics, nominal_primary=nominal_primary,
                                          perturbation=perturbation)
                     profile.weight = fixed_weight
+                    profile.resolution = resolution
                 fits.append(profile.fit(stack, model.repeats, dispersion=optics, cancel=cancel))
             except ValueError as exc:
                 raise ValueError(f"{profile.data.name} · XRR · {tr(str(exc))}") from exc
@@ -550,7 +559,8 @@ def fit_epitaxy_series(scans, phases, geometry, model, wavelength, *, fwhm, eta,
         if clock.rho:
             responses = [f.clock_response * f.scale if f.timing_sigma is not None else np.zeros((5, len(f.observed)))
                          for f in result.fits]
-            covariance = TimingCovariance(1 / weights, responses, clock.rho, clock.per_scan)
+            covariance = TimingCovariance(1 / weights, responses, clock.rho, clock.per_scan,
+                                          times_s=times_s, correlation_time_s=clock.correlation_time_s)
         weights[:] = 1 / np.hypot(1 / weights, sigma)
         norm = np.linalg.norm(covariance.whiten(observations) if covariance else observations * weights)
         start = 0
@@ -829,7 +839,9 @@ def _calibration_rows(cal, report):
         estimate = report.clock if report else None
         yield ("clock_offset_s", clock.offset_s, "clock_1sigma_s", estimate.stderr if estimate else "",
                "clock_status", estimate.status if estimate else "fixed", "timestamp_correlation", clock.rho,
-               "correlation_scope", "scan" if clock.per_scan else "series", "time_rule", "recorded + offset")
+               "correlation_scope", "scan" if clock.per_scan else "series", "time_rule", "recorded + offset",
+               "correlation_model", "exponential" if clock.correlation_time_s else "constant",
+               "correlation_time_s", clock.correlation_time_s)
     yield (*POINT_COLUMNS, "residual_eV")
     for point, residual in zip(cal.points, cal.residuals, strict=True):
         yield (*point_values(point), residual)
@@ -943,8 +955,9 @@ def simulated_edge_series():
     return primary, phases, stack, model, tuple(detectors), tuple(xrr)
 
 
-def simulated_shift_series(seed=91, *, timed=False, exposure=False, clock_demo=False):
+def simulated_shift_series(seed=91, *, timed=False, exposure=False, clock_demo=False, decay_demo=False):
     """Two distinct Ge environments, illuminated below, between and above their edges."""
+    clock_demo = clock_demo or decay_demo
     exposure = exposure or clock_demo
     timed = timed or exposure
     _, phases, stack, _ = simulated_superlattice()
@@ -978,10 +991,14 @@ def simulated_shift_series(seed=91, *, timed=False, exposure=False, clock_demo=F
         # A high-count experiment with precise standards, a shared clock and independent jitter.
         points = tuple(replace(p, measured_sigma_ev=p.measured_sigma_ev/20, reference_sigma_ev=p.reference_sigma_ev/20)
                        for p in cal.points)
-        cal = replace(cal, points=points, source="", clock=ClockSettings(0., True, -45., 45., .6))
+        settings = ClockSettings(0., True, -45., 45., .8 if decay_demo else .6,
+                                 correlation_time_s=60. if decay_demo else 0.)
+        cal = replace(cal, points=points, source="", clock=settings)
         shared = rng.normal()
+        last_time = None
 
     def readings(energy, timeline, size):
+        nonlocal shared, last_time
         # Generate the detector clock and true photon energies independently of the fitted scale.
         if timeline is None:
             return float(xray_wavelength(energy / 1000)), None
@@ -997,7 +1014,18 @@ def simulated_shift_series(seed=91, *, timed=False, exposure=False, clock_demo=F
             nodes, _ = np.polynomial.legendre.leggauss(5)
             jitter = rng.normal(0., gate.time_sigma_s)
             if clock_demo:
-                jitter = 24. + np.sqrt(.6) * gate.time_sigma_s * shared + np.sqrt(.4) * jitter
+                common = shared
+                if decay_demo:
+                    # The simulator visits scans in acquisition order. XRR 1
+                    # is stored in reverse. Continue the same clock through gaps.
+                    common = np.empty_like(t)
+                    for j in np.argsort(t):
+                        if last_time is not None:
+                            factor = np.exp(-(t[j]-last_time)*60 / settings.correlation_time_s)
+                            shared = factor * shared + np.sqrt(1-factor**2) * rng.normal()
+                        common[j] = shared
+                        last_time = t[j]
+                jitter = 24. + np.sqrt(settings.rho) * gate.time_sigma_s * common + np.sqrt(1-settings.rho) * jitter
             elapsed = (jitter + nodes[:, None] * gate.exposure_s / 2) / 60
             energies = actual + (.012 + .002*(t-20)) * elapsed + .001 * elapsed**2
             trace = EnergyTrace(t, actual, np.zeros_like(t), gate, energies[None, :, :])
@@ -1009,6 +1037,8 @@ def simulated_shift_series(seed=91, *, timed=False, exposure=False, clock_demo=F
         wave = float(xray_wavelength(energy / 1000))
         name = f"SiGe · Ge K · {energy:.1f} eV"
         clock = Timeline(((1., 8.), (22., 30.))[i]) if timed else None
+        if decay_demo and i == 0:
+            clock = Timeline(tuple(np.r_[np.linspace(1., 4., 61), np.linspace(5.05, 8., 60)]))
         if exposure:
             clock = replace(clock, exposure_s=2.4, time_sigma_s=1.5 if clock_demo else .35)
         x = np.linspace(36, 40, 121 if exposure else 301)

@@ -108,6 +108,19 @@ class AnomalousTests(unittest.TestCase):
         self.assertEqual(stuck.status, "upper_bound")
         self.assertIsNone(stuck.stderr)
 
+        # A two-point unit-coordinate perturbation disappears when added to
+        # 11 keV on a 100 ms clock interval. Guard against false convergence.
+        narrow = ClockSettings(0., True, -.05, .05)
+        space = ParameterSpace(self.stack, (), self.model.repeats, clock=narrow)
+        def detector(stack, perturbation, *, offset_s):
+            signal = 11103. + .012 * offset_s / 60
+            delta = np.full(8, 1e6 * ((11103. + .012 * .025 / 60) - signal))
+            return SimpleNamespace(difference=delta, calculated=signal-delta, rwp=np.linalg.norm(delta),
+                                   has_signal=True)
+        fitted = optimize_stack(space, detector, np.ones(8), None, None)[2]
+        self.assertAlmostEqual(fitted.clock.value, .025, delta=1e-6)
+        self.assertAlmostEqual(fitted.clock_information.fraction, 1.)
+
         # A perfectly constant reference curve has no information about a time shift.
         points = tuple(replace(p, reference_ev=p.measured_ev) for p in self.time_scale().points)
         cal = MultiPointCalibration("flat", points, clock=clock)
@@ -317,6 +330,17 @@ class AnomalousTests(unittest.TestCase):
         np.testing.assert_array_equal(cropped.time_sigma_s, gate.time_sigma_s[window])
         self.assertGreater(fitted.timing_sigma.max(), 0.)
         self.assertIsNone(fit.scans[0].fit.timing_sigma)
+
+    def test_cropped_out_clock_errors_do_not_enable_correlation(self):
+        source = self.detectors[0]
+        x = source.scan.angle
+        times = tuple(np.linspace(5., 35., len(x)))
+        clock = Timeline(times, time_sigma_s=(1.,) + (0.,)*(len(x)-1))
+        scale = replace(self.time_scale(), clock=ClockSettings(rho=.6, correlation_time_s=20.))
+        scan = replace(source, calibration=scale, timeline=clock, limits=(x[100], x[-111]))
+        with self.assertRaisesRegex(ValueError, "1σ"):
+            fit_epitaxy_series((ScanInput("Cu", self.primary, 2.5), scan), self.phases, self.stack,
+                               self.model, CU_KA.alpha1, fwhm=.045, eta=.15, dispersion=self.dispersion)
 
     def test_multipoint_drift_nonlinearity_and_limits(self):
         points = read_points(Path(__file__).resolve().parents[1] / "examples/diffraction/Ge-drift.csv")

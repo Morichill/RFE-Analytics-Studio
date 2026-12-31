@@ -68,14 +68,25 @@ class ClockSettings:
     upper_s: float = 30.
     rho: float = 0.
     per_scan: bool = False
+    correlation_time_s: float = 0.
 
     def __post_init__(self):
         if not 0 <= self.rho <= 1:
             raise ValueError("Корреляция меток должна быть от 0 до 1.")
+        if not 0 <= self.correlation_time_s <= 6e8:
+            raise ValueError("Задайте время корреляции от 0 до 600 000 000 с.")
         if not isfinite(self.offset_s) or (self.refine and not (
                 isfinite(self.lower_s) and isfinite(self.upper_s) and self.lower_s < self.upper_s
                 and self.lower_s <= self.offset_s <= self.upper_s)):
             raise ValueError("Проверьте границы сдвига часов и начальное значение в секундах.")
+
+    def correlation_at(self, lag_s):
+        """Pairwise correlation of distinct timestamps in the same clock group."""
+        lag = np.asarray(lag_s, dtype=float)
+        if self.correlation_time_s:
+            with np.errstate(over="ignore"):
+                return self.rho * np.exp(-np.abs(lag) / self.correlation_time_s)
+        return np.full_like(lag, self.rho) if lag.ndim else self.rho
 
     @property
     def limits(self):
@@ -306,6 +317,10 @@ class Acquisition:
     minutes: np.ndarray
     exposure_s: np.ndarray
     time_sigma_s: np.ndarray
+
+    @property
+    def has_uncertainty(self):
+        return bool(self.time_sigma_s.any())
 
     def __getitem__(self, selection):
         return Acquisition(self.minutes[selection], self.exposure_s[selection], self.time_sigma_s[selection])

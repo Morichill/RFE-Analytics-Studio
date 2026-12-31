@@ -87,6 +87,7 @@ jobs:
           python -m unittest discover -s tests -p test_gixrd_optics.py -v
           python -m unittest discover -s tests -p test_epitaxy.py -v
           python -m unittest discover -s tests -p test_anomalous.py -v
+          python -m unittest discover -s tests -p test_clock_noise.py -v
           python -m unittest discover -s tests -p test_barriers.py -v
       - name: Test research methods and commissioning on simulator
         run: |
