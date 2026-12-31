@@ -8,8 +8,8 @@ from scipy.signal import fftconvolve
 
 from .diffraction_io import MAX_BYTES, Scan, _text, load_scan
 from .energy_calibration import EnergyScale, EnergyTrace, Timeline, calibrated_wave
-from .gixrd_optics import _fields, _index_offsets
-from .xray_dispersion import energy_nodes
+from .gixrd_optics import _fields, _photon_optics
+from .xray_dispersion import energy_nodes, photon_batches
 
 
 AXES = ("two_theta", "theta", "qz")
@@ -158,7 +158,6 @@ class XrrProfile:
         optics = dispersion if dispersion is not None else self.dispersion
         if optics is not None:
             optics = optics.for_stack(stack)
-        block = 200_000 // len(layers)
         footprint = 1.
         if self.data.footprint_deg:
             footprint = np.minimum(1, np.sin(np.deg2rad(angles)) / np.sin(np.deg2rad(self.data.footprint_deg)))
@@ -176,22 +175,22 @@ class XrrProfile:
                  else ((w, p, None) for w, p in energy_nodes(self.wavelength, self.data.energy_fwhm_ev, optics)))
         signal = np.zeros_like(self.alpha if self.trace is not None else angles, dtype=float)
         response = None
-        for wave, weight, clock in nodes:
-            if cancel is not None and cancel.is_set():
-                raise ValueError("Уточнение остановлено. Исходная структура сохранена.")
-            offsets = _index_offsets(stack, wave, self.primary, optics)
-            k0 = 20 * np.pi / wave
-            raw = np.empty_like(angles, dtype=float)
+        for waves, batch in photon_batches(nodes, len(angles), len(layers), cancel):
+            offsets, _ = _photon_optics(stack, waves, self.primary, optics)
+            k0 = 20 * np.pi / waves[:, None]
+            block = 200_000 // (len(layers) * len(waves))
+            raw = np.empty((len(waves), len(angles)))
             for start in range(0, len(angles), block):
                 part = slice(start, start + block)
                 fields = _fields(stack, angles[part], offsets, k0, repeats)
-                raw[part] = abs(fields.reflection)**2
-            part = instrument(raw) if self.trace is not None else raw
-            signal += weight * part
-            if clock is not None:
-                if response is None:
-                    response = np.zeros_like(clock)
-                response += clock * part
+                raw[:, part] = abs(fields.reflection)**2
+            for values, (_, weight, clock) in zip(raw, batch, strict=True):
+                part = instrument(values) if self.trace is not None else values
+                signal += weight * part
+                if clock is not None:
+                    if response is None:
+                        response = np.zeros_like(clock)
+                    response += clock * part
         signal = np.maximum(0, signal) if self.trace is not None else instrument(signal)
         return signal, response
 

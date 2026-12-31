@@ -129,10 +129,30 @@ class WaveResponse:
 def _index_offsets(stack, wavelength, primary, dispersion=None):
     if not (0 < wavelength <= 10 and 0 < primary <= 10):
         raise ValueError("Проверьте длину волны в ангстремах.")
+    ratios = dispersion.ratios(wavelength, primary).T if dispersion is not None else None
+    return _material_offsets(stack, wavelength, primary, ratios)
+
+
+def _material_offsets(stack, wavelength, primary, ratios):
     critical = [layer.critical_deg for layer in stack.layers] + [stack.substrate_critical_deg]
     mu = [layer.mu_cm for layer in stack.layers] + [stack.substrate_mu_cm]
-    ratios = dispersion.ratios(wavelength, primary).T if dispersion is not None else None
+    if np.ndim(wavelength):
+        critical = np.asarray(critical)[:, None]
+        mu = np.asarray(mu)[:, None]
     return index_offset(critical, mu, wavelength, primary, ratios)
+
+
+def _photon_optics(stack, wavelengths, primary, dispersion):
+    """Optical offsets and the same atomic corrections for the structure factors."""
+    if len(wavelengths) == 1:
+        # A fixed line is usually cached across all refinement steps.
+        single = wavelengths[0]
+        tables = None
+        if dispersion is not None and dispersion.anomalous:
+            tables = [dispersion.corrections(single, i) for i in range(len(stack.layers))]
+        return _index_offsets(stack, single, primary, dispersion)[:, None], tables
+    tables, ratios = dispersion.band(wavelengths, primary)
+    return _material_offsets(stack, wavelengths, primary, ratios), tables
 
 
 def index_offset(critical, mu, wavelength, primary, ratios):
@@ -150,27 +170,42 @@ def index_offset(critical, mu, wavelength, primary, ratios):
 
 
 def _fields(stack, angles_deg, offsets, k0, repeats=1):
-    """Parratt recursion followed by continuous field propagation from the air side."""
-    layers = stack.repeated(repeats)
+    """Parratt recursion over a layer × [photon ×] angle grid."""
+    stack.repeated(repeats)
+    motif = stack.layers
     if repeats > 1:
-        offsets = np.r_[np.tile(offsets[:-1], repeats), offsets[-1]]
+        # Only one extra interface is needed for the last-to-first seam.
+        # The expensive complex phases and Fresnel coefficients repeat.
+        offsets = np.concatenate((offsets[:-1], offsets[:1], offsets[-1:]))
+        motif = motif + motif[:1]
     sine = np.sin(np.deg2rad(np.atleast_1d(angles_deg)))
     chi = offsets * (2 + offsets)
-    square = sine**2 + chi[:, None]
+    square = sine**2 + chi[..., None]
     # Limiting absorption at exact lossless critical incidence avoids a 0/0 interface.
     normal = np.sqrt(np.where(abs(square) < 1e-14, 1e-14j, square))
-    upper = np.vstack((sine, normal[:-1]))
+    upper = np.empty_like(normal)
+    upper[0] = sine
+    upper[1:] = normal[:-1]
+    if repeats > 1:
+        upper[-1] = normal[-3]  # The substrate follows the last physical layer.
     fresnel = (upper - normal) / (upper + normal)
-    sigma = np.array([layer.roughness_nm for layer in layers] + [stack.substrate_roughness_nm])
+    axis = (-1,) + (1,) * offsets.ndim
+    sigma = np.array([layer.roughness_nm for layer in motif] + [stack.substrate_roughness_nm]).reshape(axis)
     if sigma.any():
         # Névot–Croce acts on the complex reflection amplitude, not its square.
-        exponent = -2 * (k0 * sigma[:, None])**2 * upper * normal
+        exponent = -2 * (k0 * sigma)**2 * upper * normal
         # Two evanescent waves can give exponential growth outside the small-roughness regime.
         if np.any((exponent.real > 1) & (fresnel != 0)):
             raise ValueError("Слишком большая σ для волновой модели. Проверьте шероховатость и αкр.")
         fresnel *= np.exp(np.where(fresnel != 0, exponent, 0))
-    thickness = np.array([layer.thickness_nm for layer in layers])
-    phase = np.exp(1j * k0 * normal[:-1] * thickness[:, None])
+    size = len(stack.layers)
+    thickness = np.array([layer.thickness_nm for layer in stack.layers]).reshape(axis)
+    phase = np.exp(1j * k0 * normal[:size] * thickness)
+    if repeats > 1:
+        normal = np.concatenate([normal[:size]] * repeats + [normal[-1:]])
+        phase = np.concatenate([phase] * repeats)
+        fresnel = np.concatenate([fresnel[:1]] + [fresnel[1:-1]] * (repeats-1)
+                                 + [fresnel[1:size], fresnel[-1:]])
     reflection = fresnel.copy()
     transmission = 1 + fresnel
     if stack.interference:

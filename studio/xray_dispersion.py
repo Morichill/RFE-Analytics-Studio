@@ -3,6 +3,7 @@ import csv
 from collections import Counter
 from dataclasses import dataclass, replace
 from functools import cached_property, lru_cache
+from itertools import islice
 from pathlib import Path
 from types import MappingProxyType
 
@@ -93,6 +94,19 @@ def energy_nodes(wavelength, fwhm_ev, dispersion):
 
 
 _GL_X, _GL_W = np.polynomial.legendre.leggauss(10)
+
+
+def photon_batches(nodes, n_angles, n_layers, cancel):
+    """Keep energy × angle × layer products small, streaming large scans one line at a time."""
+    size = max(1, min(16, 40_000 // (n_angles * n_layers)))
+    iterator = iter(nodes)
+    while True:
+        if cancel is not None and cancel.is_set():
+            raise ValueError("Уточнение остановлено. Исходная структура сохранена.")
+        batch = tuple(islice(iterator, size))
+        if not batch:
+            return
+        yield np.array([item[0] for item in batch]), batch
 
 
 def scan_nodes(centers, fwhm_ev, dispersion):
@@ -340,7 +354,10 @@ class Dispersion:
         return lru_cache(maxsize=128)(self._at_wavelength)
 
     def _at_wavelength(self, wavelength):
-        energy = line_energy(wavelength)
+        return self._at_energy(line_energy(wavelength))
+
+    def _at_energy(self, energy):
+        """Forward factors and corrections at a single energy or a short vector."""
         shared = MappingProxyType({s: self.spectrum(s, energy) for s in self.symbols})
         tables = {None: shared}
         factors = []
@@ -349,6 +366,8 @@ class Dispersion:
                      if self.curve(s, i) is not None or self.shift(s, i)}
             tables[i] = MappingProxyType({**shared, **local}) if local else shared
             mean = self.forward(i, tables[i])
+            if not composition and not np.isscalar(energy):
+                mean = np.full_like(energy, mean, dtype=complex)
             factors.append((mean.real, mean.imag))
         return tables, tuple(factors)
 
@@ -358,11 +377,21 @@ class Dispersion:
     def factors(self, wavelength):
         return self._lookup(wavelength)[1]
 
-    def ratios(self, wavelength, reference):
+    def _reference_factors(self, reference):
         base = np.array(self.factors(reference))
         if np.any(base <= 0):
             raise ValueError("Выберите опорную длину волны с положительными табличными f₁ и f₂.")
-        return np.array(self.factors(wavelength)) / base
+        return base
+
+    def ratios(self, wavelength, reference):
+        return np.array(self.factors(wavelength)) / self._reference_factors(reference)
+
+    def band(self, wavelengths, reference):
+        """Evaluate an energy band in one interpolation per element and layer."""
+        energy = np.array([line_energy(w) for w in wavelengths])
+        tables, factors = self._at_energy(energy)
+        ratios = np.array(factors) / self._reference_factors(reference)[:, :, None]
+        return tables, ratios.transpose(1, 0, 2)
 
 
 def _fractions(counts):

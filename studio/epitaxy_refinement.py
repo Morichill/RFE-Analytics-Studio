@@ -1,10 +1,11 @@
 """Bounded structure refinement for the coherent GIXRD model."""
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from itertools import combinations
 
 import numpy as np
 from scipy.optimize import least_squares
 
+from .fit_profile import ProfileProblem
 from .gixrd_optics import critical_from_density, electron_density
 
 FIELDS = ("thickness_nm", "roughness_nm", "strain_pct")
@@ -96,6 +97,8 @@ class StructureReport:
     differences: tuple[ShiftDifference, ...] = ()
     correlations: np.ndarray | None = None
     clock_information: ClockInformation | None = None
+    residuals: tuple[np.ndarray, ...] = field(default=(), repr=False, compare=False)
+    profile_problem: ProfileProblem | None = field(default=None, repr=False, compare=False)
 
     @property
     def clock(self):
@@ -299,7 +302,8 @@ def _estimates(space, fit, linear_count, calibration_derivative=None, calibratio
     return tuple(estimates), tuple(differences), signed
 
 
-def optimize_stack(space, evaluate, weight, progress, cancel, linear_count=3, calibration=None, timing_weights=None):
+def optimize_stack(space, evaluate, weight, progress, cancel, linear_count=3, calibration=None, timing_weights=None,
+                   *, profile_residual=None):
     """Search common strain/period offsets, then minimize projected residuals with bounds."""
     if len(weight) <= len(space.variables) + linear_count:
         raise ValueError("Для выбранных параметров недостаточно точек. Расширьте диапазон 2θ.")
@@ -325,7 +329,10 @@ def optimize_stack(space, evaluate, weight, progress, cancel, linear_count=3, ca
         return values * weight
 
     def residual(centered):
-        return whiten(-trial(centered + 0.5).difference)
+        item = trial(centered + 0.5)
+        if hasattr(item, "weighted"):
+            return -item.weighted
+        return whiten(-item.difference)
 
     seed = space.initial.copy()
     initial = trial(seed)
@@ -384,14 +391,20 @@ def optimize_stack(space, evaluate, weight, progress, cancel, linear_count=3, ca
         space, fit, linear_count, calibration_derivative if calibration else None,
         calibration.covariance if calibration else None, clock_fraction)
     info = ClockInformation.from_jacobian(fit.jac, space.span[-1]) if space.refine_clock else None
+    problem = None
+    if profile_residual is not None:
+        problem = ProfileProblem(space, fit.x, fit.fun, fit.jac, profile_residual)
     report = StructureReport(estimates, initial.rwp, final.rwp, initial.calculated, calls, differences,
-                             correlations, info)
+                             correlations, info, profile_problem=problem)
     return final, initial, report
 
 
 def refinement_rows(report):
     yield ("initial_Rwp", report.initial_rwp, "refined_Rwp", report.final_rwp,
            "profile_evaluations", report.evaluations)
+    if report.residuals:
+        yield ("weighted_sum_squares", sum(r @ r for r in report.residuals),
+               "observations", sum(len(r) for r in report.residuals))
     if report.clock_information:
         info = report.clock_information
         yield ("clock_information_fraction", info.fraction, "clock_fixed_layers_scale_s", info.conditional_sigma_s,

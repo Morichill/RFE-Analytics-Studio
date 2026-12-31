@@ -19,10 +19,10 @@ from .energy_calibration import (POINT_COLUMNS, ClockSettings, EnergyCalibration
 from .epitaxy_refinement import (OPTICAL_FIELDS, ParameterSpace, StructureReport, optimize_stack, refinement_rows,
                                   update_stack)
 from .file_io import csv_text
-from .gixrd_optics import Layer, Stack, _fields, _index_offsets, _mean_exp, electron_density
+from .gixrd_optics import Layer, Stack, _fields, _index_offsets, _mean_exp, _photon_optics, electron_density
 from .localization import tr
 from .xrr import XrrComparison, XrrFit, XrrInput, XrrProfile
-from .xray_dispersion import Dispersion, energy_nodes, line_energy
+from .xray_dispersion import Dispersion, energy_nodes, line_energy, photon_batches
 
 
 class _NoReflection(ValueError):
@@ -87,6 +87,7 @@ class EpitaxialFit:
     raw_waves: tuple[float, ...] = ()
     timing_sigma: np.ndarray | None = None
     effective_sigma: np.ndarray | None = None
+    point_times_min: np.ndarray | None = None
 
     @property
     def difference(self):
@@ -144,6 +145,7 @@ class ScanComparison:
 class _SeriesEvaluation:
     fits: tuple[EpitaxialFit | XrrFit, ...]
     rwp: float
+    weighted: np.ndarray
 
     @property
     def calculated(self):
@@ -180,22 +182,24 @@ def _slab_mean(a, b, d, top, bottom):
     a and b include propagation phases and attenuation at the bottom and top.
     Smooth only the oscillating part, assuming constant fields over each width.
     """
-    mean = _mean_exp(a, b)
     if not top and not bottom:
-        return mean
+        return _mean_exp(a, b)
     delta = a - b
-    mismatch = delta.imag / d
+    half_q2 = .5 * (delta.imag / d)**2
     if top == bottom:
-        return mean * np.exp(-0.5 * (mismatch * top)**2)
-    correction = (np.exp(a) * np.expm1(-0.5 * (mismatch * bottom)**2)
-                  - np.exp(b) * np.expm1(-0.5 * (mismatch * top)**2))
-    return mean + np.divide(correction, delta, out=np.zeros_like(delta), where=delta != 0)
+        return _mean_exp(a, b) * np.exp(-half_q2 * top**2)
+    # Fold Gaussian smoothing into the endpoints before exponentiation.
+    # _mean_exp divides by the modified difference, so restore the original
+    # denominator. At exact phase match the correction vanishes quadratically.
+    low, high = half_q2 * bottom**2, half_q2 * top**2
+    ratio = np.divide(high - low, delta, out=np.zeros_like(delta), where=delta != 0)
+    return _mean_exp(a - low, b - high) * (1 + ratio)
 
 
 def _slab_integrals(inc, out, j, k0, gz, layer, lower, interference):
     """Depth integrals repeat within a period. The field amplitudes do not."""
     d = layer.thickness_nm
-    vi = 1j * k0 * inc.normal[j, 0] * d
+    vi = 1j * k0 * inc.normal[j] * d
     vo = 1j * k0 * out.normal[j] * d
     phase = -1j * gz * d
     branches = [(vi + vo, 0)]
@@ -207,35 +211,43 @@ def _slab_integrals(inc, out, j, k0, gz, layer, lower, interference):
 def coherent_wave(stack, phases, model, angles, wavelength, primary=None, dispersion=None, *, reflections=None):
     """One wavelength, before resolution convolution and instrument zero shift."""
     x = np.asarray(angles, dtype=float)
+    if reflections is None:
+        reflections = layer_reflections(stack, phases, model.hkl)
+    if dispersion is not None:
+        dispersion = dispersion.for_stack(stack)
+    primary = wavelength if primary is None else primary
+    r, qx, qz, order, coherent, independent = _coherent_photons(
+        stack, model, x, np.array([wavelength]), primary, dispersion, reflections)
+    return EpitaxialWave(wavelength, float(r[0]), qx[0], qz[0], order[0], coherent[0], independent[0])
+
+
+def _coherent_photons(stack, model, x, wavelengths, primary, dispersion, reflections):
+    """Same detector and lattice for a small block of photon energies."""
     alpha = stack.incidence_deg
     beta = x - alpha
     if x.ndim != 1 or not x.size or not np.all((beta > 0) & (x <= 180)):
         raise ValueError("Для GIXRD нужен положительный угол выхода во всём интервале.")
     layers = stack.repeated(model.repeats)
-    if reflections is None:
-        reflections = layer_reflections(stack, phases, model.hkl)
-    if dispersion is not None:
-        dispersion = dispersion.for_stack(stack)
     anomalous = dispersion is not None and dispersion.anomalous
     target = reflections[0].parallel
+    offsets, corrections = _photon_optics(stack, wavelengths, primary, dispersion)
     motif = []
     for i, cell in enumerate(reflections):
-        corrections = dispersion.corrections(wavelength, i) if anomalous else None
-        motif.append((cell.normal * 10, cell.amplitude(corrections) / cell.volume))
-    if max(abs(f) for _, f in motif) < 1e-12:
+        factor = cell.amplitude(corrections[i] if anomalous else None) / cell.volume
+        motif.append((cell.normal * 10, np.asarray(factor).reshape(-1, 1)))
+    if np.any(np.max([abs(f) for _, f in motif], axis=0) < 1e-12):
         raise _NoReflection("Выбранное отражение погашено во всех слоях. Измените hkl.")
-    offsets = _index_offsets(stack, wavelength, wavelength if primary is None else primary, dispersion)
-    k0 = 20 * np.pi / wavelength
+    k0 = 20 * np.pi / wavelengths[:, None]
     inc = _fields(stack, alpha, offsets, k0, model.repeats)
     q_parallel = k0 * (np.cos(np.deg2rad(alpha)) - np.cos(np.deg2rad(beta))) / 10
     q_normal = k0 * (np.sin(np.deg2rad(alpha)) + np.sin(np.deg2rad(beta))) / 10
     envelope = np.exp(-0.5 * ((q_parallel - target) / model.sigma_parallel)**2)
     envelope *= 0.5 * (1 + np.cos(np.deg2rad(x))**2)
-    order = np.zeros_like(x)
-    total = np.zeros_like(x, dtype=complex)
-    independent = np.zeros_like(x)
+    order = np.zeros_like(envelope)
+    total = np.zeros_like(envelope, dtype=complex)
+    independent = np.zeros_like(envelope)
     # Bound temporary matrix size, including for large repeat counts.
-    block = min(8192, 200_000 // len(layers))
+    block = min(8192, 200_000 // (len(layers) * len(wavelengths)))
     for start in range(0, len(x), block):
         part = slice(start, start + block)
         out = _fields(stack, beta[part], offsets, k0, model.repeats)
@@ -249,20 +261,20 @@ def coherent_wave(stack, phases, model, angles, wavelength, primary=None, disper
             if key not in integrals:
                 integrals[key] = _slab_integrals(inc, out, j, k0, gz, layer, lower, stack.interference)
             terms = integrals[key]
-            fi, bi = inc.forward[j, 0], inc.backward[j, 0]
+            fi, bi = inc.forward[j], inc.backward[j]
             fo, bo = out.forward[j], out.backward[j]
             integral = fi * fo * terms[0]
             if stack.interference:
                 integral += fi * bo * terms[1] + bi * fo * terms[2] + bi * bo * terms[3]
             amplitude = f * np.exp(-1j * lattice_phase) * integral
-            total[part] += amplitude
-            independent[part] += abs(amplitude)**2
+            total[:, part] += amplitude
+            independent[:, part] += abs(amplitude)**2
             lattice_phase += gz * layer.thickness_nm
             if j < len(motif):
-                internal = k0 * (inc.normal[j, 0].real + out.normal[j].real)
-                order[part] += (internal - gz) * layer.thickness_nm / (2 * np.pi)
-    return EpitaxialWave(wavelength, float(abs(inc.reflection[0])**2), q_parallel, q_normal, order,
-                         envelope * abs(total)**2, envelope * independent)
+                internal = k0 * (inc.normal[j].real + out.normal[j].real)
+                order[:, part] += (internal - gz) * layer.thickness_nm / (2 * np.pi)
+    return (abs(inc.reflection[:, 0])**2, q_parallel, q_normal, order,
+            envelope * abs(total)**2, envelope * independent)
 
 
 def _resolution_grid(x, stack, model, fwhm, eta, wavelength):
@@ -324,20 +336,25 @@ def simulate_profile(x, stack, phases, model, wavelength, *, fwhm, eta, zero=0, 
             coherent, independent, order = np.zeros((3, len(x)))
             reflectivity = 0.
             response = None
-            for sample, weight, clock in trace.photon_weights(energy_fwhm_ev, dispersion):
-                if cancel is not None and cancel.is_set():
-                    raise ValueError("Уточнение остановлено. Исходная структура сохранена.")
-                raw = coherent_wave(stack, phases, model, grid, sample, primary or wavelength, dispersion,
-                                    reflections=reflections)
-                signal = broaden(raw.coherent, share)
-                coherent += weight * signal
-                if clock is not None:
-                    if response is None:
-                        response = np.zeros_like(clock)
-                    response += clock * signal
-                independent += weight * broaden(raw.independent, share)
-                order += weight * project(raw.order)
-                reflectivity += float(np.mean(weight)) * raw.reflectivity
+            photons = trace.photon_weights(energy_fwhm_ev, dispersion)
+            depth = len(stack.repeated(model.repeats))
+            for samples, batch in photon_batches(photons, len(grid), depth, cancel):
+                reflected, _, _, orders, signals, incoherent = _coherent_photons(
+                    stack, model, grid, samples, primary or wavelength, dispersion, reflections)
+                profiles = fftconvolve(np.stack((signals, incoherent)), kernel[None, None, :],
+                                       mode="same", axes=-1)
+                # The acquisition time belongs to the detector point. Only apply the
+                # per-point weights after angular convolution, in quadrature order.
+                for j, (_, weight, clock) in enumerate(batch):
+                    signal = share * np.maximum(0, project(profiles[0, j]))
+                    coherent += weight * signal
+                    if clock is not None:
+                        if response is None:
+                            response = np.zeros_like(clock)
+                        response += clock * signal
+                    independent += weight * (share * np.maximum(0, project(profiles[1, j])))
+                    order += weight * project(orders[j])
+                    reflectivity += float(np.mean(weight)) * reflected[j]
             # Reciprocal coordinates follow the actual line centre at every detector point.
             q = 2 * np.pi / xray_wavelength(trace.energy / 1000)
             alpha = np.deg2rad(stack.incidence_deg)
@@ -352,14 +369,15 @@ def simulate_profile(x, stack, phases, model, wavelength, *, fwhm, eta, zero=0, 
         if energy_fwhm_ev:
             coherent, independent = np.zeros_like(grid), np.zeros_like(grid)
             reflectivity = 0.
-            for sample, weight in energy_nodes(wave, energy_fwhm_ev, dispersion):
-                if cancel is not None and cancel.is_set():
-                    raise ValueError("Уточнение остановлено. Исходная структура сохранена.")
-                raw = coherent_wave(stack, phases, model, grid, sample, primary or wavelength, dispersion,
-                                    reflections=reflections)
-                coherent += weight * raw.coherent
-                independent += weight * raw.independent
-                reflectivity += weight * raw.reflectivity
+            photons = energy_nodes(wave, energy_fwhm_ev, dispersion)
+            depth = len(stack.repeated(model.repeats))
+            for samples, batch in photon_batches(photons, len(grid), depth, cancel):
+                reflected, _, _, _, signals, incoherent = _coherent_photons(
+                    stack, model, grid, samples, primary or wavelength, dispersion, reflections)
+                for j, (_, weight) in enumerate(batch):
+                    coherent += weight * signals[j]
+                    independent += weight * incoherent[j]
+                    reflectivity += weight * reflected[j]
         else:
             coherent, independent, reflectivity = center.coherent, center.independent, center.reflectivity
         waves.append(EpitaxialWave(wave, reflectivity, project(center.q_parallel), project(center.q_normal),
@@ -369,17 +387,19 @@ def simulate_profile(x, stack, phases, model, wavelength, *, fwhm, eta, zero=0, 
 
 def fit_epitaxy(scan, phases, geometry, model, wavelength, *, fwhm, eta, zero=0,
                 wavelength2=None, ratio=0.5, poisson=True, limits=None, variables=(), progress=None, cancel=None,
-                dispersion=None, energy_fwhm_ev=0., calibration=None, time_min=None, timeline=None):
+                dispersion=None, energy_fwhm_ev=0., calibration=None, time_min=None, timeline=None,
+                capture_profile=False):
     entry = ScanInput("", scan, geometry.incidence_deg, energy_fwhm_ev=energy_fwhm_ev, calibration=calibration,
                       time_min=time_min, timeline=timeline)
     return fit_epitaxy_series((entry,), phases, geometry, model, wavelength,
                               fwhm=fwhm, eta=eta, zero=zero, wavelength2=wavelength2, ratio=ratio, poisson=poisson,
-                              limits=limits, variables=variables, progress=progress, cancel=cancel, dispersion=dispersion)
+                              limits=limits, variables=variables, progress=progress, cancel=cancel, dispersion=dispersion,
+                              capture_profile=capture_profile)
 
 
 def fit_epitaxy_series(scans, phases, geometry, model, wavelength, *, fwhm, eta, zero=0,
                        wavelength2=None, ratio=0.5, poisson=True, limits=None, variables=(), progress=None,
-                       cancel=None, xrr=(), dispersion=None):
+                       cancel=None, xrr=(), dispersion=None, capture_profile=False):
     """Fit shared geometry with independent scales and backgrounds for GIXRD and specular XRR."""
     scans = tuple(scans)
     xrr = tuple(xrr)
@@ -484,11 +504,11 @@ def fit_epitaxy_series(scans, phases, geometry, model, wavelength, *, fwhm, eta,
     norm = np.linalg.norm(observations * weights)
     covariance = None
 
-    def check_cancelled():
-        if cancel is not None and cancel.is_set():
+    def check_cancelled(stop=cancel):
+        if stop is not None and stop.is_set():
             raise ValueError("Уточнение остановлено. Исходная структура сохранена.")
 
-    def scan_profile(item, stack, reflections, optics, primary, scale, perturbation=0.):
+    def scan_profile(item, stack, reflections, optics, primary, scale, perturbation=0., stop=cancel):
         entry, x, y, weight, grid, raw, raw2, share, minutes = item
         if entry.calibration is not None:
             entry = replace(entry, calibration=scale)
@@ -499,9 +519,10 @@ def fit_epitaxy_series(scans, phases, geometry, model, wavelength, *, fwhm, eta,
         waves = simulate_profile(x, optical, phases, model, wave, fwhm=fwhm, eta=eta, zero=zero,
                                  wavelength2=wave2, ratio=share, resolution=grid, primary=primary,
                                  dispersion=optics, reflections=reflections,
-                                 energy_fwhm_ev=entry.energy_fwhm_ev, cancel=cancel, traces=traces)
+                                 energy_fwhm_ev=entry.energy_fwhm_ev, cancel=stop, traces=traces)
         fit = _project_profile(x, y, weight, waves, optical, model, zero, fwhm, eta, share)
         return replace(fit, energy_fwhm_ev=entry.energy_fwhm_ev, calibration=entry.calibration,
+                       point_times_min=minutes.minutes if minutes is not None else None,
                        time_min=entry.time_min, raw_waves=(raw, raw2) if raw2 else (raw,))
 
     def shifted(offset_s):
@@ -509,9 +530,9 @@ def fit_epitaxy_series(scans, phases, geometry, model, wavelength, *, fwhm, eta,
             return calibration
         return replace(calibration, clock=replace(clock, offset_s=offset_s))
 
-    def evaluate(stack, perturbation=0., *, offset_s=None):
+    def evaluate(stack, perturbation=0., *, offset_s=None, stop=cancel):
         fits = []
-        check_cancelled()
+        check_cancelled(stop)
         scale = shifted(offset_s)
         primary = wavelength
         if (perturbation or clock.refine) and scans[0].calibration:
@@ -524,13 +545,13 @@ def fit_epitaxy_series(scans, phases, geometry, model, wavelength, *, fwhm, eta,
         reflections = layer_reflections(stack, phases, model.hkl)
         optics = dispersion.for_stack(stack) if dispersion is not None else None
         for item in prepared:
-            check_cancelled()
+            check_cancelled(stop)
             try:
-                fits.append(scan_profile(item, stack, reflections, optics, primary, scale, perturbation))
+                fits.append(scan_profile(item, stack, reflections, optics, primary, scale, perturbation, stop))
             except ValueError as exc:
                 raise _scan_error(item[0], exc) from exc
         for profile in xrr_profiles:
-            check_cancelled()
+            check_cancelled(stop)
             try:
                 if perturbation or clock.refine:
                     fixed_weight, resolution = profile.weight, profile.resolution
@@ -539,14 +560,14 @@ def fit_epitaxy_series(scans, phases, geometry, model, wavelength, *, fwhm, eta,
                                          perturbation=perturbation)
                     profile.weight = fixed_weight
                     profile.resolution = resolution
-                fits.append(profile.fit(stack, model.repeats, dispersion=optics, cancel=cancel))
+                fits.append(profile.fit(stack, model.repeats, dispersion=optics, cancel=stop))
             except ValueError as exc:
                 raise ValueError(f"{profile.data.name} · XRR · {tr(str(exc))}") from exc
         if covariance is not None:
             fits = _correlated_profiles(fits, observations, weights, covariance)
         residual = np.concatenate([fit.difference for fit in fits])
-        combined = np.linalg.norm(covariance.whiten(residual) if covariance else residual * weights) / norm
-        return _SeriesEvaluation(tuple(fits), float(combined))
+        weighted = covariance.whiten(residual) if covariance else residual * weights
+        return _SeriesEvaluation(tuple(fits), float(np.linalg.norm(weighted) / norm), weighted)
 
     def timing_weights(result):
         # Freeze the predicted clock variance from the preliminary solution.
@@ -569,10 +590,21 @@ def fit_epitaxy_series(scans, phases, geometry, model, wavelength, *, fwhm, eta,
             start += len(w)
         return covariance if covariance else sigma * weights
 
+    def profile_residual(unit, stop):
+        # Reuse the exact angular grids and frozen noise model of the final
+        # fit. Reconstructing the series here would re-estimate the weights.
+        offset = float(space.decode(unit)[-1]) if space.refine_clock else None
+        result = evaluate(space.geometry(unit), offset_s=offset, stop=stop)
+        if any(f.scale <= 0 for f in result.fits):
+            raise ValueError("При этом значении один из сканов теряет положительный вклад сигнала.")
+        return -result.weighted
+
     if space:
         linear_count = 3 * len(scans) + 2 * len(xrr)
         final, initial, report = optimize_stack(space, evaluate, weights, progress, cancel, linear_count, calibration,
-                                                timing_weights)
+                                                timing_weights, profile_residual=profile_residual if capture_profile else None)
+        cuts = np.cumsum([len(f.observed) for f in final.fits[:-1]], dtype=int)
+        report = replace(report, residuals=tuple(np.split(final.weighted, cuts)))
     else:
         final = initial = evaluate(geometry)
         if timing_weights(final) is not None:
