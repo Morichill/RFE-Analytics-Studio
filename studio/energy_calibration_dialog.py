@@ -13,6 +13,7 @@ from .energy_calibration import (ClockSettings, EnergyCalibration, EnergyTrace, 
                                  locate_edge, point_values, read_points, read_reference)
 from .localization import tr
 from .localized_widgets import PlotWidget, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QLineEdit, QTabWidget
+from .reference_audit_dialog import ReferenceAuditDialog
 from .widgets import button, label
 from .xray_dispersion import MAX_EV, line_energy
 
@@ -372,6 +373,7 @@ class ScanClockDialog(QDialog):
 class CalibrationDialog(QDialog):
     def __init__(self, parent):
         super().__init__(parent)
+        self.pool = parent.pool
         self.setWindowTitle("Калибровка энергии по эталону")
         self.resize(1080, min(820, self.screen().availableGeometry().height() - 52))
         entries = [*parent.scans, *parent.xrr]
@@ -401,6 +403,8 @@ class CalibrationDialog(QDialog):
         self.name.setPlaceholderText("Название и номер образца")
         self.name.setAccessibleName("Эталон")
         head.addWidget(self.name, 1)
+        self.audit = action(head, "Проверить эталон…", self.audit_reference)
+        self.audit.setToolTip("Исключить каждую точку по очереди и проверить прогноз по остальным. Исходные данные сохранятся.")
         root.addLayout(head)
         self.tabs = QTabWidget()
         one = QWidget()
@@ -529,6 +533,17 @@ class CalibrationDialog(QDialog):
         value = self.times[index].value()
         return value if value >= 0 else None
 
+    def audit_reference(self):
+        if not isinstance(self.model, MultiPointCalibration):
+            return
+        dialog = ReferenceAuditDialog(self, self.model)
+        if dialog.exec() and dialog.selected_index is not None:
+            grid = self.points.grid
+            grid.setCurrentCell(dialog.selected_index, 0)
+            grid.scrollToItem(grid.currentItem(), QAbstractItemView.ScrollHint.PositionAtCenter)
+            grid.setFocus()
+        dialog.deleteLater()
+
     def preview_correlation(self):
         try:
             window = CorrelationDialog(self)
@@ -606,6 +621,8 @@ class CalibrationDialog(QDialog):
         self.model = None
         self.summary.clear()
         multi = self.tabs.currentIndex() == 1
+        self.audit.setVisible(multi)
+        self.audit.setEnabled(False)
         drifting = multi and self.points.drift.isChecked()
         self.grid.setColumnHidden(3, not multi)
         self.grid.setColumnHidden(5, not drifting)
@@ -626,6 +643,7 @@ class CalibrationDialog(QDialog):
             name = self.name.text().strip()
             if multi:
                 cal = self.points.model()
+                self.audit.setEnabled(True)
             else:
                 cal = EnergyCalibration(name, self.measured.value(), self.reference.value(),
                                         self.measured_sigma.value(), self.reference_sigma.value(), self.source)
