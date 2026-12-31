@@ -82,6 +82,9 @@ jobs:
       - name: Test PDF-2, XRD and SAED on simulator
         run: python -m unittest discover -s tests -p test_diffraction.py -v
       - name: Test CIF, Rietveld refinement and semiconductor barriers on simulator
+        # Stop on the first failed suite, including on Windows where a later
+        # successful Python command otherwise masks the earlier exit code.
+        shell: bash
         run: |
           python -m unittest discover -s tests -p test_rietveld.py -v
           python -m unittest discover -s tests -p test_gixrd_optics.py -v
