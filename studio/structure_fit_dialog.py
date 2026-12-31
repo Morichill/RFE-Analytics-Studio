@@ -68,6 +68,7 @@ class StructureFitDialog(CalculationDialog):
         self.stop_event = Event()
         self.progress = None
         self.fit = None
+        self.profile_cache = None
         self.inputs = []
         self.pending_close = False
         previous = parent.refinement
@@ -255,14 +256,20 @@ class StructureFitDialog(CalculationDialog):
         self.status = label("", "secondary")
         self.status.setWordWrap(True)
         root.addWidget(self.status)
+        self.analysis = QWidget()
+        checks = QHBoxLayout(self.analysis)
+        checks.setContentsMargins(0, 0, 0, 0)
+        checks.addWidget(label("Диагностика результата"))
+        checks.addStretch()
+        self.residuals = action(checks, "Невязки…", self.show_residuals)
+        self.uncertainty = action(checks, "Вклады в 1σ…", self.show_uncertainty)
+        self.diagnostics = action(checks, "Связи параметров…", self.show_diagnostics)
+        self.profile_button = action(checks, "Профиль Δχ²…", self.show_profile)
+        root.addWidget(self.analysis)
         footer = QHBoxLayout()
         self.close_button = action(footer, "Отмена", self.reject)
         self.stop = action(footer, "Остановить", self.request_stop)
         self.stop.hide()
-        self.uncertainty = action(footer, "Вклады в 1σ…", self.show_uncertainty)
-        self.uncertainty.hide()
-        self.diagnostics = action(footer, "Связи параметров…", self.show_diagnostics)
-        self.diagnostics.hide()
         footer.addStretch()
         self.run_button = action(footer, "Уточнить", self.run, "primary")
         self.apply = action(footer, "Применить результат", self.accept)
@@ -336,6 +343,43 @@ class StructureFitDialog(CalculationDialog):
         dialog = FitDiagnosticsDialog(self, self.fit.refinement)
         dialog.exec()
         dialog.deleteLater()
+
+    def show_residuals(self):
+        from .residual_dialog import ResidualDialog
+        dialog = ResidualDialog(self, self.fit)
+        dialog.exec()
+        dialog.deleteLater()
+
+    def show_profile(self):
+        from .profile_dialog import ProfileDialog
+        dialog = ProfileDialog(self, self.fit.refinement, self.profile_cache)
+        accepted = dialog.exec()
+        self.profile_cache = dialog.cache
+        if accepted and dialog.start_values:
+            self.use_profile_start(dialog.start_values)
+        dialog.deleteLater()
+
+    def use_profile_start(self, values):
+        report = self.fit.refinement
+        starts = {(e.variable.layer, e.variable.field): x
+                  for e, x in zip(report.estimates, values, strict=True)}
+        if report.clock:
+            clock = replace(self.series_clock(), offset_s=starts[None, "clock_offset_s"])
+
+            def rebase(scan):
+                if scan.calibration is None:
+                    return scan
+                return replace(scan, calibration=replace(scan.calibration, clock=clock))
+
+            self.scans = list(map(rebase, self.scans))
+            self.xrr = list(map(rebase, self.xrr))
+        for variable, selected, initial, *_ in self.inputs:
+            if selected.isChecked():
+                with QSignalBlocker(initial):
+                    initial.setValue(starts[variable.layer, variable.field])
+        self.invalidate()
+        self.show_scan()
+        self.status.setText("Старт взят из профиля. Нажмите «Уточнить» для новой подгонки.")
 
     def show_uncertainty(self):
         from .energy_calibration_dialog import UncertaintyDialog
@@ -532,8 +576,8 @@ class StructureFitDialog(CalculationDialog):
         self.invalidate()
 
     def invalidate(self):
-        self.uncertainty.hide()
-        self.diagnostics.hide()
+        self.analysis.hide()
+        self.profile_cache = None
         self.grid.horizontalHeaderItem(6).setText("1σ")
         self.reference_label.setText(f"λ₁ = {self.primary:.8g} Å")
         count_cal = sum(e.calibration is not None for e in (*self.scans, *self.xrr))
@@ -757,7 +801,7 @@ class StructureFitDialog(CalculationDialog):
         self.stop.setEnabled(True)
         self.stop.show()
         self.run_button.setEnabled(False)
-        params = dict(self.params, geometry=geometry, variables=variables,
+        params = dict(self.params, geometry=geometry, variables=variables, capture_profile=True,
                       cancel=self.stop_event, progress=self.record_progress, xrr=tuple(self.xrr), dispersion=dispersion)
         scans = tuple(self.scans)
         self.start("Уточнение структуры…", lambda: fit_epitaxy_series(scans, self.phases, **params), self.present)
@@ -798,6 +842,9 @@ class StructureFitDialog(CalculationDialog):
             return
         self.fit = fit
         report = fit.refinement
+        self.residuals.setVisible(bool(report.residuals))
+        self.profile_button.setVisible(report.profile_problem is not None)
+        self.analysis.show()
         calibrated = any(e.calibration is not None for e in report.estimates)
         self.uncertainty.setVisible(calibrated)
         self.diagnostics.setVisible(len(report.estimates) > 1 or report.clock is not None)
