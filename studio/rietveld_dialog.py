@@ -272,8 +272,9 @@ class RietveldDialog(CalculationDialog):
             self.invalidate()
 
     def demo(self, film=False, gixrd=False, stack=False, epitaxy=False, energies=False, edge=False, shifts=False,
-             calibrated=False, drift=False, timed=False, exposure=False):
+             calibrated=False, drift=False, timed=False, exposure=False, clock_demo=False):
         film = film or gixrd
+        exposure = exposure or clock_demo
         timed = timed or exposure
         drift = drift or timed
         calibrated = calibrated or drift
@@ -288,7 +289,7 @@ class RietveldDialog(CalculationDialog):
                 from .epitaxy import simulated_edge_series, simulated_energy_series, simulated_superlattice
                 if timed:
                     from .epitaxy import simulated_shift_series
-                    return simulated_shift_series(timed=True, exposure=exposure)
+                    return simulated_shift_series(timed=True, exposure=exposure, clock_demo=clock_demo)
                 if drift:
                     from .epitaxy import simulated_drift_series
                     return simulated_drift_series()
@@ -334,6 +335,8 @@ class RietveldDialog(CalculationDialog):
                 name = "Симулятор · SiGe (113) · дрейф внутри скана · независимый дублет Cu Kα"
             if exposure:
                 name = "Симулятор · SiGe (113) · экспозиция и погрешность времени"
+            if clock_demo:
+                name = "Симулятор · SiGe (113) · сдвиг часов +24 с · корреляция меток 0,6"
             self.set_scan(scan, name, scan.wavelength)
             if film or stack or epitaxy:
                 self.set_doublet(scan.doublet)
@@ -471,12 +474,13 @@ class RietveldDialog(CalculationDialog):
             return
         editor = StructureFitDialog(self, params)
         if editor.exec() and editor.fit is not None:
-            self.extra_gixrd_scans = tuple(editor.scans[1:])
-            self.energy_fwhm_ev = editor.scans[0].energy_fwhm_ev
-            self.energy_calibration = editor.scans[0].calibration
-            self.scan_time_min = editor.scans[0].time_min
-            self.scan_timeline = editor.scans[0].timeline
-            self.xrr_scans = tuple(editor.xrr)
+            scans, xrr = editor.result_entries()
+            self.extra_gixrd_scans = tuple(scans[1:])
+            self.energy_fwhm_ev = scans[0].energy_fwhm_ev
+            self.energy_calibration = scans[0].calibration
+            self.scan_time_min = scans[0].time_min
+            self.scan_timeline = scans[0].timeline
+            self.xrr_scans = tuple(xrr)
             dispersion = editor.fit.dispersion
             self.dispersion_formula = dispersion.substrate_formula if dispersion is not None else None
             self.anomalous = dispersion.anomalous if dispersion is not None else True
@@ -494,13 +498,21 @@ class RietveldDialog(CalculationDialog):
         if self.film.epitaxial:
             from .epitaxy import fit_epitaxy
 
+            # A single-profile redraw must reuse the series offset. Only the joint
+            # refinement dialog may estimate it again from the selected scans.
+            calibration = self.energy_calibration
+            clock = getattr(calibration, "clock", None)
+            if clock:
+                timed = self.scan_timeline and self.scan_timeline.has_uncertainty
+                calibration = replace(calibration, clock=replace(clock, refine=False, rho=clock.rho if timed else 0.))
+
             def work():
                 from .xray_dispersion import Dispersion
                 dispersion = (Dispersion.from_stack(params["geometry"], phases, self.dispersion_formula,
                                                     anomalous=self.anomalous, curves=self.correction_curves)
                               if self.dispersion_formula is not None else None)
                 return fit_epitaxy(scan, phases, **params, dispersion=dispersion, energy_fwhm_ev=self.energy_fwhm_ev,
-                                   calibration=self.energy_calibration, time_min=self.scan_time_min,
+                                   calibration=calibration, time_min=self.scan_time_min,
                                    timeline=self.scan_timeline)
 
             self.start("Расчёт сверхрешётки…", work, self.present)
@@ -576,6 +588,9 @@ class RietveldDialog(CalculationDialog):
             self.status.setText(tr("Уточнено параметров {0} · Rwp {1} → {2}.").format(
                 len(report.estimates), f"{report.initial_rwp:.3%}", f"{report.final_rwp:.3%}") + " " +
                 tr("Проверьте предупреждения в «Уточнить слои…»." if report.warning else "Результат применён."))
+            if report.clock:
+                sigma = f" ± {report.clock.stderr:.3g}" if report.clock.stderr is not None else ""
+                self.status.setText(self.status.text() + f"  ·  Δt = {report.clock.value:+.5g}{sigma} s")
         if result.xrr:
             self.metrics.setText(tr("Основной скан · {0}").format(self.metrics.text()))
             self.status.setText(f"GIXRD {len(result.scans)} + XRR {len(result.xrr)} · {self.status.text()}")

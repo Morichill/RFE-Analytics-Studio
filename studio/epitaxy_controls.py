@@ -52,6 +52,8 @@ class EpitaxyControls(QWidget):
         self.timed_demo.setToolTip("Нелинейный дрейф по 15 точкам, прямой и обратный ход скана.")
         self.exposure_demo = action(examples, "Экспозиция", lambda: dialog.demo(exposure=True))
         self.exposure_demo.setToolTip("Усреднение сигнала за время экспозиции и погрешность меток времени для GIXRD и XRR.")
+        self.clock_demo = action(examples, "Часы", lambda: dialog.demo(clock_demo=True))
+        self.clock_demo.setToolTip("Общий сдвиг часов +24 с и корреляция ошибок меток 0,6 в серии GIXRD и XRR.")
         root.addLayout(examples)
         self.active.toggled.connect(self.toggle)
         dialog.film.mode.currentIndexChanged.connect(self.mode_changed)

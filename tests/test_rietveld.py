@@ -574,6 +574,112 @@ C 0.1 0.2 0.3 0.5 0.01
         dialog.set_scan(dialog.scan, "replacement", dialog.wave.value())
         self.assertEqual(dialog.xrr_scans, ())
 
+    def test_joint_clock_offset_and_correlated_timestamps_on_simulator(self):
+        from studio.energy_calibration_dialog import CalibrationDialog, UncertaintyDialog
+        from studio.structure_fit_dialog import StructureFitDialog
+        dialog, root, wait = self.simulator_dialog("en")
+        dialog.epitaxy.clock_demo.click()
+        wait()
+        original = dialog.extra_gixrd_scans[0].timeline
+
+        def calibrate(window):
+            controls = window.points
+            self.assertTrue(controls.refine_clock.isChecked())
+            self.assertEqual(controls.rho.value(), .6)
+            self.assertEqual(controls.scope.currentText(), "Across the series")
+            controls.scope.setCurrentIndex(1)
+            self.assertTrue(window.calibration.clock.per_scan)
+            controls.scope.setCurrentIndex(0)
+            controls.upper.setValue(60.)
+            self.assertFalse(window.apply.isEnabled())
+            self.assertIn("clock offset bounds", window.status.text())
+            controls.refine_clock.click()
+            self.assertFalse(controls.upper.isEnabled())
+            self.assertTrue(window.apply.isEnabled(), window.status.text())
+            controls.upper.setValue(45.)
+            controls.refine_clock.click()
+            self.assertTrue(window.apply.isEnabled(), window.status.text())
+            window.apply.click()
+            return window.result()
+
+        def inspect(window):
+            self.assertEqual(window.grid.item(2, 0).text(), "Whole series")
+            self.assertEqual(window.grid.item(2, 1).text(), "Clock offset, s")
+            self.assertGreater(float(window.grid.item(2, 5).text()), 0)
+            window.accept()
+            return window.result()
+
+        def fit(editor):
+            with patch.object(CalibrationDialog, "exec", calibrate):
+                editor.edit_calibration()
+            editor.run_button.click()
+            until = monotonic() + 600
+            while editor.timer.isActive() and monotonic() < until:
+                QApplication.processEvents()
+                sleep(.01)
+            self.assertTrue(editor.apply.isEnabled(), editor.status.text())
+            report = editor.fit.refinement
+            self.assertIn("Δt", editor.summary.text())
+            self.assertEqual(report.clock.status, "ok")
+            self.assertAlmostEqual(report.clock.value, 24., delta=5.)
+            self.assertGreater(report.clock.timing, 0.)
+            self.assertLess(report.clock.stderr, 5.)
+            self.assertLess(report.final_rwp, .001)
+            for item, actual in zip(report.estimates[:2], (-1.35, 1.75), strict=True):
+                self.assertAlmostEqual(item.value, actual, delta=.01)
+            for item in (*report.estimates, *report.differences):
+                self.assertAlmostEqual(item.stderr**2, item.statistical**2 + item.calibration**2 + item.timing**2)
+            self.assertEqual(editor.series_clock().offset_s, 0.)
+            with patch.object(UncertaintyDialog, "exec", inspect):
+                editor.show_uncertainty()
+            editor.apply.click()
+            return editor.result()
+
+        with patch.object(StructureFitDialog, "exec", fit):
+            dialog.refine_structure()
+        report = dialog.refinement.refinement
+        self.assertIsNone(dialog.energy_calibration)
+        self.assertEqual(original, dialog.extra_gixrd_scans[0].timeline)
+        for s in (*dialog.extra_gixrd_scans, *dialog.xrr_scans):
+            self.assertEqual(s.calibration.clock.offset_s, report.clock.value)
+            self.assertEqual(s.calibration.clock.rho, .6)
+        saved = root / "clock.csv"
+        with patch("studio.rietveld_dialog.QFileDialog.getSaveFileName", return_value=(str(saved), "")):
+            dialog.export.click()
+        with saved.open(encoding="utf-8-sig", newline="") as stream:
+            rows = list(csv.reader(stream, delimiter=";"))
+        clock = next(row for row in rows if row[:1] == ["clock_offset_s"])
+        self.assertEqual(float(clock[1]), report.clock.value)
+        self.assertEqual(clock[clock.index("correlation_scope")+1], "series")
+        self.assertEqual(float(clock[clock.index("timestamp_correlation")+1]), .6)
+        headers = [i for i, row in enumerate(rows) if "corrected_time_min" in row and "observed" in row]
+        self.assertEqual(len(headers), 4)
+        for i in headers:
+            point = dict(zip(rows[i], rows[i+1], strict=True))
+            self.assertAlmostEqual(60*(float(point["corrected_time_min"]) - float(point["time_min"])),
+                                   report.clock.value)
+        reopen = StructureFitDialog(dialog, dialog.profile_params())
+        self.assertEqual(reopen.series_clock().offset_s, report.clock.value)
+        reopen.reject()
+
+        # Redrawing just one calibrated scan must not re-estimate the shared offset.
+        data = dialog.extra_gixrd_scans[0]
+        geometry, model = dialog.refinement.geometry, dialog.refinement.model
+        dialog.set_scan(data.scan, data.name, data.scan.wavelength)
+        dialog.film.set_stack(replace(geometry, incidence_deg=data.incidence_deg))
+        dialog.epitaxy.set_model(model)
+        dialog.dispersion_formula = "Si"
+        dialog.energy_calibration = data.calibration
+        dialog.scan_timeline = data.timeline
+        dialog.scan_time_min = data.time_min
+        dialog.energy_fwhm_ev = data.energy_fwhm_ev
+        dialog.calculate.click()
+        wait()
+        self.assertIsNotNone(dialog.refinement, dialog.status.text())
+        self.assertIsNone(dialog.refinement.refinement)
+        self.assertEqual(dialog.refinement.calibration.clock.offset_s, report.clock.value)
+        self.assertTrue(dialog.energy_calibration.clock.refine)
+
     def test_exposure_timing_simulator_csv_and_uncertainty(self):
         from studio.energy_calibration_dialog import CalibrationDialog, ScanClockDialog, UncertaintyDialog
         from studio.structure_fit_dialog import StructureFitDialog

@@ -200,9 +200,23 @@ For nonzero FWHM Studio integrates the spectrum with Gaussian weights per point.
 
 Studio averages calculated intensity over a uniform shutter interval. For unequal durations normalize intensities and their uncertainties per unit time before import. With quadratic drift coefficient q, the mean energy differs from the midpoint energy by `q · (T²/12 + u²)` with duration T and timing uncertainty u in minutes. The intensity calculation follows the energy dependence of the profile over the interval, including both doublet components.
 
-Timestamp errors are independent Gaussian errors across points. The two lines of each point share a timestamp error. Reference times are assumed exact. Correct any common clock offset before import. After a preliminary fit Studio adds the timing contribution to the measurement variance and refines again with fixed weights. The shared scale calibration contributes separately to parameter uncertainty.
+By default timestamp errors are independent Gaussian errors across points. The two lines of each point share a timestamp error. Reference times are assumed exact. After a preliminary fit Studio accounts for signal variation due to timing errors and refines again with fixed weights. The shared scale calibration contributes separately to parameter uncertainty.
 
 The CSV summary reports the energy at the scan midpoint. For scans using exposure or timing uncertainty the profile rows include mean energy, `exposure_s`, `time_1sigma_s`, separate scale and timing terms, `signal_timing_1sigma` for the final model and `effective_1sigma` used for the second fit. Look for `timing_1sigma` and `timing_1sigma_eV` in the parameter and contrast tables.
+
+#### Clock offset and timestamp correlation
+
+1. Open **Superlattice → Clock → Refine layers… → Calibration… → Multiple points**. The example uses two GIXRD scans and two XRR scans near the Ge edge. The Cu Kα control stays on its own scale. Reference times and recorded timestamps remain unchanged.
+2. Enable **Time drift**. A positive offset adds time to the recorded value. With Δt = +24 s, a reading at 10.0 min uses the reference scale at 10.4 min. For a known correction set **Δt, s** and clear **Refine clock offset**.
+3. To refine the offset, check this box and enter the start and bounds in seconds. Both bounds must keep every exposure including the ±3σ margin inside the reference time range. You can leave all layer parameters fixed.
+4. Set timestamp 1σ in **Within scan**. Choose **Across the series** for correlated errors across GIXRD and XRR, or **Within each scan** when the random clock error resets independently for each acquisition. Both modes use one Δt. Specify ρ from your timing data. At ρ = 0 errors are independent. At ρ = 1 timestamps in a group share one deviation expressed in units of their individual 1σ.
+5. Click **Apply → Refine → 1σ breakdown…**. The **Whole series** row gives the offset and its uncertainty contributions in seconds. The simulator uses Δt = +24 s, ρ = 0.6 and layer shifts of −1.35 and +1.75 eV. Noise affects the recovered values. **Apply result** retains the fitted offset as the next starting value. Keep using the original timestamps.
+
+Zero energy drift makes the clock offset unobservable. At nearly constant drift rates the effect of Δt may resemble a chemical shift. Check for strong parameter correlations, weak sensitivity and active bounds. Include scans from different times and drift rates. The fit omits symmetric 1σ estimates at active bounds and for singular solutions.
+
+Pairwise time covariance for distinct points in one group is `ρ · uᵢ · uⱼ`. Correlation is constant between 0 and 1 within the group, independent of elapsed time. The intensity covariance preserves the sign and nonlinearity of the response. The four nonconstant [Hermite modes](https://www.colibri.udelar.edu.uy/jspui/bitstream/20.500.12008/30382/1/uy24-20127.pdf#page=68) contribute factors of ρ, ρ², ρ³ and ρ⁴. The joint fit including background and scale uses a [covariance-weighted residual](https://docs.scipy.org/doc/scipy/reference/generated/scipy.optimize.curve_fit.html). Overall Rwp includes the full covariance. Individual scan metrics use the marginal uncertainties.
+
+CSV fields include `clock_offset_s`, `clock_1sigma_s`, `clock_status`, `timestamp_correlation` and `correlation_scope`. Profile rows keep the recorded `time_min` and the reference-scale `corrected_time_min`. Offset uncertainty is reported once for the series. Joint parameter uncertainties already include the effect of fitting Δt.
 
 #### Mass fraction uncertainties
 

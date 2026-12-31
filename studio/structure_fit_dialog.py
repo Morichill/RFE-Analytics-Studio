@@ -24,7 +24,8 @@ from .xray_dispersion import Dispersion, xray_energy
 
 
 _NAMES = {"thickness_nm": "t, нм", "roughness_nm": "σ, нм", "strain_pct": "ε⊥, %",
-          "density_e_a3": "ρₑ, e/Å³", "mu_cm": "μ, см⁻¹", "edge_shift_ev": "ΔE, эВ"}
+          "density_e_a3": "ρₑ, e/Å³", "mu_cm": "μ, см⁻¹", "edge_shift_ev": "ΔE, эВ",
+          "clock_offset_s": "Сдвиг часов, с"}
 _STATUS = {
     "ok": "Уточнено",
     "weak": "Слабая чувствительность",
@@ -336,6 +337,8 @@ class StructureFitDialog(CalculationDialog):
         dialog.deleteLater()
 
     def identify(self, variable):
+        if variable.field == "clock_offset_s":
+            return tr("Вся серия")
         if variable.layer is None:
             return tr("Подложка")
         phase = self.geometry.layers[variable.layer].phase
@@ -557,10 +560,27 @@ class StructureFitDialog(CalculationDialog):
             if not active and not shift:
                 with QSignalBlocker(boxes[0]):
                     boxes[0].setValue(variable.value(self.geometry, self.primary))
-        self.run_button.setEnabled(count > 0)
+        clock = self.series_clock()
+        self.run_button.setEnabled(count > 0 or bool(clock and clock.refine))
         self.summary.setText(tr("Выбрано {0} из {1} · остальные параметры фиксированы.").format(count, visible))
+        if clock and clock.refine:
+            self.summary.setText(self.summary.text() + "  " + tr("Уточняется общий сдвиг часов от {0} до {1} с.").format(
+                f"{clock.lower_s:g}", f"{clock.upper_s:g}"))
         self.status.setText("Укажите старт и границы. Изменения попадут в структуру после применения результата.")
         self.show_scan()
+
+    def series_clock(self):
+        return next((s.calibration.clock for s in (*self.scans, *self.xrr) if hasattr(s.calibration, "clock")), None)
+
+    def result_entries(self):
+        # Keep the original start and raw times in the editor until the user applies the fit.
+        if not self.fit or not self.fit.refinement.clock:
+            return self.scans, self.xrr
+        scale = next(s.calibration for s in (*self.scans, *self.xrr) if s.calibration)
+        scale = replace(scale, clock=replace(scale.clock, offset_s=self.fit.refinement.clock.value))
+        def corrected(entries):
+            return [replace(e, calibration=scale) if e.calibration else e for e in entries]
+        return corrected(self.scans), corrected(self.xrr)
 
     def show_scan(self):
         index = self.scan_picker.currentIndex()
@@ -575,7 +595,8 @@ class StructureFitDialog(CalculationDialog):
         self.clear_curves.setVisible(spectral and bool(self.correction_curves))
         self.compare.setEnabled(spectral and self.anomalous.isChecked() and not is_xrr and self.fit is not None)
         self.detector_settings.setVisible(spectral and not is_xrr and index > 0)
-        data = self.xrr[index - len(self.scans)] if is_xrr else self.scans[index]
+        scans, xrr = self.result_entries()
+        data = xrr[index - len(scans)] if is_xrr else scans[index]
         wave = data.effective_wavelength(self.wavelength) if index else self.wavelength
         with QSignalBlocker(self.scan_wave):
             self.scan_wave.setValue((data.wavelength or 0) if index else self.wavelength)
@@ -591,7 +612,7 @@ class StructureFitDialog(CalculationDialog):
             try:
                 offset, sigma = data.calibration.correction(energy, data.time_min)
                 clock = data.timeline if getattr(data.calibration, "drift", False) else None
-                stamp = f" · t = {data.time_min:g} min" if clock else ""
+                stamp = f" · t = {data.time_min + data.calibration.clock.offset_s / 60:g} min" if clock else ""
                 self.scan_energy.setText(f"→ {energy + offset:.4f} ± {sigma:.3g} eV{stamp}")
             except ValueError as exc:
                 self.scan_energy.setText("⚠ " + tr("Калибровка…"))
@@ -702,7 +723,8 @@ class StructureFitDialog(CalculationDialog):
         from .edge_scan import series_lines
         try:
             geometry = self.fit.geometry if self.fit is not None else self.starting_point()[0]
-            lines = tuple(series_lines(self.scans, self.xrr, self.wavelength, self.params["wavelength2"]))
+            scans, xrr = self.result_entries()
+            lines = tuple(series_lines(scans, xrr, self.wavelength, self.params["wavelength2"]))
             viewer = EdgeDialog(self, geometry, self.phases, self.model, self.dispersion(geometry), lines)
         except ValueError as exc:
             self.status.setText(str(exc))
@@ -716,7 +738,7 @@ class StructureFitDialog(CalculationDialog):
         self.invalidate()
         try:
             geometry, variables = self.starting_point()
-            ParameterSpace(geometry, variables, self.model.repeats, self.primary)
+            ParameterSpace(geometry, variables, self.model.repeats, self.primary, self.series_clock())
             dispersion = self.dispersion(geometry) if self.energy_model.isChecked() else None
         except ValueError as exc:
             self.status.setText(str(exc))
@@ -755,7 +777,9 @@ class StructureFitDialog(CalculationDialog):
         super().complete()
         if not self.timer.isActive():
             self.stop.hide()
-            self.run_button.setEnabled(any(selected.isChecked() for _, selected, *_ in self.inputs))
+            clock = self.series_clock()
+            self.run_button.setEnabled(bool(clock and clock.refine) or
+                                       any(selected.isChecked() for _, selected, *_ in self.inputs))
             if self.pending_close:
                 super().reject()
 
@@ -769,7 +793,8 @@ class StructureFitDialog(CalculationDialog):
         self.uncertainty.setVisible(calibrated)
         self.grid.horizontalHeaderItem(6).setText(tr("1σ общая") if calibrated else "1σ")
         rows = [i for i, (_, selected, *_) in enumerate(self.inputs) if selected.isChecked()]
-        for i, e in zip(rows, report.estimates, strict=True):
+        layers = (item for item in report.estimates if item.variable.field != "clock_offset_s")
+        for i, e in zip(rows, layers, strict=True):
             self.grid.setItem(i, 5, QTableWidgetItem(f"{e.value:.6g}"))
             self.grid.setItem(i, 6, QTableWidgetItem("—" if e.stderr is None else f"{e.stderr:.3g}"))
             if calibrated:
@@ -795,9 +820,13 @@ class StructureFitDialog(CalculationDialog):
                 self.summary.setText(f"GIXRD {len(fit.scans)} + XRR {len(fit.xrr)} · {self.summary.text()}")
             else:
                 self.summary.setText(tr("Сканов {0} · {1}").format(len(fit.scans), self.summary.text()))
+        if report.clock:
+            e = report.clock
+            sigma = f" ± {e.stderr:.3g}" if e.stderr is not None else ""
+            self.summary.setText(self.summary.text() + f"  ·  Δt = {e.value:+.5g}{sigma} s  ·  " + tr(_STATUS[e.status]))
         self.show_scan()
         self.status.setText("Проверьте выделенные оценки. Наведите указатель на оценку, чтобы увидеть связь параметров."
                             if report.warning else "1σ — локальная оценка. Проверьте устойчивость при другом старте.")
-        if calibrated:
+        if calibrated and not report.warning:
             self.status.setText("Общая 1σ учитывает калибровку. В «Вклады в 1σ…» показаны погрешности и разности сдвигов.")
         self.apply.setEnabled(True)
