@@ -78,6 +78,7 @@ class XrrFit:
     trace: EnergyTrace | None = None
     timing_sigma: np.ndarray | None = None
     effective_sigma: np.ndarray | None = None
+    clock_response: np.ndarray | None = None
 
     @property
     def difference(self):
@@ -192,10 +193,10 @@ class XrrProfile:
                     response = np.zeros_like(clock)
                 response += clock * part
         signal = np.maximum(0, signal) if self.trace is not None else instrument(signal)
-        return signal, np.linalg.norm(response, axis=0) if response is not None else None
+        return signal, response
 
     def fit(self, stack, repeats, *, dispersion=None, cancel=None):
-        reflectivity, timing = self._response(stack, repeats, dispersion, cancel)
+        reflectivity, response = self._response(stack, repeats, dispersion, cancel)
         y = self.data.scan.intensity
         peak = reflectivity.max()
         if not np.isfinite(peak) or peak <= 1e-20:
@@ -205,5 +206,5 @@ class XrrProfile:
         calc = design @ [scale, background]
         rwp = np.linalg.norm((calc - y) * self.weight) / np.linalg.norm(y * self.weight)
         return XrrFit(self.alpha, y, calc, reflectivity, float(scale / peak), float(background), float(rwp), self.trace,
-                      timing * (scale / peak) if timing is not None else None,
-                      1 / self.weight if timing is not None else None)
+                      np.linalg.norm(response, axis=0) * (scale / peak) if response is not None else None,
+                      1 / self.weight if response is not None else None, response)

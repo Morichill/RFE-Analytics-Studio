@@ -18,6 +18,12 @@ class LayerVariable:
     lower: float
     upper: float
 
+    @property
+    def target(self):
+        if self.field == "clock_offset_s":
+            return "series"
+        return "substrate" if self.layer is None else self.layer + 1
+
     def value(self, stack, wavelength=None):
         if self.layer is None:
             return stack.substrate_roughness_nm
@@ -62,6 +68,10 @@ class StructureReport:
     initial_curve: np.ndarray
     evaluations: int
     differences: tuple[ShiftDifference, ...] = ()
+
+    @property
+    def clock(self):
+        return next((e for e in self.estimates if e.variable.field == "clock_offset_s"), None)
 
     @property
     def warning(self):
@@ -117,7 +127,7 @@ def update_stack(stack, variables, values, wavelength=None):
 class ParameterSpace:
     """Independent unit intervals, with σ² coordinates for a smooth zero-roughness start."""
 
-    def __init__(self, stack, variables, repeats, wavelength=None):
+    def __init__(self, stack, variables, repeats, wavelength=None, clock=None):
         self.stack = stack
         self.variables = tuple(variables)
         self.wavelength = wavelength
@@ -134,13 +144,14 @@ class ParameterSpace:
             if not (np.isfinite(v.lower) and np.isfinite(v.upper) and v.lower < v.upper
                     and v.lower - 1e-12 <= v.value(stack, wavelength) <= v.upper + 1e-12):
                 raise ValueError("Начальное значение должно быть внутри заданных границ. Минимум меньше максимума.")
-        if not keys:
+        self.refine_clock = bool(clock and clock.refine)
+        if not keys and not self.refine_clock:
             raise ValueError("Отметьте хотя бы один параметр для уточнения.")
         stack.repeated(repeats)
         self.lower = np.array([v.lower for v in self.variables], dtype=float)
         self.upper = np.array([v.upper for v in self.variables], dtype=float)
         self.start = np.clip([v.value(stack, wavelength) for v in self.variables], self.lower, self.upper)
-        self.rough = np.array([v.field == "roughness_nm" for v in self.variables])
+        self.rough = np.array([v.field == "roughness_nm" for v in self.variables], dtype=bool)
         # Validate all extrema, including the last-to-first interface of repeated cells.
         update_stack(stack, self.variables, self.lower, wavelength)
         self.thickest = update_stack(stack, self.variables, self.upper, wavelength)
@@ -149,6 +160,12 @@ class ParameterSpace:
             worst.repeated(repeats)
         except ValueError as exc:
             raise ValueError("Уменьшите максимум σ или увеличьте минимум толщины. Проверьте и стык периодов.") from exc
+        if self.refine_clock:
+            self.variables += (LayerVariable(None, "clock_offset_s", *clock.limits),)
+            self.lower = np.append(self.lower, clock.lower_s)
+            self.upper = np.append(self.upper, clock.upper_s)
+            self.start = np.append(self.start, clock.offset_s)
+            self.rough = np.append(self.rough, False)
         self.origin = self.encode(self.lower)
         self.span = self.encode(self.upper) - self.origin
         self.initial = (self.encode(self.start) - self.origin) / self.span
@@ -162,7 +179,14 @@ class ParameterSpace:
         return np.clip(values, self.lower, self.upper)
 
     def geometry(self, unit):
-        return update_stack(self.stack, self.variables, self.decode(unit), self.wavelength)
+        end = -1 if self.refine_clock else None
+        return update_stack(self.stack, self.variables[:end], self.decode(unit)[:end], self.wavelength)
+
+    def evaluate(self, evaluate, unit, perturbation=0.):
+        stack = self.geometry(unit)
+        if self.refine_clock:
+            return evaluate(stack, perturbation, offset_s=float(self.decode(unit)[-1]))
+        return evaluate(stack, perturbation) if perturbation else evaluate(stack)
 
 
 def _estimates(space, fit, linear_count, calibration_derivative=None, calibration_covariance=None, clock_fraction=None):
@@ -182,7 +206,10 @@ def _estimates(space, fit, linear_count, calibration_derivative=None, calibratio
             slope[space.rough] /= 2 * values[space.rough]
             factors *= slope[:, None]
             local = factors * np.sqrt(2 * fit.cost / dof)
-            if clock_fraction is not None:
+            if hasattr(clock_fraction, "split_noise"):
+                local, timing = clock_fraction.split_noise(factors @ u.T)
+                local *= np.sqrt(2 * fit.cost / dof)
+            elif clock_fraction is not None:
                 # Independent point errors. Project the two parts of the whitened noise
                 # separately, preserving their signs for contrasts between layers.
                 influence = factors @ u.T
@@ -254,15 +281,22 @@ def optimize_stack(space, evaluate, weight, progress, cancel, linear_count=3, ca
         nonlocal calls, best_rwp
         if cancel is not None and cancel.is_set():
             raise ValueError("Уточнение остановлено. Исходная структура сохранена.")
-        result = evaluate(space.geometry(unit))
+        result = space.evaluate(evaluate, unit)
         calls += 1
         best_rwp = min(best_rwp, result.rwp)
         if progress is not None:
             progress(calls, best_rwp)
         return result
 
+    clock_fraction = None
+
+    def whiten(values):
+        if hasattr(clock_fraction, "whiten"):
+            return clock_fraction.whiten(values)
+        return values * weight
+
     def residual(centered):
-        return -trial(centered + 0.5).difference * weight
+        return whiten(-trial(centered + 0.5).difference)
 
     seed = space.initial.copy()
     initial = trial(seed)
@@ -303,14 +337,13 @@ def optimize_stack(space, evaluate, weight, progress, cancel, linear_count=3, ca
         # Differentiate the projected residual, including the re-fitted scale
         # and background. The increment is in eV, independent of reference σ.
         step = .001
-        stack = space.geometry(fit.x)
         columns = []
         count = len(calibration.covariance)
         for i in range(count):
-            below = evaluate(stack, -step if count == 1 else (i, -step))
-            above = evaluate(stack, step if count == 1 else (i, step))
+            below = space.evaluate(evaluate, fit.x, -step if count == 1 else (i, -step))
+            above = space.evaluate(evaluate, fit.x, step if count == 1 else (i, step))
             calls += 2
-            columns.append((below.difference - above.difference) * weight / (2 * step))
+            columns.append(whiten(below.difference - above.difference) / (2 * step))
             if progress is not None:
                 progress(calls, best_rwp)
         return np.column_stack(columns)
@@ -331,9 +364,9 @@ def refinement_rows(report):
            "max_abs_correlation", "correlated_layer", "correlated_variable", "status")
     for e in report.estimates:
         v = e.variable
-        yield ("substrate" if v.layer is None else v.layer + 1, v.field, e.initial, v.lower, v.upper, e.value,
+        yield (v.target, v.field, e.initial, v.lower, v.upper, e.value,
                e.stderr if e.stderr is not None else "", e.max_correlation if e.max_correlation is not None else "",
-               ("substrate" if e.partner.layer is None else e.partner.layer + 1) if e.partner else "",
+               e.partner.target if e.partner else "",
                e.partner.field if e.partner else "",
                e.status)
     if calibrated:
@@ -341,8 +374,7 @@ def refinement_rows(report):
         yield ("layer_top_down", "variable", "statistical_1sigma", "calibration_1sigma",
                "combined_1sigma", "sensitivity_per_eV", *(("timing_1sigma",) if timed else ()))
         for e in report.estimates:
-            i = e.variable.layer
-            yield ("substrate" if i is None else i + 1, e.variable.field, e.statistical, e.calibration,
+            yield (e.variable.target, e.variable.field, e.statistical, e.calibration,
                    e.stderr, e.sensitivity, *((e.timing,) if timed else ()))
     if report.differences:
         timed = any(d.timing is not None for d in report.differences)

@@ -12,7 +12,7 @@ from periodictable.xsf import xray_energy, xray_wavelength
 from studio.crystal import Crystal, strained_reflection, structure_amplitudes
 from studio.diffraction_io import CU_KA
 from studio.edge_scan import edge_spectrum, nearest_jump, series_lines
-from studio.energy_calibration import (EnergyCalibration, EnergyTrace, MultiPointCalibration, ReferencePoint,
+from studio.energy_calibration import (ClockSettings, EnergyCalibration, EnergyTrace, MultiPointCalibration, ReferencePoint,
                                        Timeline, calibrated_wave,
                                        locate_edge, read_points, read_reference)
 from studio.epitaxy import (ScanInput, Superlattice, coherent_wave, epitaxy_rows, fit_epitaxy_series,
@@ -32,6 +32,113 @@ class AnomalousTests(unittest.TestCase):
     def time_scale(self):
         path = Path(__file__).resolve().parents[1] / "examples/diffraction/Ge-time-drift.csv"
         return MultiPointCalibration("Ge", read_points(path), quadratic_drift=True)
+
+    def test_clock_offset_preserves_raw_times_and_reference_covariance(self):
+        scale = self.time_scale()
+        clock = ClockSettings(-24., True, -45., 45., .7)
+        cal = replace(scale, clock=clock)
+        np.testing.assert_array_equal(scale.coefficients, cal.coefficients)
+        np.testing.assert_array_equal(scale.covariance, cal.covariance)
+        wave = xray_wavelength(11.103)
+        raw = Timeline((32., 25., 11.), (0., 4., 3.), (0., 1., 2.))
+        shifted = replace(raw, times=tuple(t-.4 for t in raw.times))
+        trace = EnergyTrace.for_line(wave, cal, raw.acquisition(3))
+        other = EnergyTrace.for_line(wave, scale, shifted.acquisition(3))
+        np.testing.assert_array_equal(trace.minutes, raw.times)
+        for field in ("energy", "sigma", "clock_sigma", "samples"):
+            np.testing.assert_allclose(getattr(trace, field), getattr(other, field), atol=1e-10)
+        for settings in (dict(rho=-.1), dict(rho=1.1), dict(offset_s=np.inf),
+                         dict(refine=True, lower_s=1.), dict(refine=True, upper_s=-1.)):
+            with self.subTest(settings=settings), self.assertRaises(ValueError):
+                ClockSettings(**settings)
+        with self.assertRaises(ValueError):
+            clock.check_uncertainties([None, Timeline((1., 2.))])
+        for times in ((.8, 2.), (39.2, 20.)):
+            with self.assertRaises(ValueError):
+                EnergyTrace.for_line(wave, cal, Timeline(times, 4., 1.).acquisition(4))
+
+    def test_correlated_timing_against_dense_gls(self):
+        from scipy.linalg import block_diag
+        from studio.clock_noise import TimingCovariance
+        # A mixed signed linear and quadratic response, including a stationary point.
+        n = 18
+        a = np.linspace(-2., 2., n)
+        a[4] = 0.
+        b = np.cos(np.arange(n))
+        z, w = np.polynomial.hermite_e.hermegauss(5)
+        response = np.sqrt(w[:, None]/sum(w)) * (np.outer(z, a) + np.outer(z*z-1, b))
+        sigma = np.linspace(.25, 1.5, n)
+        designs = [np.column_stack((np.linspace(-1, 1, 9), np.ones(9))) for _ in range(2)]
+        design = block_diag(*designs)
+        observed = design @ [4., 2., 5., 3.] + .1 * np.sin(np.arange(n))
+        for rho in (0., .6, 1.):
+            for per_scan in (True, False):
+                noise = TimingCovariance(sigma, np.split(response, 2, axis=1), rho, per_scan)
+                correlation = np.full((n, n), rho)
+                np.fill_diagonal(correlation, 1.)
+                if per_scan:
+                    correlation[:9, 9:] = correlation[9:, :9] = 0.
+                timing = correlation * np.outer(a, a) + 2 * correlation**2 * np.outer(b, b)
+                v = np.diag(sigma**2) + timing
+                inv = np.linalg.inv(v)
+                transform = np.column_stack([noise.whiten(col) for col in np.eye(n)])
+                np.testing.assert_allclose(transform.T @ transform, inv, atol=1e-11)
+                expected = np.linalg.solve(design.T @ inv @ design, design.T @ inv @ observed)
+                actual = noise.project(designs, observed, [[0., -np.inf], [0., 0.]])
+                np.testing.assert_allclose(actual, expected, atol=1e-10)
+                influence = np.linalg.pinv(transform @ design)
+                independent, shared = noise.split_noise(influence)
+                raw = influence @ transform
+                np.testing.assert_allclose(shared @ shared.T, raw @ timing @ raw.T, atol=1e-11)
+                np.testing.assert_allclose(independent, raw * sigma, atol=1e-11)
+
+    def test_clock_only_fit_and_limits(self):
+        from types import SimpleNamespace
+        clock = ClockSettings(0., True, -10., 10.)
+        space = ParameterSpace(self.stack, (), self.model.repeats, clock=clock)
+        def solve(target):
+            def evaluate(stack, perturbation, *, offset_s):
+                diff = np.full(8, target-offset_s)
+                return SimpleNamespace(difference=diff, calculated=target-diff, rwp=np.linalg.norm(diff),
+                                       has_signal=True)
+            return optimize_stack(space, evaluate, np.ones(8), None, None)[2].clock
+        self.assertAlmostEqual(solve(-6.).value, -6.)
+        stuck = solve(20.)
+        self.assertAlmostEqual(stuck.value, 10.)
+        self.assertEqual(stuck.status, "upper_bound")
+        self.assertIsNone(stuck.stderr)
+
+        # A perfectly constant reference curve has no information about a time shift.
+        points = tuple(replace(p, reference_ev=p.measured_ev) for p in self.time_scale().points)
+        cal = MultiPointCalibration("flat", points, clock=clock)
+        data = replace(self.detectors[0], calibration=cal, time_min=2.)
+        with self.assertRaisesRegex(ValueError, "сдвиг часов"):
+            fit_epitaxy_series((data,), self.phases, self.stack, self.model, data.scan.wavelength,
+                               fwhm=.045, eta=.15, dispersion=self.dispersion)
+
+    def test_reverse_xrr_and_gixrd_recover_negative_clock_with_fixed_layers(self):
+        scale = replace(self.time_scale(), clock=ClockSettings(-16., False, -40., 40., .8, True))
+        gi = replace(self.detectors[0], calibration=scale, timeline=Timeline((34., 35.), 1., .5))
+        xr = replace(self.xrr[0], calibration=scale, timeline=Timeline((25., 24.), 1., 1.))
+
+        def evaluate(detector, specular):
+            return fit_epitaxy_series((ScanInput("Cu", self.primary, 2.5), detector), self.phases,
+                                      self.stack, self.model, CU_KA.alpha1, fwhm=.045, eta=.15,
+                                      wavelength2=CU_KA.alpha2, xrr=(specular,), dispersion=self.dispersion)
+
+        expected = evaluate(gi, xr)
+        start = replace(scale, clock=replace(scale.clock, offset_s=0., refine=True))
+
+        def measured(entry, fit):
+            return replace(entry, scan=replace(entry.scan, intensity=fit.calculated), calibration=start)
+
+        result = evaluate(measured(gi, expected.scans[1].fit), measured(xr, expected.xrr[0].fit))
+        self.assertAlmostEqual(result.refinement.clock.value, -16., delta=.02)
+        self.assertEqual(len(result.refinement.estimates), 1)
+        self.assertTrue(result.xrr[0].data.calibration.clock.per_scan)
+        self.assertAlmostEqual(result.xrr[0].data.calibration.clock.offset_s, result.refinement.clock.value)
+        self.assertEqual(start.clock.offset_s, 0.)
+        self.assertEqual(xr.timeline.times, (25., 24.))
 
     def test_exposure_csv_and_full_interval_validation(self):
         cal = self.time_scale()

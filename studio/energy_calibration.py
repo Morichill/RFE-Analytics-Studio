@@ -60,6 +60,41 @@ class ReferencePoint:
 
 
 @dataclass(frozen=True)
+class ClockSettings:
+    """Reference time = recorded midpoint + offset_s. References themselves never move."""
+    offset_s: float = 0.
+    refine: bool = False
+    lower_s: float = -30.
+    upper_s: float = 30.
+    rho: float = 0.
+    per_scan: bool = False
+
+    def __post_init__(self):
+        if not 0 <= self.rho <= 1:
+            raise ValueError("Корреляция меток должна быть от 0 до 1.")
+        if not isfinite(self.offset_s) or (self.refine and not (
+                isfinite(self.lower_s) and isfinite(self.upper_s) and self.lower_s < self.upper_s
+                and self.lower_s <= self.offset_s <= self.upper_s)):
+            raise ValueError("Проверьте границы сдвига часов и начальное значение в секундах.")
+
+    @property
+    def limits(self):
+        return (self.lower_s, self.upper_s) if self.refine else (self.offset_s, self.offset_s)
+
+    def validate_times(self, scale, minutes, margin_s=0.):
+        low, high = self.limits
+        if (np.any(minutes + (low - margin_s)/60 < scale.epoch - scale.duration - 1e-9)
+                or np.any(minutes + (high + margin_s)/60 > scale.epoch + scale.duration + 1e-9)):
+            if self.refine:
+                raise ValueError("Сузьте границы сдвига часов. Экспозиция с запасом ±3σ должна оставаться внутри интервала эталонов.")
+            raise ValueError("Интервал экспозиции с запасом ±3σ времени выходит за диапазон эталонов.")
+
+    def check_uncertainties(self, timelines):
+        if self.rho and not any(t is not None and t.has_uncertainty for t in timelines):
+            raise ValueError("Укажите положительную 1σ метки хотя бы в одном выбранном интервале или задайте ρ = 0.")
+
+
+@dataclass(frozen=True)
 class MultiPointCalibration:
     """Fit E_true − E_raw in a centered basis, with a common error per certified line."""
     name: str
@@ -68,6 +103,7 @@ class MultiPointCalibration:
     drift: bool = True
     source: str = ""
     quadratic_drift: bool = False
+    clock: ClockSettings = ClockSettings()
     center: float = field(init=False)
     span: float = field(init=False)
     epoch: float = field(init=False)
@@ -96,6 +132,8 @@ class MultiPointCalibration:
 
     def __post_init__(self):
         object.__setattr__(self, "points", tuple(self.points))
+        if not self.drift and (self.clock.refine or self.clock.offset_s or self.clock.rho):
+            raise ValueError("Для поправки часов включите дрейф во времени.")
         if not self.name.strip():
             raise ValueError("Укажите название набора эталонов.")
         if not len(self.terms) <= len(self.points) <= 256:
@@ -167,6 +205,8 @@ class MultiPointCalibration:
         if self.quadratic:
             basis.append(x*x)
         if self.drift:
+            if minutes is not None:
+                minutes = minutes + self.clock.offset_s / 60
             if minutes is None or not np.all(abs(minutes - self.epoch) <= self.duration + 1e-9):
                 raise ValueError("Задайте время скана внутри интервала измерений эталонов.")
             basis.append((minutes - self.epoch) / self.duration)
@@ -206,6 +246,10 @@ class Timeline:
             if (values.ndim and values.shape != t.shape) or not np.all((0 <= values) & (values <= 6e8)):
                 raise ValueError("Задайте неотрицательные экспозиции и 1σ времени для всех точек в секундах.")
             object.__setattr__(self, field, tuple(values) if values.ndim else float(values))
+
+    @property
+    def has_uncertainty(self):
+        return bool(np.any(self.time_sigma_s))
 
     @property
     def midpoint(self):
@@ -271,9 +315,7 @@ class Acquisition:
         return self.exposure_s.any() or self.time_sigma_s.any()
 
     def check_range(self, scale):
-        half = (self.exposure_s / 2 + 3 * self.time_sigma_s) / 60
-        if np.any(abs(self.minutes - scale.epoch) + half > scale.duration + 1e-9):
-            raise ValueError("Интервал экспозиции с запасом ±3σ времени выходит за диапазон эталонов.")
+        scale.clock.validate_times(scale, self.minutes, self.exposure_s / 2 + 3 * self.time_sigma_s)
 
     def offsets(self):
         # Axis order: possible clock errors, times in the shutter interval, detector points.
@@ -326,12 +368,13 @@ class EnergyTrace:
         acquisition = minutes if isinstance(minutes, Acquisition) else None
         if acquisition is not None:
             minutes = acquisition.minutes
-        if acquisition is not None and acquisition.active:
             acquisition.check_range(calibration)
+        if acquisition is not None and acquisition.active:
             u = acquisition.time_sigma_s / 60
             variance = (acquisition.exposure_s / 60)**2 / 12 + u**2
             delta, scale_sigma = calibration.corrections(raw, minutes, perturbation, time_variance=variance)
-            slope = calibration.rate + 2 * calibration.time_curvature * (minutes - calibration.epoch)
+            relative = minutes + calibration.clock.offset_s / 60 - calibration.epoch
+            slope = calibration.rate + 2 * calibration.time_curvature * relative
             curvature = calibration.time_curvature
             if isinstance(perturbation, tuple):
                 index, step = perturbation
@@ -340,7 +383,7 @@ class EnergyTrace:
                 elif calibration.terms[index] == "t2":
                     q = step / calibration.duration**2
                     curvature += q
-                    slope = slope + 2 * q * (minutes - calibration.epoch)
+                    slope = slope + 2 * q * relative
             # The quadratic variance term survives at a stationary point of the clock curve.
             clock_sigma = np.hypot(slope * u, np.sqrt(2.) * curvature * u**2)
             mean = raw + delta
