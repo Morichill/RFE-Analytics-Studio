@@ -20,6 +20,8 @@ class EpitaxyControls(QWidget):
         self.edit = action(top, "Слои периода…", dialog.film.edit_stack)
         self.refine = action(top, "Уточнить слои…", dialog.refine_structure)
         top.addStretch()
+        self.open_series = action(top, "Открыть серию…", dialog.open_series)
+        self.open_series.setToolTip("Сканы, ячейки CIF, эталон и параметры подгонки в одном файле .rfefit.")
         root.addLayout(top)
         row = QHBoxLayout()
         row.addWidget(label("Отражение"))

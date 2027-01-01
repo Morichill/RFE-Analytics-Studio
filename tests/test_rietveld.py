@@ -11,7 +11,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
 from PySide6.QtCore import QSettings
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QLabel
 
 from studio.app import Studio
 from studio.crystal import Crystal, Reflections, Texture, powder_lines, read_cif
@@ -294,6 +294,81 @@ C 0.1 0.2 0.3 0.5 0.01
             self.assertFalse(dialog.timer.isActive(), dialog.status.text())
 
         return dialog, root, wait
+
+    def test_portable_series_roundtrip_from_structure_editor(self):
+        from studio.series_dialog import SeriesPreview
+        from studio.structure_fit_dialog import StructureFitDialog
+        from studio.structure_series import load_series
+
+        dialog, root, wait = self.simulator_dialog("en")
+        dialog.epitaxy.demo.click()
+        wait()
+        editor = StructureFitDialog(dialog, dialog.profile_params())
+        self.addCleanup(editor.close)
+
+        def finish():
+            until = monotonic() + 30
+            while editor.timer.isActive() and monotonic() < until:
+                QApplication.processEvents()
+                sleep(.01)
+            self.assertFalse(editor.timer.isActive(), editor.status.text())
+
+        editor.demo_xrr.click()
+        finish()
+        self.assertEqual(len(editor.xrr), 1)
+        for variable, selected, initial, low, high in editor.inputs:
+            active = (variable.layer, variable.field) == (1, "strain_pct")
+            selected.setChecked(active)
+            if active:
+                initial.setValue(1.7)
+                low.setValue(1.4)
+                high.setValue(2.2)
+        editor.run_button.click()
+        finish()
+        self.assertTrue(editor.apply.isEnabled(), editor.status.text())
+        fit = editor.fit
+        path = root / "SiGe portable.rfefit"
+        with patch("studio.structure_fit_dialog.QFileDialog.getSaveFileName", return_value=(str(path), "")):
+            editor.save_series_button.click()
+        finish()
+        self.assertIs(editor.fit, fit)
+        self.assertTrue(editor.apply.isEnabled())
+        series = load_series(path)
+        self.assertEqual(series.solution, (fit.refinement.estimates[0].value,))
+        self.assertEqual(series.geometry.layers[1].strain_pct, 1.7)
+        editor.reject()
+
+        def preview(window):
+            self.assertEqual(window.scans.rowCount(), 2)
+            self.assertEqual(window.grid.rowCount(), 1)
+            self.assertIn("Checksum verified", window.findChildren(QLabel)[0].text())
+            self.assertTrue(window.resume.isChecked())
+            if proceed:
+                window.open_button.click()
+            else:
+                window.reject()
+            return window.result()
+
+        before = dialog.scan
+        with patch("studio.rietveld_dialog.QFileDialog.getOpenFileName", return_value=(str(path), "")), \
+                patch.object(SeriesPreview, "exec", preview):
+            proceed = False
+            dialog.epitaxy.open_series.click()
+            wait()
+            self.assertIs(dialog.scan, before)
+            self.assertIn("Opening cancelled", dialog.status.text())
+            proceed = True
+            dialog.epitaxy.open_series.click()
+            wait()
+        self.assertIsNot(dialog.scan, before)
+        self.assertIn("Loaded GIXRD 1 and XRR 1", dialog.status.text())
+        restored = StructureFitDialog(dialog, dialog.profile_params())
+        self.addCleanup(restored.close)
+        variable, initial = next((v, start) for v, checked, start, *_ in restored.inputs if checked.isChecked())
+        self.assertEqual(variable, series.variables[0])
+        self.assertAlmostEqual(initial.value(), series.solution[0], places=6)
+        self.assertEqual(len(restored.xrr), 1)
+        self.assertFalse(restored.apply.isEnabled())
 
     def test_demo_ui_cif_graphs_export_and_reset(self):
         dialog, root, wait = self.simulator_dialog()

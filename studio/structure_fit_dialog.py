@@ -71,9 +71,14 @@ class StructureFitDialog(CalculationDialog):
         self.profile_cache = None
         self.inputs = []
         self.pending_close = False
+        self.saving = False
         previous = parent.refinement
         report = previous.refinement if previous is not None else None
         saved = {(e.variable.layer, e.variable.field): e for e in report.estimates} if report else {}
+        loaded = parent.loaded_structure
+        restored = None
+        if not report and loaded and loaded[0] == parent.film.stack:
+            restored = {(v.layer, v.field): v for v in loaded[1]}
         root = QVBoxLayout(self)
         self.panel = QWidget()
         root.addWidget(self.panel, 1)
@@ -200,16 +205,20 @@ class StructureFitDialog(CalculationDialog):
         self.edge_elements = {}
         variables += tuple(LayerVariable(i, "edge_shift_ev", min(-5., layer.edge_shift_ev),
                                          max(5., layer.edge_shift_ev)) for i, layer in enumerate(self.geometry.layers))
-        self.optical.setChecked(any(field in OPTICAL_FIELDS for _, field in saved))
+        self.optical.setChecked(any(field in OPTICAL_FIELDS for _, field in (restored or saved)))
         self.grid.setRowCount(len(variables))
         for i, v in enumerate(variables):
             estimate = saved.get((v.layer, v.field))
             if estimate is not None:
                 v = estimate.variable
+            elif restored is not None:
+                v = restored.get((v.layer, v.field), v)
             name = self.identify(v)
             selected = QCheckBox(name)
             shift = v.field == "edge_shift_ev"
             active = v.layer is not None and v.field not in OPTICAL_FIELDS and shift == parent.epitaxy.shift_example
+            if restored is not None:
+                active = (v.layer, v.field) in restored
             selected.setChecked(estimate is not None if report else active)
             selected.setAccessibleName(name + " · " + tr(_NAMES[v.field]))
             selected.setToolTip(name)
@@ -268,6 +277,8 @@ class StructureFitDialog(CalculationDialog):
         root.addWidget(self.analysis)
         footer = QHBoxLayout()
         self.close_button = action(footer, "Отмена", self.reject)
+        self.save_series_button = action(footer, "Сохранить серию…", self.save_series)
+        self.save_series_button.setToolTip("Файл .rfefit содержит измерения, ячейки CIF, настройки и последний результат.")
         self.stop = action(footer, "Остановить", self.request_stop)
         self.stop.hide()
         footer.addStretch()
@@ -350,6 +361,26 @@ class StructureFitDialog(CalculationDialog):
         dialog.exec()
         dialog.deleteLater()
 
+    def save_series(self):
+        from .series_dialog import snapshot
+        from .structure_series import save_series
+        try:
+            series = snapshot(self)
+        except ValueError as exc:
+            self.status.setText(str(exc))
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Сохранить серию…", "structure.rfefit", "RFE Studio (*.rfefit)")
+        if not path:
+            return
+        if not path.lower().endswith(".rfefit"):
+            path += ".rfefit"
+            if Path(path).exists():
+                self.status.setText("Файл .rfefit уже существует. Выберите его явно или укажите другое имя.")
+                return
+        self.saving = True
+        self.start("Сохранение серии…", lambda: save_series(path, series),
+                   lambda _: self.status.setText(tr("Серия сохранена в {0}").format(path)))
+
     def show_profile(self):
         from .profile_dialog import ProfileDialog
         dialog = ProfileDialog(self, self.fit.refinement, self.profile_cache)
@@ -365,11 +396,11 @@ class StructureFitDialog(CalculationDialog):
                   for e, x in zip(report.estimates, values, strict=True)}
         if report.clock:
             clock = replace(self.series_clock(), offset_s=starts[None, "clock_offset_s"])
+            reference = next(scan.calibration for scan in (*self.scans, *self.xrr) if scan.calibration)
+            scale = replace(reference, clock=clock)
 
             def rebase(scan):
-                if scan.calibration is None:
-                    return scan
-                return replace(scan, calibration=replace(scan.calibration, clock=clock))
+                return replace(scan, calibration=scale) if scan.calibration else scan
 
             self.scans = list(map(rebase, self.scans))
             self.xrr = list(map(rebase, self.xrr))
@@ -378,7 +409,6 @@ class StructureFitDialog(CalculationDialog):
                 with QSignalBlocker(initial):
                     initial.setValue(starts[variable.layer, variable.field])
         self.invalidate()
-        self.show_scan()
         self.status.setText("Старт взят из профиля. Нажмите «Уточнить» для новой подгонки.")
 
     def show_uncertainty(self):
@@ -806,6 +836,14 @@ class StructureFitDialog(CalculationDialog):
         scans = tuple(self.scans)
         self.start("Уточнение структуры…", lambda: fit_epitaxy_series(scans, self.phases, **params), self.present)
 
+    def start(self, message, work, callback):
+        self.progress = None
+        self.save_series_button.setEnabled(False)
+        self.analysis.setEnabled(False)
+        self.apply.setEnabled(False)
+        self.run_button.setEnabled(False)
+        super().start(message, work, callback)
+
     def record_progress(self, calls, rwp):
         self.progress = (calls, rwp)
 
@@ -820,6 +858,9 @@ class StructureFitDialog(CalculationDialog):
         self.status.setText("Остановка уточнения…")
 
     def reject(self):
+        if self.saving:
+            self.status.setText("Дождитесь сохранения серии.")
+            return
         if self.timer.isActive():
             self.pending_close = True
             self.request_stop()
@@ -829,6 +870,10 @@ class StructureFitDialog(CalculationDialog):
     def complete(self):
         super().complete()
         if not self.timer.isActive():
+            self.saving = False
+            self.analysis.setEnabled(True)
+            self.apply.setEnabled(self.fit is not None)
+            self.save_series_button.setEnabled(True)
             self.stop.hide()
             clock = self.series_clock()
             self.run_button.setEnabled(bool(clock and clock.refine) or

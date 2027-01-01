@@ -228,6 +228,41 @@ CSV fields include `clock_offset_s`, `clock_1sigma_s`, `clock_status`, `timestam
 
 The [state-space representation of exponential covariance](https://gpss.cc/gpss17/slides/spde-lecture.pdf#page=24) handles ties, gaps and reverse scans in time order while preserving original point numbers. CSV includes `correlation_model`, `correlation_time_s`, `signed_correlation` and `clock_information_fraction` from zero to one. The local unit-χ² scales `clock_fixed_layers_scale_s` and `clock_profiled_scale_s` exclude reference uncertainty.
 
+#### Checking individual reference points
+
+Choose **Check reference…** on the multipoint energy calibration tab. To practise, import `examples/diffraction/Ge-time-drift.csv` and enable the quadratic energy scale, drift and t² term. In a test copy, reduce the measured energy in row 8 by 0.096 eV. Sort by decreasing |Δ / 1σ| and click **Go to source row** to review that measurement. Cancel the calibration dialog to discard the edit.
+
+Studio omits one row at a time and refits the same model to the remaining points, updating the weights. Reference times retain their original values for any Δt. You can stop this check. It leaves the table unchanged and keeps every row in the final calibration.
+
+- **Δ** is the certified energy minus the prediction for the omitted reading. Bars on the Δ plot show ±1σ of the difference. **Δ / 1σ** accounts for the shared uncertainty of repeated measurements with the same certified energy. This local estimate uses the final iteration’s weights. A large |Δ / 1σ| suggests reviewing the measurement, time and model.
+- **Leverage** ranges from 0 to 1 and describes how much the calibration depends on the row, conditioning on correlated repeats at fixed weights. A valid endpoint may have high leverage if it alone constrains that end of the range. **Max. change** gives the largest change in correction at any remaining reference point.
+- Circles indicate predictions within range. Triangles indicate extrapolation outside the energy or time range of the remaining data, used only for this check. Select an **Unavailable** row to see the reason, such as insufficient data or loss of rank. The corresponding numeric fields are blank in the CSV.
+
+Select a plotted point to locate its table row or select a row to highlight its point. **Export CSV…** saves all rows in original order with model terms, original residual, prediction, uncertainty, leverage and status. Row numbers start at 1. The check uses [generalized least squares](https://home.iitk.ac.in/~shalab/regression/Chapter7-Regression-GeneralizedandWeightedLeastSquaresEstimation.pdf#page=6) and [uncertainty propagation with covariance](https://www.nist.gov/pml/nist-technical-note-1297/nist-tn-1297-appendix-law-propagation-uncertainty).
+
+#### Checking residuals by scan
+
+1. In **Refine layers…**, run a fit and choose **Residuals…**. Select a GIXRD or XRR scan. Point numbers start at one within the fitted range. GIXRD uses 2θ and XRR uses the angle of incidence α.
+2. Compare **Observed − calculated** (ΔI) with **Weighted residual**. The latter uses the weights and correlations from the joint fit. With correlated errors, other points and scans can influence this value. For time-resolved scans, change the horizontal axis from angle to recorded or corrected time. Reverse sweeps retain their time order.
+3. Review the RMS and mean of the weighted residuals. The lag-one autocorrelation r₁ measures how adjacent points vary together after subtracting the mean. It is undefined for constant residuals. **Go to run** restores the original order, highlights the longest same-sign run and selects its first point. A zero ends a run. Both statistics follow the original angular order regardless of sorting, filtering or the visible axis. Long runs can highlight regions where the background, peak position or layer model needs review.
+4. Select a table row or click the plot. A ring marks the selected point. Triangles and ! mark points whose |z| exceeds the threshold. Here |z| is the absolute deviation of a weighted residual from the scan median divided by 1.4826 × MAD. MAD is the median absolute deviation from that median. When MAD is zero, all deviations from the median are flagged and the threshold control is disabled. The default 3.5 threshold is a visual aid. All points remain in the fit. A flag alone does not establish a measurement error.
+5. **Flagged only** filters the table. **CSV for all scans…** saves every fitted point in the original order with ΔI, weighted residuals, |z|, threshold, flags, statistics and available times in minutes. The `time_source` field contains `point` for point timestamps and `scan` for a single scan time. A blank field denotes missing data. With a clock correction, `corrected_time_min = time_min + clock_offset_s / 60`.
+
+#### Δχ² profile
+
+1. Choose **Superlattice → Correlation decay → Refine layers…** and run the fit. In the diagnostics row choose **Δχ² profile…** and select a parameter. The SiGe example opens on the clock offset.
+2. Set the range and point count. **Refit other parameters** optimizes the other selected parameters at each point. Clear the checkbox for a quick slice. Both modes refit scales and backgrounds. **Near minimum** suggests a range using the local sensitivity for the selected mode.
+3. Click a row or a plotted point to inspect the fitted values. The threshold updates without recalculating. Signs ≤ and ≥ mark grid limits. A question mark marks an endpoint next to a gap. Use a denser grid if several regions are below the threshold. A stopped calculation can reuse completed points while the same fit is open.
+4. **Use as start** transfers a row to the editor. Click **Refine** to run a new fit. **Export CSV…** saves the parameter values, Δχ² and any failure reasons.
+
+Studio subtracts the original fit's weighted sum of squares. Weights, timing covariance and calibration remain fixed across the profile. Intervals use linear interpolation between sampled points. Use the threshold to inspect the curve and **1σ breakdown…** for uncertainty including the energy reference. See [profile likelihood in nonlinear regression](https://ethz.ch/content/dam/ethz/special-interest/math/statistics/sfs/Education/Advanced_Studies/course-material-1921/FinancialData/2710528_1_ruppert.pdf#page=144).
+
+#### Portable GIXRD/XRR series
+
+Choose **Save series…** under **Refine layers…**. A `.rfefit` file includes the scans, CIF unit cells, layer and radiation models, reference, timestamps, correction tables and parameter bounds. If a fit is available, the file includes its estimates and final Rwp. The maximum file size is 64 MiB.
+
+On the receiving computer select **Superlattice → Open series…**. Studio verifies the format and SHA‑256 checksum and previews the included scans and model. Keep the original starting parameters or start from the saved estimates. After opening, choose **Refine layers… → Refine** to recompute the curves, uncertainties and diagnostics.
+
 #### Mass fraction uncertainties
 
 **1σ, pp** is a local standard uncertainty in percentage points. Studio scales the weighted least-squares covariance by the weighted residual sum of squares divided by degrees of freedom. Propagation through the normalized fractions includes the volume change and correlations between phase scales, background, shift, shape, refined cells and texture. Fixed parameters are treated as exact. For two phases the absolute uncertainties are equal because their fractions sum to one. A dash and explanation indicate a single phase, a bound, a zero scale or ill-conditioned covariance. CSV includes the source settings, texture planes, r and its refinement flag, `wt_sigma_pp`, and the two background-free emission curves when enabled. [IUCr uncertainty propagation recommendations](https://www.iucr.org/resources/commissions/crystallographic-nomenclature/statdes/recomm.html).

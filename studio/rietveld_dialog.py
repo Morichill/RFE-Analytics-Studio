@@ -33,6 +33,7 @@ class RietveldDialog(CalculationDialog):
         self.setWindowTitle("Уточнение по Ритвельду")
         self.resize(1140, 840)
         self.scan = self.refinement = None
+        self.loaded_structure = None
         self.extra_gixrd_scans = ()
         self.xrr_scans = ()
         self.dispersion_formula = None
@@ -204,6 +205,7 @@ class RietveldDialog(CalculationDialog):
         self.show_energy()
 
     def set_scan(self, scan, name, wavelength):
+        self.loaded_structure = None
         self.epitaxy.example = False
         self.epitaxy.shift_example = False
         self.energy_fwhm_ev = 0.
@@ -244,6 +246,53 @@ class RietveldDialog(CalculationDialog):
         if path:
             self.start("Чтение измерения…", lambda: load_scan(path),
                        lambda scan: self.set_scan(scan, Path(path).name, scan.wavelength))
+
+    def open_series(self):
+        from .structure_series import load_series
+        path, _ = QFileDialog.getOpenFileName(self, "Открыть серию…", "", "RFE Studio (*.rfefit)")
+        if path:
+            self.start("Проверка содержимого серии…", lambda: load_series(path), self.preview_series)
+
+    def preview_series(self, series):
+        from .series_dialog import SeriesPreview
+        preview = SeriesPreview(self, series)
+        accepted = preview.exec()
+        use_solution = preview.resume.isChecked()
+        preview.deleteLater()
+        if not accepted:
+            self.status.setText("Открытие отменено. Текущие данные сохранены.")
+            return
+        if use_solution:
+            series = series.from_solution()
+        first = series.scans[0]
+        self.phases = list(series.phases)
+        self.textures = [TextureInput() for _ in self.phases]
+        self.set_scan(first.scan, first.name, series.wavelength)
+        self.energy_fwhm_ev = first.energy_fwhm_ev
+        self.energy_calibration = first.calibration
+        self.scan_time_min = first.time_min
+        self.scan_timeline = first.timeline
+        self.extra_gixrd_scans = series.scans[1:]
+        self.xrr_scans = series.xrr
+        self.dispersion_formula = series.substrate_formula
+        self.anomalous = series.anomalous
+        self.correction_curves = series.curves
+        self.wave2.setValue(series.wavelength2 or 0.)
+        self.doublet.setChecked(series.wavelength2 is not None)
+        self.ratio.setValue(series.ratio)
+        self.first.setValue(series.limits[0])
+        self.last.setValue(series.limits[1])
+        self.zero.setValue(series.zero)
+        self.width.setValue(series.fwhm)
+        self.eta.setValue(series.eta)
+        self.poisson.setChecked(series.poisson)
+        self.film.set_stack(series.geometry)
+        self.epitaxy.set_model(series.model)
+        self.loaded_structure = (self.film.stack, series.variables)
+        self.settings.setCurrentWidget(self.epitaxy)
+        self.invalidate()
+        self.status.setText(tr("Загружено GIXRD {0} и XRR {1}. Нажмите «Уточнить слои…» для проверки настроек.").format(
+            len(series.scans), len(series.xrr)))
 
     def open_phases(self):
         paths, _ = QFileDialog.getOpenFileNames(self, "Добавить CIF…", "", "CIF (*.cif *.CIF)")
