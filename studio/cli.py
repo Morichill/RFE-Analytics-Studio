@@ -40,6 +40,7 @@ OUTCOME_CODES = {"completed": "ok", "failed": "execution_failed", "invalid": "in
                  "out_of_limit": "tolerance_exceeded", "cancelled": "cancelled"}
 OPERATION_ERRORS = (OSError, ValueError, RuntimeError, sqlite3.Error, VisaIOError)
 FORMATS = ("json", "events", "text")
+COMMANDS = {"validate", "run", "export", "import-legacy", "import-metadata", "replay-journal", "fit-series"}
 READ_OPERATIONS = {
     "e7": {"status"},
     "owon": {"measure", "channels", "power", "modes"},
@@ -204,6 +205,13 @@ def parser():
     playback.add_argument("--speed", type=float, default=0, help="Скорость от 0 до 10, ноль без задержек")
     playback.add_argument("--subscribe", choices=("status", "all"), default="all")
     playback.add_argument("--format", choices=FORMATS, default="events")
+    series = commands.add_parser("fit-series", help="Проверить или уточнить сохранённую серию GIXRD и XRR")
+    series.add_argument("series", type=Path)
+    start = series.add_mutually_exclusive_group()
+    start.add_argument("--check-only", action="store_true", help="Проверить файл без уточнения")
+    start.add_argument("--from-saved", action="store_true", help="Использовать сохранённый результат как старт")
+    series.add_argument("--csv", type=Path, help="Сохранить параметры и кривые расчёта")
+    series.add_argument("--format", choices=FORMATS, default="json")
     return root
 
 
@@ -625,12 +633,64 @@ def import_metadata_command(args, emit):
                   added=added, source_sha256=record["source_sha256"], results_sha256=record["results_sha256"])
 
 
+def fit_series_command(args, emit):
+    from .epitaxy import epitaxy_rows
+    from .file_io import atomic_csv
+    from .structure_series import load_series
+
+    source = str(args.series)
+    try:
+        if args.csv and (args.check_only or args.csv.suffix.lower() != ".csv"
+                         or args.csv.resolve() == args.series.resolve()):
+            raise ValueError("Для экспорта задайте отдельный путь .csv и запустите уточнение без --check-only.")
+        series = load_series(args.series)
+        details = dict(source=source, gixrd_count=len(series.scans), xrr_count=len(series.xrr),
+                       phase_count=len(series.phases), saved_rwp=series.rwp,
+                       has_saved_fit=bool(series.solution))
+        if args.from_saved:
+            series = series.from_solution()
+    except (OSError, ValueError) as error:
+        code = "invalid_series"
+        return finish(emit, args.command, "invalid", code=code, source=source,
+                      diagnostics=[diagnostic(code, str(error))])
+    if args.check_only:
+        return finish(emit, args.command, "completed", **details)
+
+    session = SimpleNamespace(cancel=SignalEvent(), interruption=None)
+
+    def progress(evaluations, rwp):
+        if emit.closed:
+            session.cancel.set()
+        if evaluations == 1 or evaluations % 10 == 0:
+            emit.progress("fit_series_progress", evaluations=evaluations, best_rwp=rwp)
+
+    try:
+        with cancellation_signal(session):
+            fit = series.refine(cancel=session.cancel, progress=progress)
+            if not session.cancel.is_set() and args.csv:
+                atomic_csv(args.csv, epitaxy_rows(fit, series.phases, series.poisson))
+    except (OSError, ValueError, ArithmeticError) as error:
+        if not session.cancel.is_set():
+            code = "series_fit_failed"
+            return finish(emit, args.command, "failed", code=code, **details,
+                          diagnostics=[diagnostic(code, str(error))])
+    if session.cancel.is_set():
+        return finish(emit, args.command, "cancelled", interruption=session.interruption, **details)
+    report = fit.refinement
+    estimates = [] if report is None else [
+        dict(target=e.variable.target, parameter=e.variable.field, value=e.value, sigma=e.stderr, status=e.status)
+        for e in report.estimates]
+    return finish(emit, args.command, "completed", **details, from_saved=args.from_saved,
+                  rwp=report.final_rwp if report else None, primary_rwp=fit.rwp,
+                  evaluations=report.evaluations if report else None, estimates=estimates,
+                  csv=str(args.csv.resolve()) if args.csv else None)
+
+
 def main(argv):
     try:
         args = parser().parse_args(argv)
     except CliError as error:
-        commands = {"validate", "run", "export", "import-legacy", "import-metadata", "replay-journal"}
-        command = argv[0] if argv and argv[0] in commands else "cli"
+        command = argv[0] if argv and argv[0] in COMMANDS else "cli"
         return finish(EventOutput(requested_format(argv)), command, "invalid", code=error.code,
                       diagnostics=[diagnostic(error.code, str(error))], error=str(error))
     emit = EventOutput(args.format)
@@ -642,4 +702,6 @@ def main(argv):
         return import_metadata_command(args, emit)
     if args.command == "replay-journal":
         return replay_journal_command(args, emit)
+    if args.command == "fit-series":
+        return fit_series_command(args, emit)
     return scenario_command(args, emit)

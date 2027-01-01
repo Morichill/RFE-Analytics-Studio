@@ -12,7 +12,7 @@ from .crystal import Crystal
 from .diffraction_io import Doublet, MAX_BYTES, Scan
 from .energy_calibration import (ClockSettings, EnergyCalibration, MultiPointCalibration,
                                  ReferencePoint, Timeline, calibrated_wave)
-from .epitaxy import ScanInput, Superlattice
+from .epitaxy import ScanInput, Superlattice, fit_epitaxy_series
 from .epitaxy_refinement import LayerVariable, ParameterSpace, update_stack
 from .gixrd_optics import Layer, Stack
 from .xray_dispersion import CorrectionCurve, Dispersion
@@ -124,6 +124,17 @@ class StructureSeries:
         new = replace(new, geometry=geometry)
         new.validate()
         return new
+
+    def refine(self, *, cancel=None, progress=None):
+        dispersion = None
+        if self.substrate_formula is not None:
+            dispersion = Dispersion.from_stack(self.geometry, self.phases, self.substrate_formula,
+                                               anomalous=self.anomalous, curves=self.curves)
+        return fit_epitaxy_series(
+            self.scans, self.phases, self.geometry, self.model, self.wavelength,
+            wavelength2=self.wavelength2, ratio=self.ratio, fwhm=self.fwhm, eta=self.eta, zero=self.zero,
+            limits=self.limits, poisson=self.poisson, xrr=self.xrr, variables=self.variables,
+            dispersion=dispersion, cancel=cancel, progress=progress)
 
 
 def _wire(value):

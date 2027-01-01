@@ -263,6 +263,13 @@ Choose **Save series…** under **Refine layers…**. A `.rfefit` file includes 
 
 On the receiving computer select **Superlattice → Open series…**. Studio verifies the format and SHA‑256 checksum and previews the included scans and model. Keep the original starting parameters or start from the saved estimates. After opening, choose **Refine layers… → Refine** to recompute the curves, uncertainties and diagnostics.
 
+Use the terminal to check a file or reproduce the fit. Output defaults to JSON. Select `--format events` to include progress. Exit codes 0, 1, 2 and 130 indicate success, fit or export failure, invalid input and cancellation respectively.
+
+```text
+python -m studio fit-series "SiGe.rfefit" --check-only
+python -m studio fit-series "SiGe.rfefit" --from-saved --csv "SiGe-refit.csv"
+```
+
 #### Mass fraction uncertainties
 
 **1σ, pp** is a local standard uncertainty in percentage points. Studio scales the weighted least-squares covariance by the weighted residual sum of squares divided by degrees of freedom. Propagation through the normalized fractions includes the volume change and correlations between phase scales, background, shift, shape, refined cells and texture. Fixed parameters are treated as exact. For two phases the absolute uncertainties are equal because their fractions sum to one. A dash and explanation indicate a single phase, a bound, a zero scale or ill-conditioned covariance. CSV includes the source settings, texture planes, r and its refinement flag, `wt_sigma_pp`, and the two background-free emission curves when enabled. [IUCr uncertainty propagation recommendations](https://www.iucr.org/resources/commissions/crystallographic-nomenclature/statdes/recomm.html).

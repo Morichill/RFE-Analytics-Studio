@@ -1,6 +1,8 @@
 """Reproduce a joint refinement from its portable, self-contained input file."""
 from dataclasses import replace
 from hashlib import sha256
+from contextlib import redirect_stdout
+from io import StringIO
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -10,6 +12,7 @@ from unittest.mock import patch
 import numpy as np
 
 from studio.energy_calibration import EnergyCalibration, Timeline
+from studio.__main__ import main
 from studio.epitaxy import (ScanInput, fit_epitaxy_series, simulated_shift_series,
                             simulated_superlattice, simulated_xrr)
 from studio.epitaxy_refinement import LayerVariable
@@ -208,3 +211,31 @@ class StructureSeriesTests(unittest.TestCase):
             save_series(self.path, replace(self.series, zero=.05))
         self.assertEqual(self.path.read_bytes(), original)
         self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+
+    def test_command_checks_reproduces_and_exports_a_saved_series(self):
+        baseline = _fit(self.series).refinement
+        series = replace(self.series, solution=(baseline.estimates[0].value,), rwp=baseline.final_rwp)
+        save_series(self.path, series)
+
+        def invoke(*args):
+            output = StringIO()
+            with redirect_stdout(output), patch("studio.cli.Instruments", side_effect=AssertionError):
+                code = main(["fit-series", str(self.path), *args])
+            return code, json.loads(output.getvalue())
+
+        output_path = self.path.with_suffix(".csv")
+        code, result = invoke("--check-only")
+        self.assertEqual(code, 0)
+        self.assertTrue(result["has_saved_fit"])
+        self.assertEqual(result["xrr_count"], 1)
+        self.assertFalse(output_path.exists())
+        self.assertEqual(invoke("--check-only", "--csv", str(output_path))[0], 2)
+        code, result = invoke("--from-saved", "--csv", str(output_path))
+        self.assertEqual(code, 0)
+        self.assertAlmostEqual(result["rwp"], baseline.final_rwp)
+        self.assertEqual(result["estimates"][0]["parameter"], "strain_pct")
+        self.assertIn("calculated", output_path.read_text(encoding="utf-8-sig"))
+        self.assertEqual(load_series(self.path).solution, series.solution)
+        self.path.write_text("invalid", encoding="utf-8")
+        code, result = invoke()
+        self.assertEqual((code, result["code"]), (2, "invalid_series"))
