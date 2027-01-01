@@ -54,7 +54,10 @@ jobs:
           test -x "$XDG_DATA_HOME/applications/rfe-analytics-studio.desktop"
           echo "$(dirname "$app/.venv/bin/python")" >> "$GITHUB_PATH"
       - name: Run simulator executable path
-        run: python -m studio run examples/demo-1000.json --demo --output runs
+        shell: bash
+        run: |
+          python -m studio run examples/demo-1000.json --demo --output runs
+          python -m unittest discover -s tests -p test_cli_workflows.py -k without_desktop -v
       - name: Test virtual samples
         run: python -m unittest discover -s tests -p test_virtual_samples.py -q
       - name: Test injected faults and recorded exchange

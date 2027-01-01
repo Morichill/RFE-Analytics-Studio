@@ -5,6 +5,10 @@ import sys
 from threading import Thread
 
 
+CLI_COMMANDS = frozenset({"validate", "run", "export", "import-legacy", "import-metadata",
+                          "replay-journal", "fit-series"})
+
+
 class EventOutput:
     MAX_PENDING = 256
     FLUSH_SECONDS = 1.0

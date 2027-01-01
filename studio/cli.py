@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 from pyvisa.errors import VisaIOError
 
-from .cli_output import EventOutput
+from .cli_output import CLI_COMMANDS, EventOutput
 from .data_export import EXPORT_FORMATS, batch_export
 from .datasets import atomic_json
 from .error_details import describe_error
@@ -40,7 +40,6 @@ OUTCOME_CODES = {"completed": "ok", "failed": "execution_failed", "invalid": "in
                  "out_of_limit": "tolerance_exceeded", "cancelled": "cancelled"}
 OPERATION_ERRORS = (OSError, ValueError, RuntimeError, sqlite3.Error, VisaIOError)
 FORMATS = ("json", "events", "text")
-COMMANDS = {"validate", "run", "export", "import-legacy", "import-metadata", "replay-journal", "fit-series"}
 READ_OPERATIONS = {
     "e7": {"status"},
     "owon": {"measure", "channels", "power", "modes"},
@@ -690,7 +689,7 @@ def main(argv):
     try:
         args = parser().parse_args(argv)
     except CliError as error:
-        command = argv[0] if argv and argv[0] in COMMANDS else "cli"
+        command = argv[0] if argv and argv[0] in CLI_COMMANDS else "cli"
         return finish(EventOutput(requested_format(argv)), command, "invalid", code=error.code,
                       diagnostics=[diagnostic(error.code, str(error))], error=str(error))
     emit = EventOutput(args.format)

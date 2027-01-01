@@ -4952,8 +4952,10 @@ class Studio(QMainWindow):
 
 
 def main(argv=None):
+    from .cli_output import CLI_COMMANDS
+
     argv = list(sys.argv[1:] if argv is None else argv)
-    if argv and argv[0] in {"validate", "run", "export", "import-legacy", "import-metadata", "replay-journal"}:
+    if argv and argv[0] in CLI_COMMANDS:
         from .cli import main as command
         return command(argv)
     parser = argparse.ArgumentParser(description="RFE Analytics Studio")

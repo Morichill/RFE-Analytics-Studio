@@ -54,6 +54,16 @@ class CliWorkflowTests(unittest.TestCase):
         code, [bad_args] = self.cli("run", plan, "--stand=")
         self.assertEqual((code, bad_args["exit_code"], bad_args["code"]), (2, 2, "usage_error"))
 
+    def test_terminal_validation_without_desktop_module(self):
+        from studio.__main__ import main as entrypoint
+
+        plan = self.plan(Step("wait", "wait", {"seconds": 0.}))
+        stdout = StringIO()
+        with patch.dict(sys.modules, {"studio.app": None}), redirect_stdout(stdout):
+            code = entrypoint(["validate", str(plan), "--demo"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(stdout.getvalue())["status"], "completed")
+
     def test_parameter_precedence_and_journal_provenance(self):
         project = prepare_project(self.root / "stand", "Лаборатория", kind="electrical")
         original = Recipe.load(project.plan)
@@ -143,7 +153,9 @@ class CliWorkflowTests(unittest.TestCase):
                 try:
                     if close:
                         process.stdout.close()
-                    self.assertEqual(process.wait(timeout=20), 0)
+                    # Checkpoint fsync and atomic replacement can take over
+                    # 20 seconds for 500 steps on a busy Windows disk.
+                    self.assertEqual(process.wait(timeout=90), 0)
                     self.assertEqual(process.stderr.read(), b"")
                 finally:
                     if process.poll() is None:
@@ -152,6 +164,8 @@ class CliWorkflowTests(unittest.TestCase):
             [archive] = list((output / "demo").iterdir())
             manifest = json.loads((archive / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(manifest["status"], "completed")
+            journal = [json.loads(line) for line in (archive / "journal.jsonl").read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(sum(row["event"] == "step" for row in journal), 500)
 
     def test_interrupt_saves_cancelled_archive(self):
         plan = self.plan(Step("wait", "wait", {"seconds": 6}))
