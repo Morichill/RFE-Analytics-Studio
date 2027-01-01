@@ -1,5 +1,6 @@
 """Batch refinement of portable series without changing the open diffraction model."""
-from pathlib import Path
+from dataclasses import replace
+from pathlib import Path, PureWindowsPath
 from threading import Event
 
 from PySide6.QtCore import QSignalBlocker, Qt
@@ -11,7 +12,8 @@ from .localized_widgets import QCheckBox, QComboBox, QDialog, QFileDialog, QLine
 from .structure_batch import (PARAMETER_HEAD, SERIES_HEAD, BatchSeries, estimate_row, export_batch_xlsx,
                               run_batch, series_row)
 from .widgets import label
-from .structure_compare import CHECK_HEAD, CHECK_STATUS, Comparison, Tolerance, parameter_key
+from .structure_compare import (CHECK_HEAD, CHECK_STATUS, TEMPLATE_FILTER, Comparison, ComparisonTemplate,
+                                Tolerance, describe_key, load_comparison_template, save_comparison_template)
 
 
 _SUMMARY_ORDER = (0, 1, 6, 3, 4, 7, 8, 9, 5, 10, 11, 2, 12)
@@ -60,7 +62,11 @@ class StructureBatchDialog(CalculationDialog):
         layout.addLayout(controls)
         quality = QHBoxLayout()
         self.configure = action(quality, "Опорная серия и допуски…", self.configure_comparison)
+        self.open_template = action(quality, "Открыть шаблон…", self.load_template)
+        self.write_template = action(quality, "Сохранить шаблон…", self.save_template)
         self.reference_label = label("", "secondary")
+        self.reference_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.reference_label.setWordWrap(True)
         quality.addWidget(self.reference_label, 1)
         layout.addLayout(quality)
 
@@ -111,7 +117,8 @@ class StructureBatchDialog(CalculationDialog):
     def reset_files(self):
         self.paths.clear()
         self.results = ()
-        self.comparison = None
+        if isinstance(self.comparison, Comparison):
+            self.comparison = None
         self.status.setText("Добавьте файлы .rfefit для пакетного пересчёта.")
         self.refresh()
 
@@ -138,12 +145,57 @@ class StructureBatchDialog(CalculationDialog):
         self.clear.setEnabled(bool(self.paths))
         self.calculate.setEnabled(bool(self.paths))
         self.export.setEnabled(any(row.status != "not_run" for row in self.results) and not self.working)
-        self.configure.setEnabled(any(row.rwp is not None for row in self.results))
+        template = isinstance(self.comparison, ComparisonTemplate)
+        has_reference = any(row.rwp is not None for row in self.results)
+        self.configure.setEnabled(template or has_reference)
+        valid_reference = template or (self.comparison is not None and
+                                      self.results[self.comparison.reference].rwp is not None)
+        self.write_template.setEnabled(bool(valid_reference and self.comparison.limits))
         self.tabs.setTabVisible(2, self.comparison is not None)
         fill(self.checks, [_display(row, range(len(CHECK_HEAD)), ()) for row in checks])
-        self.reference_label.setText(tr("Опорная серия № {0} · допусков {1}").format(
-            self.comparison.reference + 1, len(self.comparison.limits)) if self.comparison else "")
+        caption = ""
+        if template:
+            caption = tr("Опора из шаблона · {0} · допусков {1}").format(
+                PureWindowsPath(self.comparison.source).name, len(self.comparison.limits))
+        elif self.comparison:
+            caption = tr("Опорная серия № {0} · допусков {1}").format(
+                self.comparison.reference + 1, len(self.comparison.limits))
+        self.reference_label.setText(caption)
         self.fill_parameters()
+
+    def load_template(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Открыть шаблон сравнения…", "", TEMPLATE_FILTER)
+        if not path:
+            return
+        try:
+            template = load_comparison_template(path)
+        except (OSError, ValueError) as error:
+            self.status.setText(str(error))
+            return
+        self.comparison = template
+        self.refresh()
+        self.status.setText("Шаблон сравнения применён.")
+
+    def save_template(self):
+        name, _ = QFileDialog.getSaveFileName(self, "Сохранить шаблон сравнения…", "comparison.rfecompare",
+                                             TEMPLATE_FILTER)
+        if not name:
+            return
+        path = Path(name)
+        if not path.suffix:
+            path = path.with_suffix(".rfecompare")
+            if path.exists():
+                self.status.setText("Шаблон уже существует. Выберите его явно или укажите другое имя.")
+                return
+        if path.suffix.lower() != ".rfecompare":
+            self.status.setText("Выберите расширение .rfecompare для шаблона.")
+            return
+        try:
+            save_comparison_template(path, self.comparison.snapshot(self.results))
+        except (OSError, ValueError) as error:
+            self.status.setText(str(error))
+            return
+        self.status.setText(tr("Шаблон сравнения сохранён в {0}").format(path))
 
     def configure_comparison(self):
         window = ToleranceDialog(self, self.results, self.comparison)
@@ -239,6 +291,7 @@ class ToleranceDialog(QDialog):
         self.resize(880, 510)
         self.results = results
         self.limits = {limit.key: limit.maximum for limit in previous.limits} if previous else {}
+        self.template = previous if isinstance(previous, ComparisonTemplate) else None
         self.comparison = None
         self.inputs = {}
         root = QVBoxLayout(self)
@@ -246,6 +299,9 @@ class ToleranceDialog(QDialog):
         top.addWidget(label("Опорная серия"))
         self.reference = QComboBox()
         self.reference.setAccessibleName("Опорная серия")
+        if self.template:
+            text = tr("Опора из шаблона · {0}").format(self.template.source)
+            self.reference.addItem(text, -1)
         for i, result in enumerate(results):
             if result.rwp is not None:
                 self.reference.addItem(f"{i+1} · {result.path}", i)
@@ -267,7 +323,7 @@ class ToleranceDialog(QDialog):
         action(footer, "Отмена", self.reject)
         self.apply = action(footer, "Применить", self.apply_limits, "primary")
         root.addLayout(footer)
-        if previous:
+        if isinstance(previous, Comparison):
             index = self.reference.findData(previous.reference)
             if index >= 0:
                 self.reference.setCurrentIndex(index)
@@ -277,11 +333,13 @@ class ToleranceDialog(QDialog):
     def refresh(self):
         # Preserve text for parameters shared by two references while editing.
         self.limits.update({key: box.text() for key, box in self.inputs.items()})
-        ref = self.results[self.reference.currentData()]
-        keys = [None, *(parameter_key(p) for p in ref.parameters)]
-        rows = [("Rwp", tr("Вся серия"), "", "", tr("п.п."), f"{ref.rwp:.6%}", "")]
-        rows.extend((p.parameter, tr({"series": "Вся серия", "substrate": "Подложка"}.get(p.target, p.target)),
-                     p.phase, p.element, p.unit, f"{p.value:.9g}", "") for p in ref.parameters)
+        index = self.reference.currentData()
+        template = self.template if index == -1 else Comparison(index, ()).snapshot(self.results)
+        keys, rows = [], []
+        for key, value in template.values:
+            target, field, phase, element, unit = describe_key(key)
+            keys.append(key)
+            rows.append((field, target, phase, element, unit, f"{value:.9g}", ""))
         fill(self.grid, rows)
         self.inputs = {}
         self.grid.setColumnWidth(6, 130)
@@ -300,5 +358,6 @@ class ToleranceDialog(QDialog):
         except ValueError:
             self.status.setText("Допуск должен быть конечным неотрицательным числом.")
             return
-        self.comparison = Comparison(self.reference.currentData(), limits)
+        index = self.reference.currentData()
+        self.comparison = replace(self.template, limits=limits) if index == -1 else Comparison(index, limits)
         self.accept()

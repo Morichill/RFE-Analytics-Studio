@@ -21,7 +21,8 @@ from studio.epitaxy_refinement import LayerVariable
 from studio.localization import language, set_language
 from studio.structure_batch import export_batch_xlsx, run_batch
 from studio.structure_batch_dialog import StructureBatchDialog
-from studio.structure_compare import Comparison, Tolerance, parameter_key
+from studio.structure_compare import (Comparison, Tolerance, load_comparison_template, parameter_key,
+                                      save_comparison_template)
 from studio.structure_series import StructureSeries, save_series
 
 
@@ -107,6 +108,22 @@ class StructureBatchTests(unittest.TestCase):
         self.assertEqual(config.evaluate((results[0], different_phase))[0], ("reference", "unavailable"))
         with self.assertRaises(ValueError):
             Tolerance(key, float("nan"))
+
+        # Candidates may be in a new order and the original .rfefit is not needed.
+        path = self.root / "template.rfecompare"
+        template = config.snapshot(results)
+        save_comparison_template(path, template)
+        self.good.unlink()
+        restored = load_comparison_template(path)
+        self.assertEqual(restored, template)
+        statuses, rows = restored.evaluate((results[2], results[1], results[3]))
+        self.assertEqual(statuses, ("outside", "within", "unavailable"))
+        self.assertEqual(rows[0][-1], str(self.good))
+        invalid = json.loads(path.read_text(encoding="utf-8"))
+        for edit in ({"version": 2}, {"values": []}, {"limits": invalid["limits"] * 2}):
+            path.write_text(json.dumps({**invalid, **edit}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_comparison_template(path)
 
     def test_excel_cells_and_partial_cli_results(self):
         from openpyxl import load_workbook
@@ -209,3 +226,35 @@ class StructureBatchTests(unittest.TestCase):
         self.assertEqual(check["L2"].value, .1)
         self.assertEqual(check["L2"].data_type, "n")
         self.assertIsNone(check["J3"].value)
+
+        template = self.root / "comparison.rfecompare"
+        with patch("studio.structure_batch_dialog.QFileDialog.getSaveFileName", return_value=(str(template), "")):
+            dialog.write_template.click()
+        self.assertTrue(template.exists())
+        dialog.clear.click()
+        self.assertIsNone(dialog.comparison)
+        with patch("studio.structure_batch_dialog.QFileDialog.getOpenFileName", return_value=(str(template), "")):
+            dialog.open_template.click()
+        self.assertTrue(dialog.configure.isEnabled())
+        dialog.reset_files()
+        self.assertIsNotNone(dialog.comparison)
+        with patch("studio.structure_batch_dialog.QFileDialog.getOpenFileNames",
+                   return_value=([str(self.good), str(fixed)], "")):
+            dialog.add_files.click()
+        dialog.calculate.click()
+        wait()
+        self.assertEqual(dialog.comparison.evaluate(dialog.results)[0], ("within", "unavailable"))
+        self.assertEqual(dialog.checks.rowCount(), 4)
+        with patch("studio.structure_batch_dialog.ToleranceDialog.exec", set_limits):
+            dialog.configure.click()
+        self.assertEqual(dialog.comparison.source, str(self.good.resolve()))
+        target = self.root / "new-batch.xlsx"
+        with patch("studio.structure_batch_dialog.QFileDialog.getSaveFileName", return_value=(str(target), "")):
+            dialog.export.click()
+        wait()
+        exported = load_workbook(target, read_only=True)
+        try:
+            self.assertEqual(exported.worksheets[0]["N2"].value, "Within tolerance")
+            self.assertEqual(exported.worksheets[2]["M2"].value, str(self.good.resolve()))
+        finally:
+            exported.close()
