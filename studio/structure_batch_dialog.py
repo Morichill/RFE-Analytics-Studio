@@ -13,9 +13,22 @@ from .structure_batch import (PARAMETER_HEAD, SERIES_HEAD, BatchSeries, estimate
 from .widgets import label
 
 
-def _display(row, percent):
-    return tuple("—" if value is None else f"{value:.5%}" if i in percent else
-                 f"{value:.8g}" if isinstance(value, float) else value for i, value in enumerate(row))
+_SUMMARY_ORDER = (0, 1, 6, 3, 4, 7, 8, 9, 5, 10, 11, 2, 12)
+_PARAMETER_ORDER = (0, 1, 2, 5, 6, 10, 11, 16, 15, 3, 4, 7, 8, 9, 12, 13, 14)
+
+
+def _display(row, order, percent):
+    values = []
+    for i in order:
+        value = row[i]
+        if i == 1:
+            value = Path(value).name
+        if value is None:
+            value = "—"
+        elif isinstance(value, float):
+            value = f"{value:.5%}" if i in percent else f"{value:.8g}"
+        values.append(value)
+    return tuple(values)
 
 
 class StructureBatchDialog(CalculationDialog):
@@ -45,9 +58,9 @@ class StructureBatchDialog(CalculationDialog):
         layout.addLayout(controls)
 
         self.tabs = QTabWidget()
-        self.summary = table(SERIES_HEAD)
+        self.summary = table(tuple(SERIES_HEAD[i] for i in _SUMMARY_ORDER))
         self.summary.setAccessibleName("Итоги пересчёта по сериям")
-        self.details = table(PARAMETER_HEAD)
+        self.details = table(tuple(PARAMETER_HEAD[i] for i in _PARAMETER_ORDER))
         self.details.setAccessibleName("Общая таблица параметров")
         self.tabs.addTab(self.summary, "Серии")
         parameters = QWidget()
@@ -93,7 +106,12 @@ class StructureBatchDialog(CalculationDialog):
 
     def refresh(self):
         with QSignalBlocker(self.summary):
-            fill(self.summary, [_display(series_row(i, row), (7, 8, 9, 10)) for i, row in enumerate(self.results, 1)])
+            fill(self.summary, [_display(series_row(i, row), _SUMMARY_ORDER, (7, 8, 9, 10))
+                                for i, row in enumerate(self.results, 1)])
+            for i, row in enumerate(self.results):
+                self.summary.item(i, 1).setToolTip(row.path)
+                if row.error:
+                    self.summary.item(i, 2).setToolTip(tr(row.error))
             if self.results:
                 self.summary.setCurrentCell(0, 0)
         self.clear.setEnabled(bool(self.paths))
@@ -103,9 +121,11 @@ class StructureBatchDialog(CalculationDialog):
 
     def fill_parameters(self, *_):
         current = self.summary.currentRow()
-        rows = (estimate_row(i, row, p) for i, row in enumerate(self.results, 1)
-                if not self.selected.isChecked() or i == current + 1 for p in row.parameters)
-        fill(self.details, [_display(row, (16,)) for row in rows])
+        rows = [estimate_row(i, row, p) for i, row in enumerate(self.results, 1)
+                if not self.selected.isChecked() or i == current + 1 for p in row.parameters]
+        fill(self.details, [_display(row, _PARAMETER_ORDER, (16,)) for row in rows])
+        for i, row in enumerate(rows):
+            self.details.item(i, 1).setToolTip(row[1])
 
     def calculate_batch(self):
         paths = tuple(self.paths)

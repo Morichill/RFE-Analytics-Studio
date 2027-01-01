@@ -148,13 +148,17 @@ class StructureBatchTests(unittest.TestCase):
             self.assertFalse(dialog.timer.isActive(), dialog.status.text())
 
         with patch("studio.structure_batch_dialog.QFileDialog.getOpenFileNames",
-                   return_value=([str(self.good), str(fixed), str(self.good)], "")):
+                   return_value=([str(self.good), str(fixed), str(self.bad), str(self.good)], "")):
             dialog.add_files.click()
-        self.assertEqual(dialog.summary.rowCount(), 2)
+        self.assertEqual(dialog.summary.rowCount(), 3)
         dialog.calculate.click()
         wait()
-        self.assertEqual([r.status for r in dialog.results], ["completed", "fixed"])
+        self.assertEqual([r.status for r in dialog.results], ["completed", "fixed", "invalid"])
         self.assertEqual(dialog.details.rowCount(), 1)
+        self.assertEqual(dialog.summary.item(0, 1).text(), self.good.name)
+        self.assertEqual(dialog.summary.item(0, 1).toolTip(), str(self.good.resolve()))
+        self.assertTrue(dialog.summary.item(2, 2).toolTip())
+        self.assertAlmostEqual(float(dialog.details.item(0, 5).text()), self.reference.refinement.estimates[0].value, places=7)
         dialog.summary.setCurrentCell(1, 0)
         dialog.selected.click()
         self.assertEqual(dialog.details.rowCount(), 0)
@@ -164,4 +168,5 @@ class StructureBatchTests(unittest.TestCase):
         wait()
         workbook = load_workbook(target, read_only=True)
         self.addCleanup(workbook.close)
+        self.assertEqual(workbook.worksheets[0].max_row, 4)
         self.assertEqual(workbook.worksheets[1].max_row, 2)
