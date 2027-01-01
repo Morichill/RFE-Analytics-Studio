@@ -283,6 +283,10 @@ python -m studio fit-series-batch "SiGe-A.rfefit" "SiGe-B.rfefit" --from-saved -
 
 The command returns JSON for every input by default. Use `--format events` for progress. Exit code 1 indicates a series or export error. Successful rows remain available in the report. Exit code 130 indicates cancellation.
 
+After refinement, choose **Reference and tolerances…** and select the reference from the batch. Enter a maximum absolute difference for each parameter in its own units. Overall Rwp tolerance is in percentage points. For example, reference Rwp of 1.20% with a 0.10 pp tolerance accepts 1.10% through 1.30% inclusive. Leave a field blank to skip its check. Zero requires equality.
+
+Studio matches the layer number or target, parameter, phase name, element and unit. Review the layer order and names in your input files. Checks compare fitted point estimates. The parameter table reports 1σ separately. Any failed check gives the series **Outside tolerance**. A missing estimate gives **Estimate unavailable** when no other check failed. The **Tolerances** tab and the exported summary show the status. The **Reference comparison** sheet includes reference values, estimates, differences and limits.
+
 #### Mass fraction uncertainties
 
 **1σ, pp** is a local standard uncertainty in percentage points. Studio scales the weighted least-squares covariance by the weighted residual sum of squares divided by degrees of freedom. Propagation through the normalized fractions includes the volume change and correlations between phase scales, background, shift, shape, refined cells and texture. Fixed parameters are treated as exact. For two phases the absolute uncertainties are equal because their fractions sum to one. A dash and explanation indicate a single phase, a bound, a zero scale or ill-conditioned covariance. CSV includes the source settings, texture planes, r and its refinement flag, `wt_sigma_pp`, and the two background-free emission curves when enabled. [IUCr uncertainty propagation recommendations](https://www.iucr.org/resources/commissions/crystallographic-nomenclature/statdes/recomm.html).

@@ -7,10 +7,11 @@ from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
 
 from .diffraction_dialog import CalculationDialog, action, fill, table
 from .localization import tr
-from .localized_widgets import QCheckBox, QFileDialog, QTabWidget
+from .localized_widgets import QCheckBox, QComboBox, QDialog, QFileDialog, QLineEdit, QTabWidget
 from .structure_batch import (PARAMETER_HEAD, SERIES_HEAD, BatchSeries, estimate_row, export_batch_xlsx,
                               run_batch, series_row)
 from .widgets import label
+from .structure_compare import CHECK_HEAD, CHECK_STATUS, Comparison, Tolerance, parameter_key
 
 
 _SUMMARY_ORDER = (0, 1, 6, 3, 4, 7, 8, 9, 5, 10, 11, 2, 12)
@@ -38,6 +39,7 @@ class StructureBatchDialog(CalculationDialog):
         self.resize(1120, 670)
         self.paths = []
         self.results = ()
+        self.comparison = None
         self.stop_event = Event()
         self.pending_close = False
         self.working = ""
@@ -56,6 +58,11 @@ class StructureBatchDialog(CalculationDialog):
         controls.addWidget(self.saved)
         self.calculate = action(controls, "Пересчитать пакет", self.calculate_batch, "primary")
         layout.addLayout(controls)
+        quality = QHBoxLayout()
+        self.configure = action(quality, "Опорная серия и допуски…", self.configure_comparison)
+        self.reference_label = label("", "secondary")
+        quality.addWidget(self.reference_label, 1)
+        layout.addLayout(quality)
 
         self.tabs = QTabWidget()
         self.summary = table(tuple(SERIES_HEAD[i] for i in _SUMMARY_ORDER))
@@ -70,6 +77,9 @@ class StructureBatchDialog(CalculationDialog):
         detail_panel.addWidget(self.selected)
         detail_panel.addWidget(self.details)
         self.tabs.addTab(parameters, "Параметры")
+        self.checks = table(CHECK_HEAD)
+        self.tabs.addTab(self.checks, "Допуски")
+        self.tabs.setTabVisible(2, False)
         layout.addWidget(self.tabs, 1)
         self.summary.currentCellChanged.connect(self.fill_parameters)
 
@@ -101,12 +111,23 @@ class StructureBatchDialog(CalculationDialog):
     def reset_files(self):
         self.paths.clear()
         self.results = ()
+        self.comparison = None
         self.status.setText("Добавьте файлы .rfefit для пакетного пересчёта.")
         self.refresh()
 
     def refresh(self):
+        order = _SUMMARY_ORDER
+        headings = SERIES_HEAD
+        statuses, checks = self.comparison.evaluate(self.results) if self.comparison else ((), ())
+        if self.comparison:
+            headings += ("Контроль допуска",)
+            order = (*order[:3], 13, *order[3:])
         with QSignalBlocker(self.summary):
-            fill(self.summary, [_display(series_row(i, row), _SUMMARY_ORDER, (7, 8, 9, 10))
+            self.summary.setColumnCount(len(order))
+            self.summary.setHorizontalHeaderLabels(tuple(headings[i] for i in order))
+            fill(self.summary, [_display(series_row(i, row) +
+                                         ((tr(CHECK_STATUS[statuses[i-1]]),) if self.comparison else ()),
+                                         order, (7, 8, 9, 10))
                                 for i, row in enumerate(self.results, 1)])
             for i, row in enumerate(self.results):
                 self.summary.item(i, 1).setToolTip(row.path)
@@ -117,7 +138,19 @@ class StructureBatchDialog(CalculationDialog):
         self.clear.setEnabled(bool(self.paths))
         self.calculate.setEnabled(bool(self.paths))
         self.export.setEnabled(any(row.status != "not_run" for row in self.results) and not self.working)
+        self.configure.setEnabled(any(row.rwp is not None for row in self.results))
+        self.tabs.setTabVisible(2, self.comparison is not None)
+        fill(self.checks, [_display(row, range(len(CHECK_HEAD)), ()) for row in checks])
+        self.reference_label.setText(tr("Опорная серия № {0} · допусков {1}").format(
+            self.comparison.reference + 1, len(self.comparison.limits)) if self.comparison else "")
         self.fill_parameters()
+
+    def configure_comparison(self):
+        window = ToleranceDialog(self, self.results, self.comparison)
+        if window.exec():
+            self.comparison = window.comparison
+            self.refresh()
+        window.deleteLater()
 
     def fill_parameters(self, *_):
         current = self.summary.currentRow()
@@ -168,9 +201,10 @@ class StructureBatchDialog(CalculationDialog):
                 self.status.setText("Файл .xlsx уже существует. Выберите его явно или укажите другое имя.")
                 return
         results = self.results
+        comparison = self.comparison
         self.working = "export"
         self.export.setEnabled(False)
-        self.start("Сохранение отчёта Excel…", lambda: export_batch_xlsx(target, results),
+        self.start("Сохранение отчёта Excel…", lambda: export_batch_xlsx(target, results, comparison),
                    lambda _: self.status.setText(tr("Отчёт Excel сохранён в {0}").format(target)))
 
     def request_stop(self):
@@ -196,3 +230,75 @@ class StructureBatchDialog(CalculationDialog):
             self.refresh()
             if self.pending_close:
                 super().reject()
+
+
+class ToleranceDialog(QDialog):
+    def __init__(self, parent, results, previous):
+        super().__init__(parent)
+        self.setWindowTitle("Опорная серия и допуски")
+        self.resize(880, 510)
+        self.results = results
+        self.limits = {limit.key: limit.maximum for limit in previous.limits} if previous else {}
+        self.comparison = None
+        self.inputs = {}
+        root = QVBoxLayout(self)
+        top = QHBoxLayout()
+        top.addWidget(label("Опорная серия"))
+        self.reference = QComboBox()
+        self.reference.setAccessibleName("Опорная серия")
+        for i, result in enumerate(results):
+            if result.rwp is not None:
+                self.reference.addItem(f"{i+1} · {result.path}", i)
+        self.reference.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.reference.setMinimumContentsLength(25)
+        top.addWidget(self.reference, 1)
+        root.addLayout(top)
+        help_text = label("Допуск задаёт максимальное абсолютное отклонение. Пустое поле отключает проверку. "
+                          "Для Rwp укажите допуск в процентных пунктах.", "secondary")
+        help_text.setWordWrap(True)
+        root.addWidget(help_text)
+        self.grid = table(("Параметр", "Область", "Фаза", "Элемент", "Единица", "Опорное значение", "Допуск ±"))
+        root.addWidget(self.grid, 1)
+        self.status = label("")
+        root.addWidget(self.status)
+        footer = QHBoxLayout()
+        action(footer, "Отключить сравнение", self.accept)
+        footer.addStretch()
+        action(footer, "Отмена", self.reject)
+        self.apply = action(footer, "Применить", self.apply_limits, "primary")
+        root.addLayout(footer)
+        if previous:
+            index = self.reference.findData(previous.reference)
+            if index >= 0:
+                self.reference.setCurrentIndex(index)
+        self.reference.currentIndexChanged.connect(self.refresh)
+        self.refresh()
+
+    def refresh(self):
+        # Preserve text for parameters shared by two references while editing.
+        self.limits.update({key: box.text() for key, box in self.inputs.items()})
+        ref = self.results[self.reference.currentData()]
+        keys = [None, *(parameter_key(p) for p in ref.parameters)]
+        rows = [("Rwp", tr("Вся серия"), "", "", tr("п.п."), f"{ref.rwp:.6%}", "")]
+        rows.extend((p.parameter, tr({"series": "Вся серия", "substrate": "Подложка"}.get(p.target, p.target)),
+                     p.phase, p.element, p.unit, f"{p.value:.9g}", "") for p in ref.parameters)
+        fill(self.grid, rows)
+        self.inputs = {}
+        self.grid.setColumnWidth(6, 130)
+        for i, key in enumerate(keys):
+            box = QLineEdit(str(self.limits.get(key, "")))
+            box.setAccessibleName(tr("Допуск ±") + " · " + str(rows[i][0]) + " · " + str(rows[i][1]))
+            self.grid.setCellWidget(i, 6, box)
+            self.grid.setRowHeight(i, max(35, box.sizeHint().height()))
+            self.inputs[key] = box
+        self.status.clear()
+
+    def apply_limits(self):
+        try:
+            limits = tuple(Tolerance(key, float(box.text().strip().replace(",", ".")))
+                           for key, box in self.inputs.items() if box.text().strip())
+        except ValueError:
+            self.status.setText("Допуск должен быть конечным неотрицательным числом.")
+            return
+        self.comparison = Comparison(self.reference.currentData(), limits)
+        self.accept()

@@ -21,6 +21,7 @@ from studio.epitaxy_refinement import LayerVariable
 from studio.localization import language, set_language
 from studio.structure_batch import export_batch_xlsx, run_batch
 from studio.structure_batch_dialog import StructureBatchDialog
+from studio.structure_compare import Comparison, Tolerance, parameter_key
 from studio.structure_series import StructureSeries, save_series
 
 
@@ -88,6 +89,24 @@ class StructureBatchTests(unittest.TestCase):
         result = run_batch((self.good, self.bad), cancel=event, progress=progress)
         self.assertEqual([r.status for r in result], ["cancelled", "not_run"])
         self.assertIsNone(result[0].rwp)
+
+    def test_reference_comparison_within_outside_and_missing(self):
+        save_series(self.good, self.series)
+        changed = self.root / "different.rfefit"
+        save_series(changed, replace(self.series, variables=(LayerVariable(1, "strain_pct", 1.4, 1.79),),
+                                     geometry=replace(self.series.geometry, layers=(
+                                         self.series.geometry.layers[0], replace(self.series.geometry.layers[1], strain_pct=1.77)))))
+        results = run_batch((self.good, self.good, changed, self.bad))
+        key = parameter_key(results[0].parameters[0])
+        config = Comparison(0, (Tolerance(None, .00001), Tolerance(key, .001)))
+        statuses, checks = config.evaluate(results)
+        self.assertEqual(statuses, ("reference", "within", "outside", "unavailable"))
+        self.assertEqual(checks[0][9:12], (results[0].rwp*100, 0., .00001))
+        self.assertAlmostEqual(checks[3][10], results[2].parameters[0].value-results[0].parameters[0].value)
+        different_phase = replace(results[1], parameters=(replace(results[1].parameters[0], phase="Different"),))
+        self.assertEqual(config.evaluate((results[0], different_phase))[0], ("reference", "unavailable"))
+        with self.assertRaises(ValueError):
+            Tolerance(key, float("nan"))
 
     def test_excel_cells_and_partial_cli_results(self):
         from openpyxl import load_workbook
@@ -162,6 +181,21 @@ class StructureBatchTests(unittest.TestCase):
         dialog.summary.setCurrentCell(1, 0)
         dialog.selected.click()
         self.assertEqual(dialog.details.rowCount(), 0)
+        def set_limits(window):
+            window.inputs[None].setText("0,1")
+            key = next(key for key in window.inputs if key is not None)
+            window.inputs[key].setText("-1")
+            window.apply.click()
+            self.assertTrue(window.status.text())
+            window.inputs[key].setText("0.001")
+            window.apply.click()
+            return window.result()
+
+        with patch("studio.structure_batch_dialog.ToleranceDialog.exec", set_limits):
+            dialog.configure.click()
+        self.assertTrue(dialog.tabs.isTabVisible(2))
+        self.assertEqual(dialog.checks.rowCount(), 4)
+        self.assertEqual(dialog.comparison.limits[0].maximum, .1)
         target = self.root / "from-dialog.xlsx"
         with patch("studio.structure_batch_dialog.QFileDialog.getSaveFileName", return_value=(str(target), "")):
             dialog.export.click()
@@ -170,3 +204,8 @@ class StructureBatchTests(unittest.TestCase):
         self.addCleanup(workbook.close)
         self.assertEqual(workbook.worksheets[0].max_row, 4)
         self.assertEqual(workbook.worksheets[1].max_row, 2)
+        self.assertEqual(workbook.worksheets[2].max_row, 5)
+        check = workbook.worksheets[2]
+        self.assertEqual(check["L2"].value, .1)
+        self.assertEqual(check["L2"].data_type, "n")
+        self.assertIsNone(check["J3"].value)

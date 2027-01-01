@@ -5,6 +5,7 @@ import re
 from uuid import uuid4
 
 from .localization import tr
+from .structure_compare import CHECK_HEAD, CHECK_STATUS
 from .structure_series import load_series
 
 
@@ -137,8 +138,8 @@ def estimate_row(i, row, estimate):
 _XML_CONTROLS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
 
-def export_batch_xlsx(path, results):
-    """Write two filterable sheets, with numerical cells and atomic replacement."""
+def export_batch_xlsx(path, results, comparison=None):
+    """Write filterable sheets, with numerical cells and atomic replacement."""
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
@@ -177,12 +178,20 @@ def export_batch_xlsx(path, results):
 
     temp = path.with_suffix(f".{uuid4().hex}.xlsx")
     try:
-        write(summary, SERIES_HEAD, (series_row(i, r) for i, r in enumerate(results, 1)),
-              (6, 48, 34, 9, 9, 21, 21, 13, 13, 17, 13, 14, 54), percent=(8, 9, 10, 11))
+        statuses, checks = comparison.evaluate(results) if comparison else ((), ())
+        extra = ("Контроль допуска",) if comparison else ()
+        write(summary, SERIES_HEAD + extra,
+              (series_row(i, r) + ((tr(CHECK_STATUS[statuses[i-1]]),) if comparison else ())
+               for i, r in enumerate(results, 1)),
+              (6, 48, 34, 9, 9, 21, 21, 13, 13, 17, 13, 14, 54) + ((27,) if comparison else ()),
+              percent=(8, 9, 10, 11))
         write(parameters, PARAMETER_HEAD,
               (estimate_row(i, r, p) for i, r in enumerate(results, 1) for p in r.parameters),
               (9, 48, 17, 24, 10, 22, 10, 15, 15, 15, 15, 15, 15, 15, 15, 21, 13), percent=(17,),
               numeric=range(8, 16))
+        if comparison:
+            write(book.create_sheet(tr("Сравнение с опорной серией")), CHECK_HEAD, checks,
+                  (9, 42, 27, 21, 17, 24, 10, 11, 17, 17, 17, 17, 42), numeric=range(9, 13))
         book.save(temp)
         temp.replace(path)
     finally:
