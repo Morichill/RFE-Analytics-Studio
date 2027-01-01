@@ -17,8 +17,8 @@ from .localized_widgets import PlotWidget, QCheckBox, QComboBox, QFileDialog
 from .widgets import label
 
 
-def _number(x):
-    return "—" if x is None else f"{x:.8g}"
+def _number(x, digits=12):
+    return "—" if x is None else f"{x:.{digits}g}"
 
 
 def _interval_text(region):
@@ -98,11 +98,11 @@ class ProfileDialog(CalculationDialog):
         self.graph.setAccessibleName(tr("Изменение χ² по значениям параметра"))
         self.graph.setLabel("left", "Δχ²")
         self.graph.showGrid(x=True, y=True, alpha=.2)
-        self.graph.addLegend(offset=(-8, 8))
+        self.graph.addLegend(offset=(-8, 8), brush=pg.mkBrush(16, 29, 43, 210))
         self.curve = self.graph.plot(pen=pg.mkPen("#4bdccb", width=2), symbol="o", symbolSize=8,
-                                     symbolBrush="#4bdccb", symbolPen="#162536", name=tr("По сетке"))
+                                     symbolBrush="#4bdccb", symbolPen="#162536", antialias=True, name=tr("По сетке"))
         self.fixed = self.graph.plot(pen=pg.mkPen("#ffb85e", width=1.6, style=Qt.PenStyle.DashLine),
-                                     name=tr("Остальные фиксированы"))
+                                     antialias=True, name=tr("Остальные фиксированы"))
         self.cut = pg.InfiniteLine(angle=0, pen=pg.mkPen("#c4a4ff", width=1.5, style=Qt.PenStyle.DashLine))
         self.graph.addItem(self.cut)
         self.marker = self.graph.plot(pen=None, symbol="o", symbolBrush=None, symbolSize=14,
@@ -159,7 +159,7 @@ class ProfileDialog(CalculationDialog):
         i = self.variable.currentIndex()
         self.center.setText(tr("Результат {0}").format(_number(self.problem.values[i])))
         self.graph.setLabel("bottom", self.names[i])
-        self.set_range(*self.problem.suggested_range(i))
+        self.set_range(*self.problem.suggested_range(i, refit=self.refit.isChecked()))
         self.invalidate()
 
     def full_range(self):
@@ -178,6 +178,7 @@ class ProfileDialog(CalculationDialog):
         self.save.setEnabled(False)
         self.use.setEnabled(False)
         self.details.clear()
+        self.details.setToolTip("")
         self.summary.setText("В сетку входит точное значение из подгонки. Измените диапазон или нажмите «Рассчитать».")
         self.status.setText("Подбор в каждой точке может занять несколько минут." if self.refit.isChecked()
                             else "Меняется только выбранный параметр. Фон и масштаб пересчитываются.")
@@ -273,7 +274,7 @@ class ProfileDialog(CalculationDialog):
             section = p.fixed - result.base if p.fixed is not None else None
             curve.append(np.nan if delta is None else delta)
             fixed.append(np.nan if section is None else section)
-            message = tr(p.error) if p.error else ""
+            message = tr(p.error) if p.error else tr(p.fixed_error) if p.fixed_error else ""
             if p.value == center:
                 message = tr("Исходный результат")
             elif delta is None and not message:
@@ -281,7 +282,7 @@ class ProfileDialog(CalculationDialog):
             elif result.improved and p is result.best:
                 message = tr("Меньшее χ²")
             within = "—" if delta is None else tr("В пределах" if delta <= threshold else "Выше")
-            rows.append((_number(p.value), _number(delta), _number(section), within, message))
+            rows.append((_number(p.value, 15), _number(delta, 7), _number(section, 7), within, message))
         x = np.array([p.value for p in result.points])
         self.curve.setData(x, np.array(curve), connect="finite", data=np.arange(len(x)))
         compare = result.refit and self.show_fixed.isChecked()
@@ -303,6 +304,9 @@ class ProfileDialog(CalculationDialog):
             fill(self.grid, rows)
             self.grid.setColumnHidden(2, not result.refit)
             for i, p in enumerate(result.points):
+                self.grid.item(i, 0).setToolTip(repr(p.value))
+                if p.fixed_error:
+                    self.grid.item(i, 2).setToolTip(tr(p.fixed_error))
                 if p.error:
                     self.grid.item(i, 4).setForeground(QColor("#ffba70"))
                 if p.objective is not None and p.objective - result.base <= threshold:
@@ -325,6 +329,7 @@ class ProfileDialog(CalculationDialog):
         self.marker.clear()
         self.use.setEnabled(bool(point.parameters) and not self.timer.isActive())
         if point.objective is None:
+            self.details.setToolTip("")
             self.details.setText(tr(point.error) if point.error else "—")
             return
         self.marker.setData([point.value], [point.objective-result.base])

@@ -29,6 +29,8 @@ class ProfileTests(unittest.TestCase):
 
     def test_linear_clock_contrast_and_cache(self):
         problem = self.problem()
+        problem.jacobian *= 2
+        self.assertLess(problem.suggested_range(1, refit=False)[1], problem.suggested_range(1)[1])
         fixed = problem.calculate(1, -3, 3, 13, refit=False)
         self.assertEqual(fixed.calls, 12)
         for p in fixed.points:
@@ -111,6 +113,30 @@ class ProfileTests(unittest.TestCase):
         sweep = p.calculate(0, 0., 1., 5)
         self.assertFalse(sweep.refit)
         np.testing.assert_allclose([r.objective for r in sweep.points], 256*np.linspace(0, 1, 5)**4)
+
+    def test_invalid_predictor_or_fixed_slice_does_not_hide_feasible_profile(self):
+        def relation(x, y):
+            if abs(y) > 2.4:
+                raise ValueError("invalid predictor")
+            return np.array([x, y - 2*x/(1+x*x)])
+        problem = self.problem(relation)
+        problem.jacobian = np.array([[8., 0.], [-16., 6.]])
+        curve = problem.calculate(0, 3., 7., 3)
+        np.testing.assert_allclose([p.objective for p in curve.points], [4., 0., 4.])
+
+        def coupled(x, y):
+            if abs(x-y) > .5:
+                raise ValueError("no scale")
+            return np.array([x, y-x])
+        problem = self.problem(coupled)
+        problem.jacobian = np.array([[8., 0.], [-8., 6.]])
+        curve = problem.calculate(0, 3., 7., 3)
+        self.assertIsNone(curve.points[0].fixed)
+        self.assertEqual(curve.points[0].fixed_error, "no scale")
+        np.testing.assert_allclose([p.objective for p in curve.points], [4., 0., 4.])
+        fixed = problem.calculate(0, 3., 7., 3, refit=False, previous=ProfileCache(problem, curve))
+        self.assertIsNone(fixed.points[-1].objective)
+        self.assertEqual(fixed.points[-1].error, "no scale")
 
     def test_simulator_observed_minus_calculated_and_profile_center(self):
         scan, phases, stack, model = simulated_superlattice()

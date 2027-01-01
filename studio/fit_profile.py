@@ -19,6 +19,7 @@ class ProfilePoint:
     objective: float | None
     parameters: tuple[float, ...] = ()
     error: str = ""
+    fixed_error: str = ""
 
 
 @dataclass(frozen=True)
@@ -102,9 +103,10 @@ class ProfileProblem:
             delta[other] = np.linalg.lstsq(columns / scale, -self.jacobian[:, index], rcond=1e-7)[0] / scale
         return delta
 
-    def suggested_range(self, index):
+    def suggested_range(self, index, *, refit=True):
         low, high = self.space.lower[index], self.space.upper[index]
-        norm = np.linalg.norm(self.jacobian @ self._direction(index))
+        slope = self.jacobian @ self._direction(index) if refit else self.jacobian[:, index]
+        norm = np.linalg.norm(slope)
         if norm <= 1e-10:
             return float(low), float(high)
         # About four local profile widths either side. Use the actual σ²
@@ -178,15 +180,25 @@ class ProfileProblem:
             unit = self.optimum.copy()
             unit[index] = (self.space.encode(physical)[index] - self.space.origin[index]) / self.space.span[index]
             unit[index] = np.clip(unit[index], 0., 1.)
+            if cached_point is not None and refit and previous.result.refit:
+                return cached_point
+            fixed = None
+            fixed_error = ""
             if cached_point is not None:
                 fixed = cached_point.fixed
+                fixed_error = cached_point.fixed_error
             else:
-                r = evaluate(unit)
-                fixed = float(r @ r)
+                try:
+                    r = evaluate(unit)
+                    fixed = float(r @ r)
+                except (ValueError, FloatingPointError, np.linalg.LinAlgError) as exc:
+                    # The other parameters may compensate for extinction of a
+                    # reflection even if the fixed slice has no positive scale.
+                    fixed_error = str(exc)
             if not refit:
+                if fixed is None:
+                    return ProfilePoint(value, None, None, error=fixed_error)
                 return ProfilePoint(value, fixed, fixed, tuple(map(float, physical)))
-            if cached_point is not None and previous.result.refit:
-                return cached_point
 
             def residual(z):
                 unit[free] = z + 0.5
@@ -197,25 +209,30 @@ class ProfileProblem:
             neighbor = min(side, key=lambda p: abs(p.value - value))
             start = (self.space.encode(np.array(neighbor.parameters)) - self.space.origin) / self.space.span
             guess = np.clip(start + direction * (unit[index] - start[index]), 0., 1.)
-            try:
-                result = least_squares(residual, guess[free] - 0.5, bounds=(-0.5, 0.5),
-                                       jac="3-point" if self.space.refine_clock and free[-1] else "2-point",
-                                       max_nfev=40, xtol=1e-7, ftol=1e-8)
-                if not result.success:
-                    raise ValueError("Нет сходимости при повторном подборе.")
-                # A bad local basin can be worse than leaving the other
-                # parameters alone. Retry the original feasible start once.
-                if 2 * result.cost > fixed + max(1e-9, fixed * 1e-8):
-                    result = least_squares(residual, self.optimum[free] - 0.5, bounds=(-0.5, 0.5),
-                                           jac="3-point", max_nfev=40, xtol=1e-7, ftol=1e-8)
-                    if not result.success or 2 * result.cost > fixed + max(1e-9, fixed * 1e-8):
+            starts = [guess[free]]
+            if fixed is not None and not np.array_equal(guess[free], self.optimum[free]):
+                starts.append(self.optimum[free])
+            # A local predictor may leave the physically valid region or find
+            # a worse basin. In that case retry from the feasible fixed slice.
+            for attempt, seed in enumerate(starts):
+                precise = attempt or self.space.refine_clock and free[-1]
+                try:
+                    result = least_squares(residual, seed - .5, bounds=(-.5, .5),
+                                           jac="3-point" if precise else "2-point",
+                                           max_nfev=40, xtol=1e-7, ftol=1e-8)
+                    if not result.success:
+                        raise ValueError("Нет сходимости при повторном подборе.")
+                    if fixed is not None and 2 * result.cost > fixed + max(1e-9, fixed * 1e-8):
                         raise ValueError("Повторный подбор не улучшил фиксированное решение.")
+                except (ValueError, FloatingPointError, np.linalg.LinAlgError) as exc:
+                    error = str(exc)
+                    continue
                 unit[free] = result.x + 0.5
                 parameters = self.space.decode(unit)
                 parameters[index] = value
-                return ProfilePoint(value, fixed, float(2 * result.cost), tuple(map(float, parameters)))
-            except (ValueError, FloatingPointError, np.linalg.LinAlgError) as exc:
-                return ProfilePoint(value, fixed, None, error=str(exc))
+                return ProfilePoint(value, fixed, float(2 * result.cost), tuple(map(float, parameters)),
+                                    fixed_error=fixed_error)
+            return ProfilePoint(value, fixed, None, error=error, fixed_error=fixed_error)
 
         notify()
         for i in order:
@@ -256,10 +273,10 @@ def profile_rows(problem, result, threshold):
     yield ("low", "high", "left", "right")
     for interval in result.intervals(threshold):
         yield (interval.low, interval.high, interval.left, interval.right)
-    yield ("value", "chi2", "delta_chi2", "delta_chi2_fixed", "status", "reason",
+    yield ("value", "chi2", "delta_chi2", "delta_chi2_fixed", "status", "reason", "fixed_reason",
            *(f"{v.target}_{v.field}" for v in variables))
     for p in result.points:
         status = "ok" if p.objective is not None else "failed" if p.error else "not_run"
         yield (p.value, p.objective, p.objective - result.base if p.objective is not None else "",
                p.fixed - result.base if p.fixed is not None else "", status, csv_text(p.error),
-               *(p.parameters or ("",) * len(variables)))
+               csv_text(p.fixed_error), *(p.parameters or ("",) * len(variables)))
