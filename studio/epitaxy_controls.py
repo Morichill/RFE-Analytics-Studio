@@ -22,6 +22,7 @@ class EpitaxyControls(QWidget):
         top.addStretch()
         self.open_series = action(top, "Открыть серию…", dialog.open_series)
         self.open_series.setToolTip("Сканы, ячейки CIF, эталон и параметры подгонки в одном файле .rfefit.")
+        self.batch = action(top, "Пакетный пересчёт…", dialog.open_structure_batch)
         root.addLayout(top)
         row = QHBoxLayout()
         row.addWidget(label("Отражение"))

@@ -1,6 +1,6 @@
 import argparse
 from contextlib import ExitStack, contextmanager
-from dataclasses import replace
+from dataclasses import asdict, replace
 import json
 import os
 from pathlib import Path
@@ -211,6 +211,11 @@ def parser():
     start.add_argument("--from-saved", action="store_true", help="Использовать сохранённый результат как старт")
     series.add_argument("--csv", type=Path, help="Сохранить параметры и кривые расчёта")
     series.add_argument("--format", choices=FORMATS, default="json")
+    batch = commands.add_parser("fit-series-batch", help="Пересчитать несколько .rfefit и собрать сводку")
+    batch.add_argument("series", type=Path, nargs="+")
+    batch.add_argument("--from-saved", action="store_true", help="Начать с сохранённых оценок, если они есть")
+    batch.add_argument("--xlsx", type=Path, help="Сохранить сводку в Excel")
+    batch.add_argument("--format", choices=FORMATS, default="json")
     return root
 
 
@@ -685,6 +690,39 @@ def fit_series_command(args, emit):
                   csv=str(args.csv.resolve()) if args.csv else None)
 
 
+def fit_series_batch_command(args, emit):
+    from .structure_batch import export_batch_xlsx, run_batch
+
+    if args.xlsx and (args.xlsx.suffix.lower() != ".xlsx" or
+                      any(args.xlsx.resolve() == source.resolve() for source in args.series)):
+        code = "invalid_batch_output"
+        return finish(emit, args.command, "invalid", code=code, diagnostics=[
+            diagnostic(code, "Для отчёта выберите отдельный файл с расширением .xlsx.")])
+    session = SimpleNamespace(cancel=SignalEvent(), interruption=None)
+
+    def progress(index, total, path, calls, rwp):
+        if emit.closed:
+            session.cancel.set()
+        if calls <= 1 or calls % 10 == 0:
+            emit.progress("fit_series_batch_progress", index=index, total=total, source=path,
+                          evaluations=calls, best_rwp=rwp)
+
+    with cancellation_signal(session):
+        results = run_batch(args.series, use_saved=args.from_saved, cancel=session.cancel, progress=progress)
+        problems = [diagnostic("series_" + item.status, item.error, source=item.path)
+                    for item in results if item.status in {"invalid", "failed"}]
+        workbook = None
+        if args.xlsx:
+            try:
+                export_batch_xlsx(args.xlsx, results)
+                workbook = str(args.xlsx.resolve())
+            except (OSError, ValueError, ImportError) as error:
+                problems.append(diagnostic("batch_excel_failed", str(error)))
+    status = "cancelled" if session.cancel.is_set() else "failed" if problems else "completed"
+    return finish(emit, args.command, status, diagnostics=problems, xlsx=workbook,
+                  interruption=session.interruption, entries=[asdict(item) for item in results])
+
+
 def main(argv):
     try:
         args = parser().parse_args(argv)
@@ -703,4 +741,6 @@ def main(argv):
         return replay_journal_command(args, emit)
     if args.command == "fit-series":
         return fit_series_command(args, emit)
+    if args.command == "fit-series-batch":
+        return fit_series_batch_command(args, emit)
     return scenario_command(args, emit)

@@ -1,0 +1,167 @@
+import json
+import os
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stdout
+from dataclasses import replace
+from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event
+from time import monotonic, sleep
+from unittest.mock import patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtWidgets import QApplication, QWidget
+
+from studio.__main__ import main
+from studio.epitaxy import ScanInput, simulated_superlattice, simulated_xrr
+from studio.epitaxy_refinement import LayerVariable
+from studio.localization import language, set_language
+from studio.structure_batch import export_batch_xlsx, run_batch
+from studio.structure_batch_dialog import StructureBatchDialog
+from studio.structure_series import StructureSeries, save_series
+
+
+class StructureBatchTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        scan, phases, geometry, model = simulated_superlattice()
+        scan = replace(scan, angle=scan.angle[::4], intensity=scan.intensity[::4])
+        cls.series = StructureSeries(
+            phases=tuple(phases), geometry=geometry, model=model,
+            scans=(ScanInput("=1+1", scan, geometry.incidence_deg),), xrr=(simulated_xrr(),),
+            variables=(LayerVariable(1, "strain_pct", 1.4, 2.2),),
+            wavelength=scan.wavelength, wavelength2=scan.doublet.alpha2, ratio=scan.doublet.ratio,
+            fwhm=.045, eta=.15, zero=0., limits=(52., 59.), poisson=True,
+            substrate_formula=None, anomalous=True, curves=())
+        cls.reference = cls.series.refine()
+
+    def setUp(self):
+        work = TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+        self.good = self.root / "SiGe.rfefit"
+        self.bad = self.root / "broken.rfefit"
+        self.bad.write_text("invalid", encoding="utf-8")
+        self.addCleanup(set_language, language())
+        set_language("en")
+
+    def test_batch_continues_and_distinguishes_fixed_and_unreadable_inputs(self):
+        report = self.reference.refinement
+        good = replace(self.series, solution=(report.estimates[0].value,), rwp=report.final_rwp)
+        save_series(self.good, good)
+        fixed = self.root / "fixed.rfefit"
+        fixed_series = replace(self.series, variables=())
+        save_series(fixed, fixed_series)
+        short = self.root / "short.rfefit"
+        save_series(short, replace(self.series, limits=(52., 52.1)))
+        queue = (self.bad, self.good, short, fixed)
+        rows = run_batch(queue, use_saved=True)
+        self.assertEqual([r.status for r in rows], ["invalid", "completed", "failed", "fixed"])
+        self.assertEqual([r.path for r in rows], list(map(str, queue)))
+        row = rows[1]
+        self.assertEqual(row.start, "saved")
+        self.assertEqual(row.saved_rwp, report.final_rwp)
+        self.assertAlmostEqual(row.rwp, report.final_rwp)
+        self.assertNotEqual(row.rwp, row.primary_rwp)
+        p, = row.parameters
+        e, = report.estimates
+        self.assertEqual((p.target, p.parameter, p.unit), (2, "strain_pct", "%"))
+        self.assertAlmostEqual(p.value, e.value)
+        self.assertAlmostEqual(p.sigma, e.stderr)
+        self.assertEqual(rows[3].start, "original")
+        self.assertEqual(rows[3].parameters, ())
+        self.assertIsNone(rows[3].initial_rwp)
+        self.assertAlmostEqual(rows[3].rwp, fixed_series.refine().joint_rwp)
+        self.assertNotEqual(rows[3].rwp, rows[3].primary_rwp)
+
+    def test_cancelled_and_unstarted_series_are_distinct(self):
+        save_series(self.good, self.series)
+        event = Event()
+
+        def progress(index, total, path, calls, rwp):
+            if calls == 1:
+                event.set()
+
+        result = run_batch((self.good, self.bad), cancel=event, progress=progress)
+        self.assertEqual([r.status for r in result], ["cancelled", "not_run"])
+        self.assertIsNone(result[0].rwp)
+
+    def test_excel_cells_and_partial_cli_results(self):
+        from openpyxl import load_workbook
+
+        save_series(self.good, self.series)
+        xlsx = self.root / "report.xlsx"
+        args = ["fit-series-batch", str(self.bad), str(self.good), "--xlsx", str(xlsx)]
+        stream = StringIO()
+        with redirect_stdout(stream), patch("studio.cli.Instruments", side_effect=AssertionError):
+            self.assertEqual(main(args), 1)
+        result = json.loads(stream.getvalue())
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["xlsx"], str(xlsx.resolve()))
+        self.assertEqual([r["status"] for r in result["entries"]], ["invalid", "completed"])
+        workbook = load_workbook(xlsx)
+        self.addCleanup(workbook.close)
+        summary, parameters = workbook.worksheets
+        self.assertEqual((summary.max_row, parameters.max_row), (3, 2))
+        self.assertEqual(summary["C3"].value, "=1+1")
+        self.assertEqual(summary["C3"].data_type, "s")
+        self.assertEqual(summary["I3"].data_type, "n")
+        self.assertIn("%", summary["I3"].number_format)
+        self.assertIsNone(summary["I2"].value)
+        parameter = result["entries"][1]["parameters"][0]
+        self.assertEqual(parameters["A2"].value, 2)
+        self.assertAlmostEqual(parameters["L2"].value, parameter["sigma"])
+        self.assertIsNone(parameters["N2"].value)
+        self.assertEqual(parameters["L2"].data_type, "n")
+        self.assertEqual(parameters.freeze_panes, "C2")
+        self.assertEqual(parameters.auto_filter.ref, parameters.dimensions)
+        # A failed export must retain the previous workbook.
+        previous = xlsx.read_bytes()
+        with patch.object(Path, "replace", side_effect=OSError("cannot replace")), self.assertRaises(OSError):
+            export_batch_xlsx(xlsx, run_batch((self.bad,)))
+        self.assertEqual(xlsx.read_bytes(), previous)
+        self.assertEqual(list(self.root.glob("*.xlsx")), [xlsx])
+
+    def test_dialog_queue_comparison_and_export(self):
+        from openpyxl import load_workbook
+
+        app = QApplication.instance() or QApplication([])
+        save_series(self.good, self.series)
+        fixed = self.root / "fixed.rfefit"
+        save_series(fixed, replace(self.series, variables=()))
+        parent = QWidget()
+        parent.pool = ThreadPoolExecutor(max_workers=1)
+        self.addCleanup(parent.pool.shutdown)
+        self.addCleanup(parent.close)
+        dialog = StructureBatchDialog(parent)
+        self.addCleanup(dialog.close)
+        dialog.show()
+
+        def wait():
+            until = monotonic() + 60
+            while dialog.timer.isActive() and monotonic() < until:
+                app.processEvents()
+                sleep(.01)
+            self.assertFalse(dialog.timer.isActive(), dialog.status.text())
+
+        with patch("studio.structure_batch_dialog.QFileDialog.getOpenFileNames",
+                   return_value=([str(self.good), str(fixed), str(self.good)], "")):
+            dialog.add_files.click()
+        self.assertEqual(dialog.summary.rowCount(), 2)
+        dialog.calculate.click()
+        wait()
+        self.assertEqual([r.status for r in dialog.results], ["completed", "fixed"])
+        self.assertEqual(dialog.details.rowCount(), 1)
+        dialog.summary.setCurrentCell(1, 0)
+        dialog.selected.click()
+        self.assertEqual(dialog.details.rowCount(), 0)
+        target = self.root / "from-dialog.xlsx"
+        with patch("studio.structure_batch_dialog.QFileDialog.getSaveFileName", return_value=(str(target), "")):
+            dialog.export.click()
+        wait()
+        workbook = load_workbook(target, read_only=True)
+        self.addCleanup(workbook.close)
+        self.assertEqual(workbook.worksheets[1].max_row, 2)

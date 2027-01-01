@@ -100,6 +100,7 @@ jobs:
           python -m unittest discover -s tests -p test_reference_audit.py -v
           python -m unittest discover -s tests -p test_residual_diagnostics.py -v
           python -m unittest discover -s tests -p test_structure_series.py -v
+          python -m unittest discover -s tests -p test_structure_batch.py -v
           python -m unittest discover -s tests -p test_barriers.py -v
       - name: Test research methods and commissioning on simulator
         run: |

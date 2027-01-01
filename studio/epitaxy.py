@@ -88,6 +88,7 @@ class EpitaxialFit:
     timing_sigma: np.ndarray | None = None
     effective_sigma: np.ndarray | None = None
     point_times_min: np.ndarray | None = None
+    joint_rwp: float | None = None
 
     @property
     def difference(self):
@@ -638,7 +639,7 @@ def fit_epitaxy_series(scans, phases, geometry, model, wavelength, *, fwhm, eta,
                 fitted[i] = replace(fitted[i], ordinary_curve=ordinary.calculated, ordinary_rwp=ordinary.rwp)
     primary = fitted[0]
     if not joint:
-        return replace(primary, refinement=report)
+        return replace(primary, refinement=report, joint_rwp=final.rwp)
     details = tuple(ScanComparison(entry.name, fit, start.calculated, start.rwp)
                     for entry, fit, start in zip(scans, fitted, initial.fits[:n], strict=True))
     reflections = []
@@ -649,7 +650,7 @@ def fit_epitaxy_series(scans, phases, geometry, model, wavelength, *, fwhm, eta,
         wave = calibrated_wave(profile.raw_wavelength, data.calibration, minutes=data.time_min)
         reflections.append(XrrComparison(data, fit, wave, profile.sigma,
                                          start.calculated, start.rwp, profile.raw_wavelength))
-    return replace(primary, refinement=report, scans=details, xrr=tuple(reflections))
+    return replace(primary, refinement=report, scans=details, xrr=tuple(reflections), joint_rwp=final.rwp)
 
 
 def _correlated_profiles(fits, observed, weights, covariance):

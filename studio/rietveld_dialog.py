@@ -253,6 +253,13 @@ class RietveldDialog(CalculationDialog):
         if path:
             self.start("Проверка содержимого серии…", lambda: load_series(path), self.preview_series)
 
+    def open_structure_batch(self):
+        from .structure_batch_dialog import StructureBatchDialog
+
+        dialog = StructureBatchDialog(self)
+        dialog.exec()
+        dialog.deleteLater()
+
     def preview_series(self, series):
         from .series_dialog import SeriesPreview
         preview = SeriesPreview(self, series)

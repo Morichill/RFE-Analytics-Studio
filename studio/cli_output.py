@@ -6,7 +6,7 @@ from threading import Thread
 
 
 CLI_COMMANDS = frozenset({"validate", "run", "export", "import-legacy", "import-metadata",
-                          "replay-journal", "fit-series"})
+                          "replay-journal", "fit-series", "fit-series-batch"})
 
 
 class EventOutput:

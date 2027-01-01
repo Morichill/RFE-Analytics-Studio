@@ -270,6 +270,19 @@ python -m studio fit-series "SiGe.rfefit" --check-only
 python -m studio fit-series "SiGe.rfefit" --from-saved --csv "SiGe-refit.csv"
 ```
 
+#### Batch refinement of saved series
+
+1. Choose **Superlattice → Batch refinement… → Add series…** and select the `.rfefit` files. Studio uses their original starting values by default. **Start from saved estimates** uses the saved values when available.
+2. Click **Refine batch**. An error appears in the affected file's row and the batch continues. **Stop** keeps completed rows and marks interrupted and unstarted series.
+3. Compare overall **Final Rwp** and primary scan Rwp on **Series**. The overall Rwp uses all scans, weights and covariance for that file. Compare series acquired under similar conditions and using the same error model. Fixed models have scale and background fitted and produce an empty parameter list.
+4. **Parameters** lists estimates, bounds, 1σ and its contributions. A dash marks an unavailable or inapplicable uncertainty. Status flags indicate bounds and strong relationships. **Export Excel…** writes all results to the **Series** and **Parameters** sheets. The series number links the sheets. Percentages and uncertainties are numeric cells.
+
+```text
+python -m studio fit-series-batch "SiGe-A.rfefit" "SiGe-B.rfefit" --from-saved --xlsx "SiGe-batch.xlsx"
+```
+
+The command returns JSON for every input by default. Use `--format events` for progress. Exit code 1 indicates a series or export error. Successful rows remain available in the report. Exit code 130 indicates cancellation.
+
 #### Mass fraction uncertainties
 
 **1σ, pp** is a local standard uncertainty in percentage points. Studio scales the weighted least-squares covariance by the weighted residual sum of squares divided by degrees of freedom. Propagation through the normalized fractions includes the volume change and correlations between phase scales, background, shift, shape, refined cells and texture. Fixed parameters are treated as exact. For two phases the absolute uncertainties are equal because their fractions sum to one. A dash and explanation indicate a single phase, a bound, a zero scale or ill-conditioned covariance. CSV includes the source settings, texture planes, r and its refinement flag, `wt_sigma_pp`, and the two background-free emission curves when enabled. [IUCr uncertainty propagation recommendations](https://www.iucr.org/resources/commissions/crystallographic-nomenclature/statdes/recomm.html).
