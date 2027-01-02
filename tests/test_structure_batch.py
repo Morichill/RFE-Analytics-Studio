@@ -23,6 +23,9 @@ from studio.structure_batch import export_batch_xlsx, run_batch
 from studio.structure_batch_dialog import StructureBatchDialog
 from studio.structure_compare import (Comparison, Tolerance, load_comparison_template, parameter_key,
                                       save_comparison_template)
+from studio.projects import load_project, prepare_project
+from studio.structure_check_history import HISTORY_FOLDER, load_check_history, record_batch_checks
+from studio.structure_check_history_dialog import StructureCheckHistoryDialog
 from studio.structure_series import StructureSeries, save_series
 
 
@@ -215,6 +218,65 @@ class StructureBatchTests(unittest.TestCase):
             code, result = invoke(self.good)
         self.assertEqual((code, result["code"]), (2, "invalid_comparison_template"))
 
+    def test_project_history_reopens_and_filters_simulated_batches(self):
+        project = prepare_project(self.root / "project", "Checks")
+        save_series(self.good, self.series)
+        variant = self.root / "limited.rfefit"
+        geometry = replace(self.series.geometry, layers=(
+            self.series.geometry.layers[0], replace(self.series.geometry.layers[1], strain_pct=1.77)))
+        save_series(variant, replace(self.series, geometry=geometry,
+                                     variables=(replace(self.series.variables[0], upper=1.79),)))
+        ref, = run_batch([self.good])
+        key = parameter_key(ref.parameters[0])
+        template = self.root / "control.rfecompare"
+        snapshot = Comparison(0, (Tolerance(None, .0001), Tolerance(key, .001))).snapshot((ref,))
+        save_comparison_template(template, snapshot)
+        output = StringIO()
+        with redirect_stdout(output):
+            code = main(["fit-series-batch", str(self.good), str(variant), "--template", str(template),
+                         "--project", str(project.root)])
+        self.assertEqual(code, 3)
+        self.assertTrue(Path(json.loads(output.getvalue())["history_record"]).is_file())
+        changed = replace(snapshot, limits=(Tolerance(None, 100.),))
+        record_batch_checks(project.archive, changed, template.name, (ref,))
+        reopened = load_project(project.root)
+        (reopened.archive / HISTORY_FOLDER / "damaged.json").write_text("{", encoding="utf-8")
+        records, unreadable = load_check_history(reopened.archive)
+        self.assertEqual((len(records), unreadable), (2, 1))
+        self.assertNotEqual(records[0].template_id, records[1].template_id)
+        self.assertEqual([row.status for row in records[0].series], ["within", "outside"])
+        from studio.archive_backup import BackupPlan, create_backup, restore_project
+
+        backup = create_backup(reopened.archive, BackupPlan(self.root / "backup", project=reopened.root))
+        recovered = self.root / "recovered"
+        restore_project(backup, recovered)
+        self.assertEqual(load_check_history(load_project(recovered).archive), (records, unreadable))
+        self.good.unlink()
+        template.unlink()
+        app = QApplication.instance() or QApplication([])
+        parent = QWidget()
+        parent.pool = ThreadPoolExecutor(max_workers=1)
+        self.addCleanup(parent.pool.shutdown)
+        self.addCleanup(parent.close)
+        dialog = StructureCheckHistoryDialog(parent, reopened.archive)
+        self.addCleanup(dialog.close)
+        until = monotonic() + 30
+        while dialog.timer.isActive() and monotonic() < until:
+            app.processEvents()
+            sleep(.01)
+        self.assertFalse(dialog.timer.isActive())
+        dialog.templates.setCurrentIndex(dialog.templates.findData(records[0].template_id))
+        self.assertEqual(dialog.metrics.count(), 2)
+        self.assertIn("Rwp", dialog.metrics.currentText())
+        self.assertEqual(dialog.grid.rowCount(), 2)
+        dialog.outside.click()
+        self.assertEqual(dialog.grid.rowCount(), 1)
+        self.assertEqual(dialog.grid.item(0, 0).text(), "2")
+        expected = records[0].series[1].checks
+        self.assertAlmostEqual(float(dialog.grid.item(0, 8).text()), expected[0].deviation, places=7)
+        dialog.metrics.setCurrentIndex(1)
+        self.assertAlmostEqual(float(dialog.grid.item(0, 8).text()), expected[1].deviation, places=7)
+
     def test_dialog_queue_comparison_and_export(self):
         from openpyxl import load_workbook
 
@@ -226,7 +288,7 @@ class StructureBatchTests(unittest.TestCase):
         parent.pool = ThreadPoolExecutor(max_workers=1)
         self.addCleanup(parent.pool.shutdown)
         self.addCleanup(parent.close)
-        dialog = StructureBatchDialog(parent)
+        dialog = StructureBatchDialog(parent, history_archive=self.root / "archive")
         self.addCleanup(dialog.close)
         dialog.show()
 
@@ -298,6 +360,10 @@ class StructureBatchTests(unittest.TestCase):
         dialog.calculate.click()
         wait()
         self.assertEqual(dialog.comparison.evaluate(dialog.results)[0], ("within", "unavailable"))
+        history, missing = load_check_history(self.root / "archive")
+        self.assertEqual((len(history), missing), (1, 0))
+        self.assertEqual(history[0].template_name, template.name)
+        self.assertFalse(dialog.record.isEnabled())
         self.assertEqual(dialog.checks.rowCount(), 4)
         with patch("studio.structure_batch_dialog.ToleranceDialog.exec", set_limits):
             dialog.configure.click()

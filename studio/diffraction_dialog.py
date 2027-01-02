@@ -93,6 +93,8 @@ class CalculationDialog(QDialog):
 class DiffractionDialog(CalculationDialog):
     def __init__(self, parent):
         super().__init__(parent)
+        project = getattr(parent, "project", None)
+        self.history_archive = project.archive if project else None
         self.setWindowTitle("Дифракция · XRD и SAED")
         self.resize(1250, 800)
         self.settings = parent.settings

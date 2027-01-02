@@ -12,7 +12,7 @@ from .archive_catalog import ArchiveCatalog
 from .archive_files import POINTER, file_stamps, safe_path, snapshot
 from .experiment import CSV_HEADER, LEGACY_CSV_HEADER
 from .file_io import atomic_json
-from .projects import load_project, prepare_project
+from .projects import copy_path, load_project, prepare_project
 from .resource_lock import resource_lease
 from .results import describe_run
 
@@ -125,6 +125,12 @@ def create_backup(root, plan, *, check=lambda: None, progress=lambda *_: None):
         project_entry = None
         if project:
             config = prepare_project(staged / "project", project.title, project)
+            if plan.with_runs:
+                from .structure_check_history import HISTORY_FOLDER
+
+                history = project.archive / HISTORY_FOLDER
+                if history.is_dir():
+                    copy_path(history, config.archive / HISTORY_FOLDER)
             files = snapshot(config.root, check=check)
             project_entry = {"files": files, "bytes": sum(item["bytes"] for item in files.values())}
         entries = []

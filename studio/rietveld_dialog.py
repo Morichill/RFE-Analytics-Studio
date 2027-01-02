@@ -256,7 +256,7 @@ class RietveldDialog(CalculationDialog):
     def open_structure_batch(self):
         from .structure_batch_dialog import StructureBatchDialog
 
-        dialog = StructureBatchDialog(self)
+        dialog = StructureBatchDialog(self, history_archive=self.parent().history_archive)
         dialog.exec()
         dialog.deleteLater()
 

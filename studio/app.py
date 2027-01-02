@@ -843,6 +843,7 @@ class Studio(QMainWindow):
         archive.addAction("Журнал путей внешних записей…").triggered.connect(self.open_recording_path_history)
         archive.addAction("История отчётов серий…").triggered.connect(self.open_series_report_history)
         archive.addAction("Сводка проверок по шаблонам…").triggered.connect(self.open_lab_history)
+        archive.addAction("История проверок дифракции…").triggered.connect(self.open_structure_check_history)
         archive.addAction("Качество по партиям…").triggered.connect(lambda: self.open_lab_history(quality=True))
         for title, action in (("Создать резервную копию…", self.backup_archive),
                               ("Восстановить проект…", self.restore_archive),
@@ -3238,6 +3239,17 @@ class Studio(QMainWindow):
         from .barrier_dialog import BarrierDialog
 
         dialog = BarrierDialog(self)
+        dialog.exec()
+        dialog.deleteLater()
+
+    def open_structure_check_history(self):
+        if self.busy or self.project is None:
+            if self.project is None:
+                QMessageBox.information(self, tr("История проверок дифракции"), tr("Сначала откройте проект."))
+            return
+        from .structure_check_history_dialog import StructureCheckHistoryDialog
+
+        dialog = StructureCheckHistoryDialog(self, self.project.archive)
         dialog.exec()
         dialog.deleteLater()
 

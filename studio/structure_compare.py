@@ -164,10 +164,14 @@ def _parse_template(doc):
     return ComparisonTemplate(source, tuple(values.items()), tuple(Tolerance(k, v) for k, v in limits.items()))
 
 
+def template_document(template):
+    return {"format": _FORMAT, "version": 1, "source": template.source,
+            "values": [[list(k) if k is not None else None, v] for k, v in template.values],
+            "limits": [[list(t.key) if t.key is not None else None, t.maximum] for t in template.limits]}
+
+
 def save_comparison_template(path, template):
-    doc = {"format": _FORMAT, "version": 1, "source": template.source,
-           "values": [[list(k) if k is not None else None, v] for k, v in template.values],
-           "limits": [[list(t.key) if t.key is not None else None, t.maximum] for t in template.limits]}
+    doc = template_document(template)
     _parse_template(doc)
     encoded = json.dumps(doc, ensure_ascii=False, indent=2, allow_nan=False)
     if len(encoded.encode("utf-8")) + encoded.count("\n") > _MAX_BYTES:

@@ -14,6 +14,7 @@ from .structure_batch import (PARAMETER_HEAD, SERIES_HEAD, BatchSeries, estimate
 from .widgets import label
 from .structure_compare import (CHECK_HEAD, CHECK_STATUS, TEMPLATE_FILTER, Comparison, ComparisonTemplate,
                                 Tolerance, describe_key, load_comparison_template, save_comparison_template)
+from .structure_check_history import record_batch_checks
 
 
 _SUMMARY_ORDER = (0, 1, 6, 3, 4, 7, 8, 9, 5, 10, 11, 2, 12)
@@ -35,13 +36,17 @@ def _display(row, order, percent):
 
 
 class StructureBatchDialog(CalculationDialog):
-    def __init__(self, parent):
+    def __init__(self, parent, *, history_archive=None):
         super().__init__(parent)
         self.setWindowTitle("Пакетный пересчёт дифракционных серий")
         self.resize(1120, 670)
         self.paths = []
         self.results = ()
         self.comparison = None
+        self.history_archive = history_archive
+        self.template_name = ""
+        self.recorded = None
+        self.batch_ready = False
         self.stop_event = Event()
         self.pending_close = False
         self.working = ""
@@ -98,6 +103,8 @@ class StructureBatchDialog(CalculationDialog):
         self.stop.hide()
         footer.addStretch()
         self.export = action(footer, "Экспорт Excel…", self.save)
+        self.record = action(footer, "В историю проекта", self.remember_check)
+        self.record.setVisible(history_archive is not None)
         action(footer, "Закрыть", self.reject)
         root.addLayout(footer)
         self.timer.timeout.connect(self.update_progress)
@@ -108,6 +115,8 @@ class StructureBatchDialog(CalculationDialog):
         if not names:
             return
         added = tuple(dict.fromkeys(Path(name).resolve() for name in names))
+        if any(path not in self.paths for path in added):
+            self.batch_ready = False
         self.paths = list(dict.fromkeys([*self.paths, *added]))
         by_path = {Path(result.path): result for result in self.results}
         self.results = tuple(by_path.get(path, BatchSeries(str(path), "not_run")) for path in self.paths)
@@ -117,6 +126,7 @@ class StructureBatchDialog(CalculationDialog):
     def reset_files(self):
         self.paths.clear()
         self.results = ()
+        self.batch_ready = False
         if isinstance(self.comparison, Comparison):
             self.comparison = None
         self.status.setText("Добавьте файлы .rfefit для пакетного пересчёта.")
@@ -145,6 +155,7 @@ class StructureBatchDialog(CalculationDialog):
         self.clear.setEnabled(bool(self.paths))
         self.calculate.setEnabled(bool(self.paths))
         self.export.setEnabled(any(row.status != "not_run" for row in self.results) and not self.working)
+        self.record.setEnabled(self.can_record() and not self.working)
         template = isinstance(self.comparison, ComparisonTemplate)
         has_reference = any(row.rwp is not None for row in self.results)
         self.configure.setEnabled(template or has_reference)
@@ -173,6 +184,7 @@ class StructureBatchDialog(CalculationDialog):
             self.status.setText(str(error))
             return
         self.comparison = template
+        self.template_name = Path(path).name
         self.refresh()
         self.status.setText("Шаблон сравнения применён.")
 
@@ -216,9 +228,12 @@ class StructureBatchDialog(CalculationDialog):
         paths = tuple(self.paths)
         use_saved = self.saved.isChecked()
         self.progress = None
+        self.recorded = None
+        self.batch_ready = False
         self.stop_event.clear()
         self.working = "fit"
         self.export.setEnabled(False)
+        self.record.setEnabled(False)
         self.stop.setEnabled(True)
         self.stop.show()
         self.start("Пакетный пересчёт…",
@@ -236,11 +251,31 @@ class StructureBatchDialog(CalculationDialog):
 
     def present(self, results):
         self.results = results
+        self.batch_ready = True
         counts = {key: sum(r.status == key for r in results)
                   for key in ("completed", "fixed", "invalid", "failed", "cancelled", "not_run")}
         self.status.setText(tr("Уточнено {0} · фиксировано {1} · ошибок {2} · прервано {3} · не запущено {4}").format(
             counts["completed"], counts["fixed"], counts["invalid"] + counts["failed"],
             counts["cancelled"], counts["not_run"]))
+        if self.can_record():
+            self.remember_check()
+
+    def can_record(self):
+        return (self.batch_ready and self.history_archive is not None and isinstance(self.comparison, ComparisonTemplate)
+                and bool(self.comparison.limits) and any(row.status != "not_run" for row in self.results)
+                and self.recorded != (self.results, self.comparison))
+
+    def remember_check(self):
+        if not self.can_record():
+            return
+        try:
+            record_batch_checks(self.history_archive, self.comparison, self.template_name, self.results)
+        except (OSError, ValueError) as error:
+            self.status.setText(tr("Не удалось записать проверку в архив проекта. {0}").format(tr(str(error))))
+            return
+        self.recorded = self.results, self.comparison
+        self.record.setEnabled(False)
+        self.status.setText(self.status.text() + " · " + tr("Проверка записана в архив проекта."))
 
     def save(self):
         path, _ = QFileDialog.getSaveFileName(self, "Экспорт Excel…", "diffraction-batch.xlsx", "Excel (*.xlsx)")
@@ -256,6 +291,7 @@ class StructureBatchDialog(CalculationDialog):
         comparison = self.comparison
         self.working = "export"
         self.export.setEnabled(False)
+        self.record.setEnabled(False)
         self.start("Сохранение отчёта Excel…", lambda: export_batch_xlsx(target, results, comparison),
                    lambda _: self.status.setText(tr("Отчёт Excel сохранён в {0}").format(target)))
 

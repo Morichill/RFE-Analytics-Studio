@@ -216,6 +216,7 @@ def parser():
     batch.add_argument("--from-saved", action="store_true", help="Начать с сохранённых оценок, если они есть")
     batch.add_argument("--xlsx", type=Path, help="Сохранить сводку в Excel")
     batch.add_argument("--template", type=Path, help="Проверить допуски по шаблону .rfecompare")
+    batch.add_argument("--project", type=Path, help="Записать проверку по шаблону в архив проекта")
     batch.add_argument("--format", choices=FORMATS, default="json")
     return root
 
@@ -694,6 +695,7 @@ def fit_series_command(args, emit):
 def fit_series_batch_command(args, emit):
     from .structure_batch import export_batch_xlsx, run_batch
     from .structure_compare import load_comparison_template
+    from .structure_check_history import record_batch_checks
 
     inputs = [*args.series, *([args.template] if args.template else [])]
     if args.xlsx and (args.xlsx.suffix.lower() != ".xlsx" or
@@ -707,6 +709,16 @@ def fit_series_batch_command(args, emit):
         code = "invalid_comparison_template"
         return finish(emit, args.command, "invalid", code=code, diagnostics=[
             diagnostic(code, str(error), source=str(args.template))])
+    project = None
+    if args.project:
+        try:
+            if not template:
+                raise ValueError("Для записи в проект укажите --template.")
+            project = load_project(args.project)
+        except (OSError, ValueError) as error:
+            code = "invalid_batch_project"
+            return finish(emit, args.command, "invalid", code=code, diagnostics=[
+                diagnostic(code, str(error), source=str(args.project))])
     session = SimpleNamespace(cancel=SignalEvent(), interruption=None)
 
     def progress(index, total, path, calls, rwp):
@@ -721,6 +733,13 @@ def fit_series_batch_command(args, emit):
         problems = [diagnostic("series_" + item.status, item.error, source=item.path)
                     for item in results if item.status in {"invalid", "failed"}]
         workbook = None
+        history = {}
+        if project and any(item.status != "not_run" for item in results):
+            try:
+                record = record_batch_checks(project.archive, template, args.template.name, results)
+                history["history_record"] = str(record.resolve())
+            except (OSError, ValueError) as error:
+                problems.append(diagnostic("batch_history_failed", str(error)))
         if args.xlsx:
             try:
                 export_batch_xlsx(args.xlsx, results, template)
@@ -745,7 +764,7 @@ def fit_series_batch_command(args, emit):
                 status = "failed"
         comparison["comparison"] = {"template": str(args.template), "reference_source": template.source}
     return finish(emit, args.command, status, diagnostics=problems, xlsx=workbook,
-                  interruption=session.interruption, entries=entries, **comparison)
+                  interruption=session.interruption, entries=entries, **comparison, **history)
 
 
 def main(argv):
