@@ -289,6 +289,14 @@ Studio matches the layer number or target, parameter, phase name, element and un
 
 Choose **Save template…** after selecting a reference and at least one tolerance. The `.rfecompare` file stores the fitted reference values, source filename and tolerances. It can be opened on another computer independently of the original scan files. For the next batch, use **Open template…** before or after refinement. Every series in the batch is checked against the saved reference. **Clear list** keeps the open template. Edit its limits under **Reference and tolerances…** and save a separate file if needed.
 
+Pass `--template` to apply the same checks from the terminal.
+
+```text
+python -m studio fit-series-batch "SiGe-A.rfefit" "SiGe-B.rfefit" --template "SiGe.rfecompare" --xlsx "SiGe-batch.xlsx"
+```
+
+JSON adds `tolerance_status` and `tolerance_checks` for each series, including the reference, fit value, deviation and limit. Rwp checks use percentage points (`pp`). Exit code **3** indicates an out-of-tolerance result. Fit or export failures take precedence and return **1**, with individual statuses still present in JSON. Missing estimates also return **1** when no violation was measured. An invalid template returns **2** before refinement starts. If requested, Excel is saved even when a tolerance is exceeded.
+
 #### Mass fraction uncertainties
 
 **1σ, pp** is a local standard uncertainty in percentage points. Studio scales the weighted least-squares covariance by the weighted residual sum of squares divided by degrees of freedom. Propagation through the normalized fractions includes the volume change and correlations between phase scales, background, shift, shape, refined cells and texture. Fixed parameters are treated as exact. For two phases the absolute uncertainties are equal because their fractions sum to one. A dash and explanation indicate a single phase, a bound, a zero scale or ill-conditioned covariance. CSV includes the source settings, texture planes, r and its refinement flag, `wt_sigma_pp`, and the two background-free emission curves when enabled. [IUCr uncertainty propagation recommendations](https://www.iucr.org/resources/commissions/crystallographic-nomenclature/statdes/recomm.html).

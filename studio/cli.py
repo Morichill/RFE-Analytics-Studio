@@ -215,6 +215,7 @@ def parser():
     batch.add_argument("series", type=Path, nargs="+")
     batch.add_argument("--from-saved", action="store_true", help="Начать с сохранённых оценок, если они есть")
     batch.add_argument("--xlsx", type=Path, help="Сохранить сводку в Excel")
+    batch.add_argument("--template", type=Path, help="Проверить допуски по шаблону .rfecompare")
     batch.add_argument("--format", choices=FORMATS, default="json")
     return root
 
@@ -692,12 +693,20 @@ def fit_series_command(args, emit):
 
 def fit_series_batch_command(args, emit):
     from .structure_batch import export_batch_xlsx, run_batch
+    from .structure_compare import load_comparison_template
 
+    inputs = [*args.series, *([args.template] if args.template else [])]
     if args.xlsx and (args.xlsx.suffix.lower() != ".xlsx" or
-                      any(args.xlsx.resolve() == source.resolve() for source in args.series)):
+                      any(args.xlsx.resolve() == source.resolve() for source in inputs)):
         code = "invalid_batch_output"
         return finish(emit, args.command, "invalid", code=code, diagnostics=[
             diagnostic(code, "Для отчёта выберите отдельный файл с расширением .xlsx.")])
+    try:
+        template = load_comparison_template(args.template) if args.template else None
+    except (OSError, ValueError) as error:
+        code = "invalid_comparison_template"
+        return finish(emit, args.command, "invalid", code=code, diagnostics=[
+            diagnostic(code, str(error), source=str(args.template))])
     session = SimpleNamespace(cancel=SignalEvent(), interruption=None)
 
     def progress(index, total, path, calls, rwp):
@@ -714,13 +723,29 @@ def fit_series_batch_command(args, emit):
         workbook = None
         if args.xlsx:
             try:
-                export_batch_xlsx(args.xlsx, results)
+                export_batch_xlsx(args.xlsx, results, template)
                 workbook = str(args.xlsx.resolve())
             except (OSError, ValueError, ImportError) as error:
                 problems.append(diagnostic("batch_excel_failed", str(error)))
     status = "cancelled" if session.cancel.is_set() else "failed" if problems else "completed"
+    entries = [asdict(item) for item in results]
+    comparison = {}
+    if template:
+        statuses, groups = template.check(results)
+        for entry, result, checks in zip(entries, statuses, groups, strict=True):
+            entry["tolerance_status"] = result
+            entry["tolerance_checks"] = [asdict(check) for check in checks]
+            if result == "unavailable" and entry["status"] in {"completed", "fixed"}:
+                problems.append(diagnostic("tolerance_unavailable", "Нет оценки для сравнения",
+                                           source=entry["path"]))
+        if status == "completed":
+            if "outside" in statuses:
+                status = "out_of_limit"
+            elif "unavailable" in statuses:
+                status = "failed"
+        comparison["comparison"] = {"template": str(args.template), "reference_source": template.source}
     return finish(emit, args.command, status, diagnostics=problems, xlsx=workbook,
-                  interruption=session.interruption, entries=[asdict(item) for item in results])
+                  interruption=session.interruption, entries=entries, **comparison)
 
 
 def main(argv):

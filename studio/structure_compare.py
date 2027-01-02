@@ -33,13 +33,34 @@ class Tolerance:
 
 
 @dataclass(frozen=True)
+class Check:
+    target: int | str
+    parameter: str
+    phase: str
+    element: str
+    unit: str
+    reference: float | None
+    value: float | None
+    deviation: float | None
+    maximum: float
+    status: str
+
+    def row(self, index, path, source):
+        target = tr({"series": "Вся серия", "substrate": "Подложка"}.get(self.target, self.target))
+        return (index, path, tr(CHECK_STATUS[self.status]), "Rwp" if self.parameter == "rwp" else self.parameter,
+                target, self.phase, self.element, tr("п.п.") if self.parameter == "rwp" else self.unit,
+                self.reference, self.value, self.deviation, self.maximum, source)
+
+
+@dataclass(frozen=True)
 class Comparison:
     reference: int
     limits: tuple[Tolerance, ...]
 
     def evaluate(self, results):
         reference = results[self.reference]
-        return _compare(results, reference.path, _values(reference), self.limits, self.reference)
+        statuses, checks = _compare(results, _values(reference), self.limits, self.reference)
+        return statuses, _rows(results, reference.path, checks)
 
     def snapshot(self, results):
         reference = results[self.reference]
@@ -53,20 +74,26 @@ class ComparisonTemplate:
     limits: tuple[Tolerance, ...]
 
     def evaluate(self, results):
-        return _compare(results, self.source, dict(self.values), self.limits)
+        statuses, checks = self.check(results)
+        return statuses, _rows(results, self.source, checks)
+
+    def check(self, results):
+        return _compare(results, dict(self.values), self.limits)
 
     def snapshot(self, results):
         return self
 
 
-def _compare(results, source, expected, limits, reference=None):
-    statuses, rows = [], []
+def _compare(results, expected, limits, reference=None):
+    statuses, groups = [], []
     for i, series in enumerate(results):
         if i == reference:
             statuses.append("reference")
+            groups.append(())
             continue
         actual = _values(series)
         checks = set()
+        group = []
         for limit in limits:
             a, b = expected.get(limit.key), actual.get(limit.key)
             diff = b - a if a is not None and b is not None else None
@@ -77,12 +104,18 @@ def _compare(results, source, expected, limits, reference=None):
             else:
                 status = "outside"
             checks.add(status)
-            target, field, phase, element, unit = describe_key(limit.key)
-            rows.append((i+1, series.path, tr(CHECK_STATUS[status]), field, target, phase, element,
-                         unit, a, b, diff, limit.maximum, source))
+            key = limit.key or ("series", "rwp", "", "", "pp")
+            group.append(Check(*key, a, b, diff, limit.maximum, status))
         statuses.append(next((status for status in ("outside", "unavailable", "within") if status in checks),
                              "disabled"))
-    return tuple(statuses), tuple(rows)
+        groups.append(tuple(group))
+    return tuple(statuses), tuple(groups)
+
+
+def _rows(results, source, groups):
+    return tuple(check.row(i, series.path, source)
+                 for i, (series, group) in enumerate(zip(results, groups, strict=True), 1)
+                 for check in group)
 
 
 def describe_key(key):

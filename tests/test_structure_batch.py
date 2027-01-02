@@ -161,6 +161,60 @@ class StructureBatchTests(unittest.TestCase):
         self.assertEqual(xlsx.read_bytes(), previous)
         self.assertEqual(list(self.root.glob("*.xlsx")), [xlsx])
 
+    def test_cli_template_statuses_workbook_and_exit_codes(self):
+        from openpyxl import load_workbook
+
+        save_series(self.good, self.series)
+        changed = self.root / "different.rfefit"
+        v = replace(self.series.variables[0], upper=1.79)
+        geometry = replace(self.series.geometry, layers=(
+            self.series.geometry.layers[0], replace(self.series.geometry.layers[1], strain_pct=1.77)))
+        save_series(changed, replace(self.series, geometry=geometry, variables=(v,)))
+        fixed = self.root / "fixed.rfefit"
+        save_series(fixed, replace(self.series, variables=()))
+        ref, = run_batch([self.good])
+        key = parameter_key(ref.parameters[0])
+        template = self.root / "test.rfecompare"
+        save_comparison_template(template, Comparison(0, (Tolerance(None, 100.), Tolerance(key, .001))).snapshot((ref,)))
+
+        def invoke(*args):
+            output = StringIO()
+            with redirect_stdout(output):
+                code = main(["fit-series-batch", "--template", str(template), *map(str, args)])
+            records = [json.loads(row) for row in output.getvalue().splitlines()]
+            self.assertEqual(records[-1]["exit_code"], code)
+            return code, records[-1]
+
+        code, result = invoke(self.good)
+        self.assertEqual(code, 0)
+        self.assertEqual(result["entries"][0]["tolerance_status"], "within")
+        xlsx = self.root / "tolerances.xlsx"
+        code, result = invoke(self.good, changed, "--xlsx", xlsx, "--format", "events")
+        self.assertEqual((code, result["status"], result["code"]), (3, "out_of_limit", "tolerance_exceeded"))
+        row = result["entries"][1]
+        self.assertEqual(row["tolerance_status"], "outside")
+        rwp, strain = row["tolerance_checks"]
+        self.assertEqual((rwp["parameter"], rwp["unit"], rwp["status"]), ("rwp", "pp", "within"))
+        self.assertAlmostEqual(rwp["value"], row["rwp"] * 100)
+        self.assertEqual((strain["target"], strain["parameter"], strain["status"]), (2, "strain_pct", "outside"))
+        self.assertLess(strain["deviation"], -.001)
+        self.assertEqual(result["comparison"]["reference_source"], str(self.good))
+        book = load_workbook(xlsx, read_only=True)
+        try:
+            self.assertEqual(book.worksheets[0]["N3"].value, "Out of tolerance")
+            self.assertAlmostEqual(book.worksheets[2]["K5"].value, strain["deviation"])
+        finally:
+            book.close()
+        code, result = invoke(fixed)
+        self.assertEqual(code, 1)
+        self.assertEqual(result["entries"][0]["tolerance_status"], "unavailable")
+        self.assertEqual(result["diagnostics"][0]["code"], "tolerance_unavailable")
+        self.assertEqual(invoke(changed, self.bad)[0], 1)
+        template.write_text("invalid", encoding="utf-8")
+        with patch("studio.structure_batch.run_batch", side_effect=AssertionError):
+            code, result = invoke(self.good)
+        self.assertEqual((code, result["code"]), (2, "invalid_comparison_template"))
+
     def test_dialog_queue_comparison_and_export(self):
         from openpyxl import load_workbook
 
