@@ -36,7 +36,7 @@ class StructureCheckHistoryDialog(CalculationDialog):
         self.records = ()
         self.keys = ()
         self.setWindowTitle("История проверок дифракции")
-        self.resize(1120, 730)
+        self.resize(1260, 730)
         root = QVBoxLayout(self)
         self.panel = QWidget()
         layout = QVBoxLayout(self.panel)
@@ -60,6 +60,8 @@ class StructureCheckHistoryDialog(CalculationDialog):
         self.plot = PlotWidget(background="#101721")
         self.plot.setAccessibleName(tr("График отклонения от опоры"))
         self.plot.setLabel("bottom", tr("№ серии в истории"))
+        self.plot.getAxis("left").enableAutoSIPrefix(False)
+        self.plot.getAxis("left").setWidth(66)
         self.plot.showGrid(x=True, y=True, alpha=.25)
         layout.addWidget(self.plot, 3)
         headings = ("№ серии", "Время UTC", "Файл серии", "Состояние", "Контроль допуска",
@@ -146,6 +148,9 @@ class StructureCheckHistoryDialog(CalculationDialog):
         scatter.sigClicked.connect(self.select_point)
         self.plot.addItem(scatter)
         self.plot.autoRange()
+        tick_step = max(1, (index + 9) // 10)
+        self.plot.getAxis("bottom").setTickSpacing(tick_step, tick_step)
+        self.plot.setXRange(.5, max(1.5, index + .5), padding=0)
         fill(self.grid, rows)
         for i, path in enumerate(paths):
             self.grid.item(i, 2).setToolTip(path)
